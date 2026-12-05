@@ -33,7 +33,7 @@ the full commit: `gh run list --commit <sha>`.
 
 - Privacy: no personal details in commits, code or docs: no names of people, host names, network addresses, SSIDs or MAC
   addresses. Scan the staged diff before every push. Write docs in the first person as the owner.
-- Push every commit as you make it; stage files by explicit path; `git pull --rebase` first.
+- Land lands through pull requests: one per finished item, on a branch named after its ID, merged with a merge commit once CI is green (`gh pr merge --merge --delete-branch`); small doc fixes may go straight to main. Stage files by explicit path; `git pull --rebase` first.
 - **Clean-room policy (important).** Other modelers are studied through public documentation and by using them. **Do not decompile applications,
 and do not read or port source from copyleft projects** (IngeTrazo GPL-3, LibreCAD GPL-2, FreeCAD LGPL-2.1,
 LibreDWG GPLv3). Behaviour is reimplemented independently so the Daedalus licence stays free to choose
