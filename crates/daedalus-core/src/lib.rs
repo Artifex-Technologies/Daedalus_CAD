@@ -12,6 +12,7 @@ pub mod mesh;
 pub mod model;
 pub mod opening;
 pub mod profile;
+pub mod props;
 pub mod sandbox;
 pub mod scene;
 pub mod section;

@@ -63,7 +63,9 @@ takes out fins and internal faces that make an edge non-manifold, and drops line
 cargo run -p daedalus-app -- inspect model.stl                 # report; exit code 1 if not a solid
 cargo run -p daedalus-app -- inspect model.stl --fix fixed.stl # repair and write
 ```
-In the viewer press `I` to inspect (problem faces turn red) and use Tools > Repair Solid to repair.
+In the viewer press `I` to inspect (problem faces turn red) and use Tools > Repair Solid to repair. Entity Info shows the
+volume and surface area of a selected group or component that is a closed solid (`daedalus_core::props` also gives its
+centre of mass and, at a density, its mass).
 
 ## Sheet metal flat patterns
 ```sh
