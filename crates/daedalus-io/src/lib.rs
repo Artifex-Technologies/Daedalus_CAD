@@ -81,11 +81,15 @@ pub fn open_scene(path: &Path) -> Result<daedalus_core::scene::Scene, IoError> {
     open_scene_units(path).map(|(s, _)| s)
 }
 
-/// [`open_scene`], and the units the file says its lengths are shown in (a `.ddls` file of version 7 or later; STEP's units
-/// come with `step::read`).
+/// [`open_scene`], and the units the file says its lengths are shown in (a `.ddls` file of version 7 or later, or a DXF file's
+/// `$INSUNITS`; STEP's units come with `step::read`).
 pub fn open_scene_units(path: &Path) -> Result<(daedalus_core::scene::Scene, Option<daedalus_core::units::Units>), IoError> {
     if let Some("ddls" | "daedalus") = extension(path).as_deref() {
         return native::read_scene_units(&std::fs::read(path)?);
+    }
+    if let Some("dxf") = extension(path).as_deref() {
+        let r = dxf::read(&std::fs::read(path)?)?;
+        return Ok((r.scene, r.units));
     }
     Ok((open_scene_only(path)?, None))
 }
@@ -96,6 +100,7 @@ fn open_scene_only(path: &Path) -> Result<daedalus_core::scene::Scene, IoError> 
         // a SketchUp model, as skp-convert describes it (skp.rs)
         Some("dskp") => return skp::read(&std::fs::read(path)?),
         Some("step" | "stp") => return step::read_scene(&std::fs::read(path)?),
+        Some("dxf") => return Ok(dxf::read(&std::fs::read(path)?)?.scene),
         _ => {}
     }
     Ok(daedalus_core::scene::Scene::from_mesh(import_mesh(path)?))

@@ -506,15 +506,22 @@ impl State {
                     }
                     self.replace(&r.scene, file);
                     self.message = Some(format!("{verb} {} (lengths in {}).", short(path), self.tools.units.name().to_lowercase()));
-                    if !r.skipped.is_empty() {
-                        self.partial = !import;
-                        let mut lines = vec!["Daedalus does not read these yet, so they are not in the model:".to_string()];
-                        lines.extend(r.skipped.iter().map(|l| format!("•  {l}")));
-                        if !import {
-                            lines.push("Save writes a new STEP file beside it, so the file stays whole.".into());
-                        }
-                        self.notice = Some(Notice { title: format!("{} is not all read", short(path)), lines, copy: None });
+                    self.not_all_read(path, &r.skipped, &[], "STEP", import);
+                }
+                Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
+            }
+            return;
+        }
+        // DXF: the drawing units it names; what it holds that Daedalus does not read is named
+        if ext == "dxf" {
+            match std::fs::read(path).map_err(daedalus_io::IoError::from).and_then(|b| daedalus_io::dxf::read(&b)) {
+                Ok(r) => {
+                    if let Some(u) = r.units {
+                        self.tools.units = u;
                     }
+                    self.replace(&r.scene, file);
+                    self.message = Some(format!("{verb} {}.", short(path)));
+                    self.not_all_read(path, &r.skipped, &r.notes, "DXF", import);
                 }
                 Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
             }
@@ -531,6 +538,26 @@ impl State {
             }
             Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
         }
+    }
+
+    /// After opening a file Daedalus read only in part: says what is not in the model (`skipped`) and what was passed over
+    /// (`notes`), and, for a file that is opened rather than imported, that Save writes a new `format` file beside it.
+    fn not_all_read(&mut self, path: &Path, skipped: &[String], notes: &[String], format: &str, import: bool) {
+        if skipped.is_empty() && notes.is_empty() {
+            return;
+        }
+        let mut lines = Vec::new();
+        if !skipped.is_empty() {
+            self.partial = !import;
+            lines.push("Daedalus does not read these yet, so they are not in the model:".to_string());
+            lines.extend(skipped.iter().map(|l| format!("•  {l}")));
+        }
+        lines.extend(notes.iter().map(|l| format!("Also: {l}.")));
+        if !skipped.is_empty() && !import {
+            lines.push(format!("Save writes a new {format} file beside it, so the file stays whole."));
+        }
+        let title = if skipped.is_empty() { format!("{} is read", short(path)) } else { format!("{} is not all read", short(path)) };
+        self.notice = Some(Notice { title, lines, copy: None });
     }
 
     /// Asks for a file: the desktop's own dialog (Minos on Yggdrasil) through the portal, else the built-in browser; starting
