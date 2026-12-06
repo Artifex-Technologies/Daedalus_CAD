@@ -37,7 +37,7 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 | Circle | C | centre, then radius (click or type); type `24s` to set segments |
 | Polygon | | centre, then radius; type `6s` to set sides |
 | Push/Pull | P | click a face, move, click; or type a distance. Typing again right after re-does it |
-| Eraser | E | click a face |
+| Eraser | E | click an edge, line or group (faces go through the right-click menu: Erase) |
 | Orbit / Pan (Hand) / Zoom | O / H / Z | left-drag with the tool; Shift+Z zooms to extents |
 
 - Mouse: middle-drag orbits, Shift+middle-drag (or right-drag) pans, the wheel zooms toward the cursor.
