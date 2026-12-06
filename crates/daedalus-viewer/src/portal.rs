@@ -27,6 +27,7 @@ fn globs(f: Format) -> Vec<&'static str> {
         Format::Stl => vec!["*.stl"],
         Format::Dae => vec!["*.dae"],
         Format::Dxf => vec!["*.dxf"],
+        Format::Gltf => vec!["*.glb"],
     }
 }
 
@@ -55,7 +56,13 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
         Purpose::Step | Purpose::PartStep => vec![("STEP (.step)", vec!["*.step", "*.stp"])],
         Purpose::FlatDxf => vec![("DXF flat pattern (.dxf)", vec!["*.dxf"])],
         Purpose::BendTable => vec![("Bend tables (.csv)", vec!["*.csv", "*.txt"]), ("All files", vec!["*"])],
-        Purpose::Export => vec![("STL", vec!["*.stl"]), ("OBJ", vec!["*.obj"]), ("DXF", vec!["*.dxf"]), ("COLLADA (.dae)", vec!["*.dae"])],
+        Purpose::Export => vec![
+            ("STL", vec!["*.stl"]),
+            ("OBJ", vec!["*.obj"]),
+            ("DXF", vec!["*.dxf"]),
+            ("COLLADA (.dae)", vec!["*.dae"]),
+            ("glTF binary (.glb)", vec!["*.glb"]),
+        ],
     }
 }
 
@@ -185,7 +192,7 @@ mod tests {
     #[test]
     fn save_offers_every_format_the_one_it_starts_in_first() {
         let f = filters(Purpose::SaveAs(Format::Obj));
-        assert_eq!(f.len(), 6);
+        assert_eq!(f.len(), 7);
         assert_eq!(f[0], (Format::Obj.label(), vec!["*.obj"]));
         assert_eq!(f[1].1, vec!["*.step", "*.stp"]);
         assert_eq!(filters(Purpose::SaveAs(Format::Step))[0].0, "STEP (.step): opens in every CAD program");
