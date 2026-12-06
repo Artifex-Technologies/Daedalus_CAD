@@ -635,28 +635,43 @@ impl Model {
         })
     }
 
-    /// Solid Tools on instances `first` and `second` of the open context (both must be closed solids), as SketchUp's: Union
-    /// and Outer Shell join them; Intersect keeps what they share; Subtract takes `first` away from `second` (and `first`
-    /// goes); Trim does the same but keeps `first`; Split leaves the three parts (each alone, and the shared part). The
-    /// results are new groups, all as one undo step. Returns their instance numbers.
-    pub fn solid_tool(&mut self, first: usize, second: usize, tool: SolidTool) -> Result<Vec<usize>, String> {
-        use crate::csg::{boolean, Op};
-        if first == second {
-            return Err("pick two different solids".into());
-        }
+    /// The closed solids that instances `members` of the open context make, in the world frame; every member that is no
+    /// solid is named in the error (none is dropped silently).
+    fn solid_meshes(&self, members: &[usize]) -> Result<Vec<Mesh>, String> {
         let w = self.scene.world(&self.open);
-        let solid = |i: usize| -> Result<Mesh, String> {
+        let mut meshes = Vec::new();
+        let mut bad = Vec::new();
+        for &i in members {
             let inst = *self.instances().get(i).ok_or("that is not a group or component here")?;
             let name = self.scene.defs.get(inst.def).map(|d| d.name.clone()).unwrap_or_default();
             let mut m = Mesh::new();
             self.scene.flatten_instance(&inst, &w, &mut m);
             let closed = HalfEdgeMesh::from_mesh(&m).map(|h| h.is_closed()).unwrap_or(false);
             if !closed || m.faces.is_empty() {
-                return Err(format!("{name} is not a solid (it must be closed all round, every edge between two faces)"));
+                bad.push(name);
+            } else {
+                meshes.push(m);
             }
-            Ok(m)
-        };
-        let (a, b) = (solid(first)?, solid(second)?);
+        }
+        match bad.len() {
+            0 => Ok(meshes),
+            1 => Err(format!("{} is not a solid (it must be closed all round, every edge between two faces)", bad[0])),
+            _ => Err(format!("{} are not solids (each must be closed all round, every edge between two faces)", bad.join(", "))),
+        }
+    }
+
+    /// Solid Tools on instances `first` and `second` of the open context (both must be closed solids), as SketchUp's: Union
+    /// and Outer Shell join them; Intersect keeps what they share; Subtract takes `first` away from `second` (and `first`
+    /// goes); Trim does the same but keeps `first`; Split leaves the three parts (each alone, and the shared part). The
+    /// results are new groups, all as one undo step. Returns their instance numbers. (Outer Shell over more than two:
+    /// [`Model::outer_shell`].)
+    pub fn solid_tool(&mut self, first: usize, second: usize, tool: SolidTool) -> Result<Vec<usize>, String> {
+        use crate::csg::{boolean, Op};
+        if first == second {
+            return Err("pick two different solids".into());
+        }
+        let mut both = self.solid_meshes(&[first, second])?.into_iter();
+        let (a, b) = (both.next().ok_or("nothing to join")?, both.next().ok_or("nothing to join")?);
         let results: Vec<Mesh> = match tool {
             SolidTool::Union | SolidTool::OuterShell => vec![boolean(&a, &b, Op::Union)],
             SolidTool::Intersect => vec![boolean(&a, &b, Op::Intersect)],
@@ -670,20 +685,44 @@ impl Model {
                 _ => "nothing is left".into(),
             });
         }
-        for r in &results {
+        let mut gone = if tool == SolidTool::Trim { vec![second] } else { vec![first, second] };
+        self.replace_with_solids(&mut gone, &results)
+    }
+
+    /// Outer Shell over `members`, two or more instances of the open context (all must be closed solids): the union of
+    /// them all, as one new group and one undo step; the members go. Members that touch or overlap fuse; ones that do not
+    /// stay separate pieces of the same group, as in SketchUp. Returns the new instance's number.
+    pub fn outer_shell(&mut self, members: &[usize]) -> Result<usize, String> {
+        use crate::csg::{boolean, Op};
+        let mut gone = members.to_vec();
+        gone.sort_unstable();
+        gone.dedup();
+        if gone.len() < 2 {
+            return Err("pick two solids at least".into());
+        }
+        let mut meshes = self.solid_meshes(&gone)?.into_iter();
+        let first = meshes.next().ok_or("nothing to join")?;
+        let shell = meshes.fold(first, |acc, m| boolean(&acc, &m, Op::Union));
+        let made = self.replace_with_solids(&mut gone, &[shell])?;
+        made.first().copied().ok_or_else(|| "nothing is left".to_string())
+    }
+
+    /// Instances `gone` of the open context become one new group for each of `results` (world frame), as one undo step.
+    /// Returns the new instances' numbers.
+    fn replace_with_solids(&mut self, gone: &mut [usize], results: &[Mesh]) -> Result<Vec<usize>, String> {
+        for r in results {
             HalfEdgeMesh::from_mesh(r).map_err(|e| format!("the result is not a clean surface ({e}); nothing was changed"))?;
         }
-        let mut gone = if tool == SolidTool::Trim { vec![second] } else { vec![first, second] };
         gone.sort_unstable_by(|x, y| y.cmp(x));
         self.edit_scene(|_, s, open| {
             let w = s.world(open);
             let back = w.inverse().ok_or(TopologyError::DegenerateNormal)?;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-            for &i in &gone {
+            for &i in gone.iter() {
                 ctx.instances.remove(i);
             }
             let mut made = Vec::new();
-            for r in &results {
+            for r in results {
                 let (lo, _) = r.bounds().ok_or_else(nothing)?;
                 let xf = Xform::translation(back.apply(lo));
                 let to_def = w.after(&xf).inverse().ok_or(TopologyError::DegenerateNormal)?;
@@ -1879,6 +1918,75 @@ mod tests {
         // loose geometry is no solid group
         let (mut m, a, _) = two_boxes();
         assert!(m.solid_tool(a, a, SolidTool::Union).is_err());
+    }
+
+    /// Box groups of the given corner and size (metres), each pushed up from a rectangle on the ground.
+    fn box_groups(boxes: &[([f64; 3], [f64; 3])]) -> (Model, Vec<usize>) {
+        let mut m = Model::new();
+        let mut ids = Vec::new();
+        for &(at, size) in boxes {
+            let f = m.add_rectangle(at, [size[0], 0.0, 0.0], [0.0, size[1], 0.0]).unwrap();
+            m.push_pull(f, size[2]).unwrap();
+            let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+            ids.push(m.make_group(&all, &[], false).unwrap());
+        }
+        (m, ids)
+    }
+
+    fn group_volume(m: &Model, i: usize) -> f64 {
+        let mut mesh = Mesh::new();
+        m.scene.flatten_instance(&m.instances()[i], &Xform::IDENTITY, &mut mesh);
+        HalfEdgeMesh::from_mesh(&mesh).unwrap().signed_volume()
+    }
+
+    #[test]
+    fn outer_shell_over_three_overlapping_boxes() {
+        // 2 m cubes at x = 0, 1 and 2: each overlaps the next by 1 m, the first and last only touch along a face
+        let (mut m, ids) = box_groups(&[([0.0; 3], [2.0; 3]), ([1.0, 0.0, 0.0], [2.0; 3]), ([2.0, 0.0, 0.0], [2.0; 3])]);
+        let made = m.outer_shell(&ids).unwrap();
+        assert_eq!(m.instances().len(), 1);
+        // one 4 x 2 x 2 bar
+        assert!((group_volume(&m, made) - 16.0).abs() < 1e-9);
+        assert!(m.undo());
+        assert_eq!(m.instances().len(), 3, "one undo step");
+        assert!(m.redo());
+        assert_eq!(m.instances().len(), 1);
+    }
+
+    #[test]
+    fn outer_shell_over_a_chain_where_only_neighbours_touch() {
+        // A (x 0..2) and B (1..3) overlap, B and C (2.5..4.5) overlap, A and C are 0.5 m apart: one 4.5 x 2 x 2 bar;
+        // the order of picking does not matter
+        let (mut m, ids) = box_groups(&[([0.0; 3], [2.0; 3]), ([1.0, 0.0, 0.0], [2.0; 3]), ([2.5, 0.0, 0.0], [2.0; 3])]);
+        let made = m.outer_shell(&[ids[2], ids[0], ids[1]]).unwrap();
+        assert_eq!(m.instances().len(), 1);
+        assert!((group_volume(&m, made) - 18.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn outer_shell_keeps_disjoint_solids_as_pieces_of_one_group() {
+        // two cubes far apart: SketchUp keeps them as separate pieces of one shell
+        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0; 3]), ([5.0, 0.0, 0.0], [2.0; 3]), ([0.0, 5.0, 0.0], [1.0; 3])]);
+        let made = m.outer_shell(&ids).unwrap();
+        assert_eq!(m.instances().len(), 1);
+        assert!((group_volume(&m, made) - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn outer_shell_needs_two_solids_and_names_non_solids() {
+        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0; 3]), ([5.0, 0.0, 0.0], [1.0; 3])]);
+        assert!(m.outer_shell(&[ids[0]]).is_err());
+        assert!(m.outer_shell(&[ids[0], ids[0]]).is_err(), "the same group twice is one");
+        assert!(m.outer_shell(&[]).is_err());
+        // two is still fine
+        assert!(m.outer_shell(&ids).is_ok());
+        // an open surface (a lone face, grouped) is no solid: it is named, and nothing changes
+        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0; 3]), ([5.0, 0.0, 0.0], [1.0; 3])]);
+        let f = m.add_rectangle([9.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let g = m.make_group(&[f], &[], false).unwrap();
+        let err = m.outer_shell(&[ids[0], ids[1], g]).unwrap_err();
+        assert!(err.contains("not a solid"), "{err}");
+        assert_eq!(m.instances().len(), 3, "nothing changed");
     }
 
     #[test]

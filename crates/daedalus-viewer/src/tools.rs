@@ -1842,6 +1842,7 @@ impl Tools {
             (t, _) if t.solid().is_some() && self.solid_first.is_none() => match t {
                 Tool::SolidSubtract => "Click the solid to take away (it goes), then the solid to take it from.",
                 Tool::SolidTrim => "Click the solid to trim with (it stays), then the solid to trim.",
+                Tool::OuterShell => "Click a solid group or component, then another. Or select three or more first, then click one of them.",
                 _ => "Click a solid group or component, then another.",
             },
             (Tool::OuterShell | Tool::SolidIntersect | Tool::SolidUnion | Tool::SolidSubtract | Tool::SolidTrim | Tool::SolidSplit, _) => {
