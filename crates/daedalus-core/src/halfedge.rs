@@ -31,6 +31,8 @@ pub enum TopologyError {
     /// The face has no usable normal (zero area), so it has no direction to push along.
     DegenerateNormal,
     ZeroDistance,
+    /// Pushing the face would take it through other faces of its own solid (and not out the other side of the whole solid).
+    PushedThrough,
 }
 
 impl fmt::Display for TopologyError {
@@ -45,6 +47,7 @@ impl fmt::Display for TopologyError {
             TopologyError::FaceOutOfRange(i) => write!(f, "face {i} does not exist"),
             TopologyError::DegenerateNormal => write!(f, "face has zero area"),
             TopologyError::ZeroDistance => write!(f, "distance must be non-zero"),
+            TopologyError::PushedThrough => write!(f, "the face would pass through other faces of the solid"),
         }
     }
 }
@@ -506,10 +509,21 @@ impl HalfEdgeMesh {
             return Err(TopologyError::DegenerateNormal);
         }
         let attached = self.all_loops(face).iter().flatten().any(|&h| self.half_edges[h as usize].twin != NONE);
+        if let Some(moved) = self.push_pull_by_moving(face, n, distance)? {
+            return Ok(moved);
+        }
         // the outline and the holes: each gets walls (a hole's run round the opening, facing into it)
         let loops: Vec<Vec<u32>> = std::iter::once(self.face_vertices(face)).chain(self.face_holes(face)).collect();
 
         let mut m = self.to_mesh();
+        if attached && distance < 0.0 {
+            // pushed into its own solid: never through other faces of it (the pocket's floor may end on the far face)
+            let corners: std::collections::BTreeSet<u32> = loops.iter().flatten().copied().collect();
+            if self.sweep_blocked(&m, face, &corners, n, distance) {
+                return Err(TopologyError::PushedThrough);
+            }
+        }
+        let first_new = m.positions.len() as u32;
         let tops: Vec<Vec<u32>> = loops
             .iter()
             .map(|ring| {
@@ -555,8 +569,86 @@ impl HalfEdgeMesh {
         }
         put(&mut m, far, color);
 
+        // a pocket whose floor lands on the face opposite, or flush with a face around it, is closed up (SketchUp)
+        let at = if attached {
+            let new: Vec<u32> = (first_new..m.positions.len() as u32).collect();
+            let last = m.faces.len() - 1;
+            crate::collapse::settle(&mut m, &new, last)
+        } else {
+            Some(m.faces.len() - 1)
+        };
         *self = Self::from_mesh(&m)?;
-        Ok(self.face_count() - 1)
+        Ok(at.unwrap_or(0).min(self.face_count().saturating_sub(1)))
+    }
+
+    /// Push/Pull of a face whose every edge borders another face, all of them at right angles to it: the face just moves and
+    /// those faces stretch (or shrink) to follow, as in SketchUp, with no walls stacked over the old ones. A face that comes
+    /// to lie on another one (flush with the surface it was raised from, or on the far side of the solid) merges with it and
+    /// the walls that shrank to nothing go. None when the face is not of that kind (the walls are built instead).
+    fn push_pull_by_moving(&mut self, face: usize, n: [f64; 3], distance: f64) -> Result<Option<usize>, TopologyError> {
+        let loops = self.all_loops(face);
+        if loops.iter().flatten().any(|&h| self.half_edges[h as usize].twin == NONE) {
+            return Ok(None);
+        }
+        let moved: std::collections::BTreeSet<u32> = loops.iter().flatten().map(|&h| self.half_edges[h as usize].origin).collect();
+        // every face at a moved corner must contain the direction of the push, or it would bend
+        let mut around: Vec<usize> = Vec::new();
+        for h in &self.half_edges {
+            if moved.contains(&h.origin) && h.face as usize != face {
+                around.push(h.face as usize);
+            }
+        }
+        around.sort_unstable();
+        around.dedup();
+        for &f in &around {
+            if dot(self.face_normal(f), n).abs() > 1e-6 {
+                return Ok(None);
+            }
+        }
+
+        let before = self.to_mesh();
+        let volume_before = crate::inspect::signed_volume(&before);
+        let blocked = self.sweep_blocked(&before, face, &moved, n, distance);
+        let mut m = before;
+        for &v in &moved {
+            let p = m.positions[v as usize];
+            m.positions[v as usize] = [p[0] + n[0] * distance, p[1] + n[1] * distance, p[2] + n[2] * distance];
+        }
+        if blocked {
+            // through the whole of a solid that is one closed piece: it comes out the other side, inside out, and turns
+            // right side out again, as a box pushed past its bottom becomes a box below it
+            let pieces = pieces(&m);
+            if pieces != 1 || volume_before <= 0.0 || crate::inspect::signed_volume(&m) >= 0.0 || !self.is_closed() {
+                return Err(TopologyError::PushedThrough);
+            }
+            for ring in m.faces.iter_mut().chain(m.holes.iter_mut().flatten()) {
+                ring.reverse();
+            }
+        }
+        let moved: Vec<u32> = moved.into_iter().collect();
+        let at = crate::collapse::settle(&mut m, &moved, face);
+        *self = Self::from_mesh(&m)?;
+        Ok(Some(at.unwrap_or(0).min(self.face_count().saturating_sub(1))))
+    }
+
+    /// Whether the face, moved by `distance` along `n`, would cross faces of its own solid before its end (touching them at
+    /// the end, flush, is not crossing). Sampled inside each triangle of the face.
+    fn sweep_blocked(&self, mesh: &Mesh, face: usize, moved: &std::collections::BTreeSet<u32>, n: [f64; 3], distance: f64) -> bool {
+        let group = pieces_of(mesh);
+        let dir = n.map(|c| c * distance.signum());
+        let reach = distance.abs();
+        let slack = mesh.tolerance() * 100.0;
+        let others: Vec<[[f64; 3]; 3]> = (0..mesh.faces.len())
+            .filter(|&f| f != face && group[f] == group[face] && !mesh.faces[f].iter().any(|v| moved.contains(v)))
+            .flat_map(|f| mesh.triangulate_face(f).into_iter().map(move |t| t.map(|v| mesh.positions[v as usize])))
+            .collect();
+        let samples = mesh.triangulate_face(face).into_iter().flat_map(|t| {
+            let c = t.map(|v| mesh.positions[v as usize]);
+            let mid = [0, 1, 2].map(|i| (c[0][i] + c[1][i] + c[2][i]) / 3.0);
+            let towards = move |a: [f64; 3]| [0, 1, 2].map(|i| a[i] + (mid[i] - a[i]) * 0.1);
+            [mid, towards(c[0]), towards(c[1]), towards(c[2])]
+        });
+        samples.into_iter().any(|o| others.iter().any(|&tri| ray_triangle(o, dir, tri).is_some_and(|t| t > slack && t < reach - slack)))
     }
 
     /// Nearest face hit by a ray, as (face index, distance along the ray).
@@ -719,7 +811,7 @@ pub(crate) fn closing(mesh: &Mesh, mut ring: Vec<u32>, tol: f64) -> Option<Closi
 }
 
 /// Whether `p` lies inside the polygon `ring` (in the plane with this normal), seen along the normal's main axis.
-fn point_in_ring(ring: &[[f64; 3]], p: [f64; 3], normal: [f64; 3]) -> bool {
+pub(crate) fn point_in_ring(ring: &[[f64; 3]], p: [f64; 3], normal: [f64; 3]) -> bool {
     let a = normal.map(f64::abs);
     let (x, y) = if a[0] >= a[1] && a[0] >= a[2] {
         (1, 2)
@@ -748,6 +840,42 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// For every face, the number of the connected piece (faces sharing a vertex) it is in.
+fn pieces_of(m: &Mesh) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..m.faces.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut owner: HashMap<u32, usize> = HashMap::new();
+    for (f, ring) in m.faces.iter().enumerate() {
+        // the openings too: a block on a slab touches the slab's top only at the opening's corners
+        for &v in ring.iter().chain(m.holes_of(f).iter().flatten()) {
+            match owner.get(&v) {
+                Some(&g) => {
+                    let (a, b) = (find(&mut parent, f), find(&mut parent, g));
+                    parent[a] = b;
+                }
+                None => {
+                    owner.insert(v, f);
+                }
+            }
+        }
+    }
+    (0..m.faces.len()).map(|f| find(&mut parent, f)).collect()
+}
+
+/// How many connected pieces the mesh's faces make.
+fn pieces(m: &Mesh) -> usize {
+    let mut p = pieces_of(m);
+    p.sort_unstable();
+    p.dedup();
+    p.len()
 }
 
 /// Moller-Trumbore ray/triangle intersection, two-sided. Returns the ray parameter.

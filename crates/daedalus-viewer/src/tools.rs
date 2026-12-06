@@ -1601,9 +1601,8 @@ impl Tools {
         };
         match &self.op {
             Op::Push { face, distance, .. } if *distance != 0.0 => {
-                let mut m = model.mesh().clone();
-                m.push_pull(*face, *distance).ok()?;
-                Some(m)
+                // the same edit as the commit, merge included
+                model.push_pull_preview(*face, *distance).ok()
             }
             // Move with Ctrl: the faces stay, and a copy follows the mouse
             Op::Move { t, base, cursor: Some(c), .. } if self.copy && !t.faces.is_empty() => {
