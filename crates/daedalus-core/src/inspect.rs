@@ -811,7 +811,7 @@ mod tests {
             }
         }
         // drop the first cube's top (z = 1) and the second cube's bottom (z = 1)
-        m.faces.remove(6 + 0);
+        m.faces.remove(6);
         m.faces.remove(0);
         m
     }
