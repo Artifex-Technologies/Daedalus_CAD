@@ -56,7 +56,9 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 
 ## Solid inspector
 Checks whether a model is a valid solid (open borders, non-manifold edges, flipped or inverted
-faces, duplicate and zero-area faces, short edges, stray vertices) and repairs what it can.
+faces, duplicate and zero-area faces, short edges, stray vertices, stray lines) and repairs what it can: welds
+vertices within the tolerance, fills holes (including two holes meeting at a corner and holes that are not flat),
+takes out fins and internal faces that make an edge non-manifold, and drops lines that are not on a face.
 ```sh
 cargo run -p daedalus-app -- inspect model.stl                 # report; exit code 1 if not a solid
 cargo run -p daedalus-app -- inspect model.stl --fix fixed.stl # repair and write

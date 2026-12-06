@@ -5,8 +5,9 @@
 //! interchange [`Mesh`] because broken geometry (non-manifold edges, mixed
 //! winding) cannot be represented by `HalfEdgeMesh`.
 
+use crate::triangulate::triangulate;
 use crate::Mesh;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 pub const DEFAULT_TOLERANCE: f64 = 1e-4;
 
@@ -30,6 +31,8 @@ pub enum IssueKind {
     UnusedVertex,
     /// Distinct vertices at (nearly) the same position.
     CoincidentVertices,
+    /// A drawn line that is not an edge of any face.
+    StrayEdge,
 }
 
 impl IssueKind {
@@ -44,17 +47,18 @@ impl IssueKind {
             IssueKind::ShortEdge => "short edge",
             IssueKind::UnusedVertex => "unused vertex",
             IssueKind::CoincidentVertices => "coincident vertices",
+            IssueKind::StrayEdge => "stray edge (line not on a face)",
         }
     }
 
     /// Kinds that stop a mesh from being a valid solid. Short edges, unused
-    /// vertices and coincident vertices are reported but do not by themselves.
+    /// vertices, coincident vertices and stray edges are reported but do not by themselves.
     pub fn breaks_solid(self) -> bool {
-        !matches!(self, IssueKind::ShortEdge | IssueKind::UnusedVertex | IssueKind::CoincidentVertices)
+        !matches!(self, IssueKind::ShortEdge | IssueKind::UnusedVertex | IssueKind::CoincidentVertices | IssueKind::StrayEdge)
     }
 }
 
-pub const ALL_KINDS: [IssueKind; 9] = [
+pub const ALL_KINDS: [IssueKind; 10] = [
     IssueKind::SurfaceBorder,
     IssueKind::NonManifoldEdge,
     IssueKind::InconsistentWinding,
@@ -64,6 +68,7 @@ pub const ALL_KINDS: [IssueKind; 9] = [
     IssueKind::ShortEdge,
     IssueKind::UnusedVertex,
     IssueKind::CoincidentVertices,
+    IssueKind::StrayEdge,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,8 +132,38 @@ fn key(a: u32, b: u32) -> (u32, u32) {
     }
 }
 
-fn quantize(p: [f64; 3], tol: f64) -> (i64, i64, i64) {
-    ((p[0] / tol).round() as i64, (p[1] / tol).round() as i64, (p[2] / tol).round() as i64)
+/// For every vertex the lowest-numbered vertex within `tol` of it that is itself kept (a vertex is its own when none is). Points are
+/// binned in cells `tol` wide and the 27 cells round a point are searched, so two points a hair apart on either side of a cell
+/// border still meet.
+fn weld_map(positions: &[[f64; 3]], tol: f64) -> Vec<u32> {
+    let cell = tol.max(1e-12);
+    let at = |p: [f64; 3]| ((p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64, (p[2] / cell).floor() as i64);
+    let mut kept: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+    let mut map = Vec::with_capacity(positions.len());
+    for (i, &p) in positions.iter().enumerate() {
+        let (cx, cy, cz) = at(p);
+        let mut found: Option<u32> = None;
+        for (dx, dy, dz) in (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| (x, y, z)))) {
+            for &k in kept.get(&(cx + dx, cy + dy, cz + dz)).into_iter().flatten() {
+                if dist(p, positions[k as usize]) <= tol && found.is_none_or(|f| k < f) {
+                    found = Some(k);
+                }
+            }
+        }
+        match found {
+            Some(k) => map.push(k),
+            None => {
+                kept.entry((cx, cy, cz)).or_default().push(i as u32);
+                map.push(i as u32);
+            }
+        }
+    }
+    map
+}
+
+/// The undirected edges of every face outline and hole loop.
+fn face_edge_set(mesh: &Mesh) -> HashSet<(u32, u32)> {
+    mesh.faces.iter().chain(mesh.holes.iter().flatten()).flat_map(|f| ring_edges(f)).map(|(a, b)| key(a, b)).collect()
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -247,14 +282,21 @@ pub fn inspect(mesh: &Mesh, tol: f64) -> Report {
         }
     }
 
-    let mut at: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
-    for (i, &p) in mesh.positions.iter().enumerate() {
-        at.entry(quantize(p, tol)).or_default().push(i as u32);
+    let mut at: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (i, k) in weld_map(&mesh.positions, tol).into_iter().enumerate() {
+        at.entry(k).or_default().push(i as u32);
     }
     let mut groups: Vec<_> = at.into_values().filter(|g| g.len() > 1).collect();
     groups.sort();
     for vertices in groups {
         issues.push(Issue { kind: IssueKind::CoincidentVertices, faces: vec![], vertices });
+    }
+
+    let drawn = face_edge_set(mesh);
+    for &[a, b] in &mesh.lines {
+        if a == b || !drawn.contains(&key(a, b)) {
+            issues.push(Issue { kind: IssueKind::StrayEdge, faces: vec![], vertices: vec![a, b] });
+        }
     }
 
     let mut volume = None;
@@ -280,6 +322,8 @@ pub struct RepairSummary {
     pub removed_unused_vertices: usize,
     pub reoriented_faces: usize,
     pub filled_holes: usize,
+    pub removed_non_manifold_faces: usize,
+    pub removed_stray_edges: usize,
     pub inverted_solids_flipped: usize,
 }
 
@@ -291,21 +335,15 @@ impl RepairSummary {
 
 /// Repairs what can be fixed automatically: welds coincident vertices, drops
 /// degenerate and duplicate faces and unused vertices, makes winding
-/// consistent, fills simple holes, and flips inverted closed solids.
-/// Non-manifold edges are left alone; run [`inspect`] on the result.
+/// consistent, fills holes, drops stray lines, takes out the faces that make an edge
+/// non-manifold (a fin or an internal face), and flips inverted closed solids. A
+/// non-manifold edge between real solid faces has no right answer: run [`inspect`] on the result.
 pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     let mut s = RepairSummary::default();
 
     // 1. Weld vertices that coincide within the tolerance.
-    let mut first: HashMap<(i64, i64, i64), u32> = HashMap::new();
-    let mut remap = Vec::with_capacity(mesh.positions.len());
-    for (i, &p) in mesh.positions.iter().enumerate() {
-        let id = *first.entry(quantize(p, tol)).or_insert(i as u32);
-        if id != i as u32 {
-            s.welded_vertices += 1;
-        }
-        remap.push(id);
-    }
+    let remap = weld_map(&mesh.positions, tol);
+    s.welded_vertices = remap.iter().enumerate().filter(|&(i, &r)| r != i as u32).count();
 
     // 2. Rebuild faces, dropping degenerate ones (each keeps its holes, welded the same way).
     let weld = |f: &Vec<u32>| {
@@ -344,11 +382,20 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     let mut keep = fresh.iter();
     holes.retain(|_| *keep.next().expect("one each"));
 
+    // 3b. Faces that make an edge non-manifold go, the likeliest strays first.
+    s.removed_non_manifold_faces = drop_non_manifold(&mut faces, &mut holes);
+
+    // 3c. Lines that are not an edge of any face go (a line along a face edge stays).
+    let drawn: HashSet<(u32, u32)> =
+        faces.iter().chain(holes.iter().flatten()).flat_map(|f| ring_edges(f)).map(|(a, b)| key(a, b)).collect();
+    let lines: Vec<[u32; 2]> =
+        mesh.lines.iter().map(|l| l.map(|v| remap[v as usize])).filter(|&[a, b]| a != b && drawn.contains(&key(a, b))).collect();
+    s.removed_stray_edges = mesh.lines.len() - lines.len();
+
     // 4. Compact vertices to those still used.
     // Original order is kept so repairing a clean mesh returns it unchanged.
     let mut used = vec![false; mesh.positions.len()];
     faces.iter().chain(holes.iter().flatten()).flatten().for_each(|&v| used[v as usize] = true);
-    mesh.lines.iter().flatten().for_each(|&v| used[v as usize] = true);
     let mut new_index = vec![u32::MAX; mesh.positions.len()];
     let mut positions = Vec::new();
     for (i, _) in used.iter().enumerate().filter(|(_, &u)| u) {
@@ -356,8 +403,7 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
         positions.push(mesh.positions[i]);
     }
     faces.iter_mut().chain(holes.iter_mut().flatten()).flatten().for_each(|v| *v = new_index[*v as usize]);
-    let lines: Vec<[u32; 2]> =
-        mesh.lines.iter().map(|l| l.map(|v| new_index[v as usize])).filter(|l| l[0] != u32::MAX && l[1] != u32::MAX).collect();
+    let lines: Vec<[u32; 2]> = lines.iter().map(|l| l.map(|v| new_index[v as usize])).collect();
     let seams: Vec<[u32; 2]> =
         mesh.seams.iter().map(|l| l.map(|v| new_index[v as usize])).filter(|l| l[0] != u32::MAX && l[1] != u32::MAX).collect();
     s.removed_unused_vertices = mesh.positions.len() - s.welded_vertices - positions.len();
@@ -429,7 +475,42 @@ fn make_consistent(faces: &mut [Vec<u32>]) -> usize {
     flipped
 }
 
-/// Closes simple boundary loops with a polygon (or a fan when non-planar).
+/// Takes out faces until no edge has more than two. A face is taken by how many non-manifold edges it has, then how many open
+/// edges (a fin hangs by one edge and is open elsewhere), then the later it was added.
+fn drop_non_manifold(faces: &mut Vec<Vec<u32>>, holes: &mut Vec<Vec<Vec<u32>>>) -> usize {
+    let adj = edge_faces(faces);
+    let mut count: HashMap<(u32, u32), usize> = adj.iter().map(|(&e, f)| (e, f.len())).collect();
+    let mut bad: BTreeSet<(u32, u32)> = count.iter().filter(|&(_, &n)| n > 2).map(|(&e, _)| e).collect();
+    let mut alive = vec![true; faces.len()];
+    let mut removed = 0;
+    while let Some(&e) = bad.iter().next() {
+        let score = |f: usize| {
+            let edges: Vec<_> = ring_edges(&faces[f]).map(|(a, b)| key(a, b)).collect();
+            let nm = edges.iter().filter(|e| count[e] > 2).count();
+            let open = edges.iter().filter(|e| count[e] == 1).count();
+            (nm, open, f)
+        };
+        let worst = bad.iter().flat_map(|e| &adj[e]).copied().filter(|&f| alive[f]).max_by_key(|&f| score(f)).unwrap_or(adj[&e][0]);
+        alive[worst] = false;
+        removed += 1;
+        for (a, b) in ring_edges(&faces[worst]) {
+            let k = key(a, b);
+            let n = count.get_mut(&k).expect("counted");
+            *n -= 1;
+            if *n <= 2 {
+                bad.remove(&k);
+            }
+        }
+    }
+    let mut keep = alive.iter();
+    faces.retain(|_| *keep.next().expect("one each"));
+    let mut keep = alive.iter();
+    holes.retain(|_| *keep.next().expect("one each"));
+    removed
+}
+
+/// Closes boundary loops: a flat one with a polygon, any other one with triangles cut by ear clipping in the loop's own plane. A
+/// loop that touches itself at a vertex (two holes meeting at a corner) is cut into the loops it is made of.
 fn fill_holes(positions: &[[f64; 3]], faces: &mut Vec<Vec<u32>>, tol: f64) -> usize {
     let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
     for f in faces.iter() {
@@ -447,44 +528,34 @@ fn fill_holes(positions: &[[f64; 3]], faces: &mut Vec<Vec<u32>>, tol: f64) -> us
     }
 
     let mut done: HashSet<(u32, u32)> = HashSet::new();
+    let mut loops: Vec<Vec<u32>> = Vec::new();
+    for &(a0, _) in &starts {
+        // walk on along unused boundary edges; arriving at a vertex already on the walk closes a loop
+        let (mut path, mut cur) = (vec![a0], a0);
+        while let Some(&b) = next.get(&cur).and_then(|n| n.iter().find(|&&b| !done.contains(&(cur, b)))) {
+            done.insert((cur, b));
+            if let Some(k) = path.iter().position(|&v| v == b) {
+                loops.push(path.split_off(k));
+            }
+            path.push(b);
+            cur = b;
+        }
+    }
+
     let mut filled = 0;
-    let mut new_faces = Vec::new();
-    for &(a0, b0) in &starts {
-        if done.contains(&(a0, b0)) {
-            continue;
-        }
-        let mut ring = vec![a0];
-        let (mut a, mut b) = (a0, b0);
-        let mut closed = false;
-        loop {
-            done.insert((a, b));
-            if b == a0 {
-                closed = true;
-                break;
-            }
-            ring.push(b);
-            let Some(n) = next.get(&b) else { break };
-            if n.len() != 1 || ring.len() > starts.len() {
-                break;
-            }
-            a = b;
-            b = n[0];
-        }
-        if !closed || ring.len() < 3 {
+    for mut ring in loops {
+        if ring.len() < 3 {
             continue;
         }
         // The existing surface runs along the loop; the patch must run against it.
         ring.reverse();
         if is_planar(positions, &ring, tol) {
-            new_faces.push(ring);
+            faces.push(ring);
         } else {
-            for i in 1..ring.len() - 1 {
-                new_faces.push(vec![ring[0], ring[i], ring[i + 1]]);
-            }
+            faces.extend(triangulate(positions, &ring).into_iter().map(|t| t.to_vec()));
         }
         filled += 1;
     }
-    faces.extend(new_faces);
     filled
 }
 
@@ -675,5 +746,119 @@ mod tests {
         let (fixed, s) = repair(&cube(), TOL);
         assert!(!s.changed_anything(), "{s:?}");
         assert_eq!(fixed, cube());
+    }
+
+    #[test]
+    fn vertices_across_a_cell_border_are_coincident_and_welded() {
+        // 0.4 and 0.6 tolerances apart, either side of a rounding border
+        let mut m = cube();
+        m.add_vertex([0.4 * TOL, 0.0, 0.0]);
+        m.add_vertex([0.9 * TOL, 0.0, 0.0]);
+        let r = inspect(&m, TOL);
+        assert_eq!(r.count(IssueKind::CoincidentVertices), 1);
+        assert_eq!(r.issues.iter().find(|i| i.kind == IssueKind::CoincidentVertices).unwrap().vertices, vec![0, 8, 9]);
+        let (fixed, s) = repair(&m, TOL);
+        assert_eq!(s.welded_vertices, 2);
+        assert_eq!(fixed.positions.len(), 8);
+
+        let mut border = Mesh::new();
+        border.add_vertex([0.4999 * TOL, 0.0, 0.0]);
+        border.add_vertex([0.5001 * TOL, 0.0, 0.0]);
+        assert_eq!(inspect(&border, TOL).count(IssueKind::CoincidentVertices), 1);
+    }
+
+    #[test]
+    fn stray_edge_is_reported_and_repair_drops_it() {
+        let mut m = cube();
+        m.lines.push([0, 1]); // along a face edge: not stray
+        m.lines.push([0, 7]); // through the inside
+        m.lines.push([3, 3]);
+        let r = inspect(&m, TOL);
+        assert_eq!(r.count(IssueKind::StrayEdge), 2);
+        assert!(r.is_solid(), "a stray line alone does not break the solid");
+        let (fixed, s) = repair(&m, TOL);
+        assert_eq!(s.removed_stray_edges, 2);
+        assert_eq!(fixed.lines, vec![[0, 1]]);
+        assert_eq!(inspect(&fixed, TOL).count(IssueKind::StrayEdge), 0);
+    }
+
+    #[test]
+    fn repair_takes_a_fin_off_a_solid() {
+        let mut m = cube();
+        let v = m.add_vertex([0.5, -1.0, 0.0]);
+        m.add_face(vec![0, 1, v]); // a third face on the edge 0-1
+        assert_eq!(inspect(&m, TOL).count(IssueKind::NonManifoldEdge), 1);
+        let (fixed, s) = repair(&m, TOL);
+        assert_eq!(s.removed_non_manifold_faces, 1);
+        let r = inspect(&fixed, TOL);
+        assert!(r.is_solid(), "{:?}", r.issues);
+        assert_eq!(fixed.faces.len(), 6);
+        assert!((r.volume.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// Two unit cubes meeting at one corner, each missing its top or bottom face there: the openings touch at that corner.
+    fn two_cubes_pinched() -> Mesh {
+        let mut m = Mesh::new();
+        let vid = |m: &mut Mesh, p: [f64; 3]| match m.positions.iter().position(|&q| q == p) {
+            Some(i) => i as u32,
+            None => m.add_vertex(p),
+        };
+        for o in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]] {
+            let c: Vec<u32> =
+                (0..8).map(|i| vid(&mut m, [o[0] + (i & 1) as f64, o[1] + ((i >> 1) & 1) as f64, o[2] + (i >> 2) as f64])).collect();
+            for f in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+                m.add_face(f.iter().map(|&i| c[i]).collect());
+            }
+        }
+        // drop the first cube's top (z = 1) and the second cube's bottom (z = 1)
+        m.faces.remove(6);
+        m.faces.remove(0);
+        m
+    }
+
+    #[test]
+    fn repair_fills_two_holes_that_touch_at_a_corner() {
+        let m = two_cubes_pinched();
+        assert_eq!(inspect(&m, TOL).count(IssueKind::SurfaceBorder), 8);
+        let (fixed, s) = repair(&m, TOL);
+        assert_eq!(s.filled_holes, 2);
+        let r = inspect(&fixed, TOL);
+        assert!(r.is_solid(), "{:?}", r.issues);
+        assert!((r.volume.unwrap() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_bent_concave_hole_is_filled_without_folding_over() {
+        // an L-shaped prism, open on top, one top corner lifted so the opening is not flat; the ring starts at a corner the
+        // old fan from the first vertex folded over
+        let l = [[2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0], [0.0, 0.0]];
+        let mut m = Mesh::new();
+        for z in [0.0, 1.0] {
+            for (i, p) in l.iter().enumerate() {
+                let lift = if z == 1.0 && i == 4 { 0.3 } else { 0.0 };
+                m.add_vertex([p[0], p[1], z + lift]);
+            }
+        }
+        m.add_face((0..6).rev().collect()); // bottom, facing down
+        for i in 0..6u32 {
+            let j = (i + 1) % 6;
+            m.add_face(vec![i, j, j + 6, i + 6]);
+        }
+        let before = m.faces.len();
+        let (fixed, s) = repair(&m, TOL);
+        assert_eq!(s.filled_holes, 1);
+        assert!(fixed.faces.len() > before, "cut into triangles");
+        // seen from above the patch triangles tile the L (area 3) and none of them runs backwards
+        let tris = &fixed.faces[before..];
+        let signed: Vec<f64> = tris
+            .iter()
+            .map(|t| {
+                let p = |i: usize| fixed.positions[t[i] as usize];
+                ((p(1)[0] - p(0)[0]) * (p(2)[1] - p(0)[1]) - (p(2)[0] - p(0)[0]) * (p(1)[1] - p(0)[1])) / 2.0
+            })
+            .collect();
+        assert!(signed.iter().all(|&a| a > 0.0), "{signed:?}");
+        assert!((signed.iter().map(|a| a.abs()).sum::<f64>() - 3.0).abs() < 1e-9);
+        assert!(inspect(&fixed, TOL).count(IssueKind::SurfaceBorder) == 0);
     }
 }
