@@ -24,11 +24,13 @@ pub enum Format {
     Stl,
     Dae,
     Dxf,
+    /// glTF 2.0 binary (`.glb`): write only.
+    Gltf,
 }
 
 impl Format {
     /// What the Save dialog offers, in its order: STEP first, the format new models start in.
-    pub const SAVE: [Format; 6] = [Format::Step, Format::Native, Format::Obj, Format::Stl, Format::Dae, Format::Dxf];
+    pub const SAVE: [Format; 7] = [Format::Step, Format::Native, Format::Obj, Format::Stl, Format::Dae, Format::Dxf, Format::Gltf];
 
     /// The format a file is in, by its ending; None for one Daedalus does not write (`.skp`, `.dskp`).
     pub fn of(path: &Path) -> Option<Format> {
@@ -45,6 +47,7 @@ impl Format {
             Format::Stl => &["stl"],
             Format::Dae => &["dae"],
             Format::Dxf => &["dxf"],
+            Format::Gltf => &["glb"],
         }
     }
 
@@ -62,6 +65,7 @@ impl Format {
             Format::Stl => "STL (.stl)",
             Format::Dae => "COLLADA (.dae)",
             Format::Dxf => "DXF (.dxf)",
+            Format::Gltf => "glTF binary (.glb)",
         }
     }
 }
@@ -115,7 +119,7 @@ pub fn left_out(format: Format, scene: &Scene) -> Vec<String> {
     }
 }
 
-/// OBJ, STL, DAE and DXF as Daedalus writes them: the model as one mesh of faces, in metres.
+/// OBJ, STL, DAE, DXF and GLB as Daedalus writes them: the model as one mesh of faces, in metres.
 fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     let mut out = Vec::new();
     let flat = scene.flatten();
@@ -136,13 +140,13 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if !n.axes.is_default() {
         out.push("the drawing axes".into());
     }
-    if flat.colors.iter().any(|c| c.is_some()) {
+    if format != Format::Gltf && flat.colors.iter().any(|c| c.is_some()) {
         out.push("colours".into());
     }
     if !scene.textures.is_empty() {
         out.push(count(scene.textures.len(), "texture", "textures"));
     }
-    if !flat.lines.is_empty() {
+    if !flat.lines.is_empty() && format != Format::Gltf {
         out.push(count(flat.lines.len(), "loose line", "loose lines"));
     }
     let edges: std::collections::HashSet<(u32, u32)> = flat.edges().into_iter().collect();
@@ -151,10 +155,10 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if !soft.is_empty() {
         out.push(format!("{} (every edge is drawn)", count(soft.len(), "soft edge", "soft edges")));
     }
-    // OBJ and COLLADA keep faces of any shape but no holes; STL and DXF only triangles
+    // OBJ and COLLADA keep faces of any shape but no holes; STL, DXF and glTF only triangles
     let holed = (0..flat.faces.len()).filter(|&f| !flat.holes_of(f).is_empty()).count();
     match format {
-        Format::Stl | Format::Dxf => {
+        Format::Stl | Format::Dxf | Format::Gltf => {
             let shaped = (0..flat.faces.len()).filter(|&f| flat.faces[f].len() > 3 || !flat.holes_of(f).is_empty()).count();
             if shaped > 0 {
                 out.push(format!("the faces' shapes ({} written as triangles)", count(shaped, "face", "faces")));
@@ -172,7 +176,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
         out.push(format!("{} (as their faces)", count(parts, "sheet-metal part", "sheet-metal parts")));
     }
     // COLLADA says its unit; the others hold bare numbers, which Daedalus writes in metres
-    if format != Format::Dae && !flat.faces.is_empty() {
+    if !matches!(format, Format::Dae | Format::Gltf) && !flat.faces.is_empty() {
         out.push("the length unit (the file holds plain numbers, in metres)".into());
     }
     out
@@ -236,7 +240,7 @@ mod tests {
         assert_eq!(Format::of(Path::new("a.daedalus")), Some(Format::Native));
         assert_eq!(Format::of(Path::new("a.skp")), None);
         assert_eq!(Format::of(Path::new("a")), None);
-        assert_eq!(Format::SAVE.map(Format::extension), ["step", "ddls", "obj", "stl", "dae", "dxf"]);
+        assert_eq!(Format::SAVE.map(Format::extension), ["step", "ddls", "obj", "stl", "dae", "dxf", "glb"]);
     }
 
     fn square() -> Mesh {
@@ -289,6 +293,11 @@ mod tests {
                 "the faces' shapes (1 face written as triangles)",
                 "the length unit (the file holds plain numbers, in metres)"
             ]
+        );
+        // glTF keeps colours, loose lines and the unit (it is always metres), and writes triangles
+        assert_eq!(
+            left_out(Format::Gltf, &s),
+            vec!["groups and components (all written as one mesh)", "1 guide", "the faces' shapes (1 face written as triangles)"]
         );
         assert!(left_out(Format::Obj, &s).iter().all(|l| !l.contains("triangles")), "OBJ keeps a square a square");
         assert_eq!(left_out(Format::Step, &s), vec!["1 guide".to_string()], "STEP keeps the rest");

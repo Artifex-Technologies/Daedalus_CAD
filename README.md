@@ -107,13 +107,14 @@ no source from those projects is used.
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Stress testing (linear static FEA)
 
-Known limitations: no hide, layers or scenes; no glTF export; no sheet layouts with vector PDF/DXF output.
+Known limitations: no hide, layers or scenes; no sheet layouts with vector PDF/DXF output.
 
 ## Format status
 | Format | Status | Notes |
 |---|---|---|
 | STL, OBJ | import + export | hand-written parsers; STL's corners closer than a millionth of the model's size are welded into one vertex on import (a triangle that collapses is left out) |
 | DXF | import + export | ASCII and binary. Reads `3DFACE`, polyface meshes, `LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (bulges too; arcs and circles as segments that are one arc or circle again), and `BLOCK`s placed by `INSERT` (scale, rotation, extrusion direction) as components; `$INSUNITS` sets the scale and the units shown. Layers are not kept (Daedalus has none yet). Every other entity (text, splines, hatches, dimensions...) is named in a message on opening, with how many. Writes `3DFACE` |
+| GLB (glTF 2.0 binary) | export | triangles with flat normals, one primitive per paint colour (`baseColorFactor`), loose lines as lines; Y-up and metres, as glTF is (the model is turned from Z-up on the way out); textures are not written |
 | DAE | import + export | triangles, polylist, polygons; no materials or transforms |
 | JPEG/PNG/TIFF/BMP/DIB | load | `image` crate |
 | PSD | load | flattened composite only (`psd` crate) |
