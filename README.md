@@ -102,7 +102,7 @@ no source from those projects is used.
 - Modify: move, rotate, scale, offset, follow-me, eraser
 - Groups and components (shared definitions)
 - Materials and styles, edge rendering, section planes
-- Solid operations (Solid Tools) and a watertightness guard (Solid Inspector)
+- Solid operations (Solid Tools; Outer Shell takes any number of solids) and a watertightness guard (Solid Inspector)
 - Native save format; SKP read through `skp-convert` instead of the SDK
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Stress testing (linear static FEA)

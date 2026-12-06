@@ -1881,6 +1881,25 @@ impl State {
                 self.message = Some("Click a group or component that is a solid.".into());
                 return;
             };
+            // Outer Shell over a selection of two or more groups: the clicked one joins them
+            if kind == daedalus_core::model::SolidTool::OuterShell && self.tools.instances.len() >= 2 {
+                self.tools.solid_first = None;
+                let mut members = self.tools.instances.clone();
+                members.push(inst);
+                match self.model.outer_shell(&members) {
+                    Ok(made) => {
+                        self.tools.model_changed();
+                        self.tools.instances = vec![made];
+                        self.message = Some("Outer Shell: one solid group.".into());
+                    }
+                    Err(e) => {
+                        self.tools.instances.clear();
+                        self.message = Some(format!("Outer Shell: {e}."));
+                    }
+                }
+                self.after_edit();
+                return;
+            }
             match self.tools.solid_first {
                 None => {
                     self.tools.solid_first = Some(inst);
