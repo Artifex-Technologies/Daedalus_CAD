@@ -923,7 +923,8 @@ impl Tools {
 
     pub fn highlight(&self) -> Vec<usize> {
         match (self.tool, &self.op) {
-            (Tool::PushPull | Tool::Eraser, Op::Idle) => self.hover_face.into_iter().collect(),
+            (Tool::PushPull, Op::Idle) => self.hover_face.into_iter().collect(),
+            (Tool::Eraser, Op::Idle) => Vec::new(),
             (Tool::PushPull, _) => Vec::new(),
             (t, Op::Idle) if t.transforms() && !self.has_selection() => self.hover_face.into_iter().collect(),
             _ => self.selected.clone(),
@@ -1328,12 +1329,8 @@ impl Tools {
                 model.erase_instances(&[c.hit.and_then(|h| h.instance).expect("checked")]).map_err(|e| e.to_string())?;
                 self.model_changed();
             }
-            (Tool::Eraser, _) => {
-                if let Some(face) = c.hit.and_then(|h| h.face) {
-                    model.erase_face(face).map_err(|e| e.to_string())?;
-                    self.model_changed();
-                }
-            }
+            // a face under the pointer is left alone: faces go only through the right-click menu (SketchUp)
+            (Tool::Eraser, _) => {}
             (Tool::Line, Op::Idle) => {
                 if let Some(h) = c.hit {
                     self.op = Op::Line { plane: h.plane, last: h.point, cursor: None, axis: None };
@@ -1864,7 +1861,7 @@ impl Tools {
             (Tool::Circle | Tool::Polygon, _) => "Select radius point, or type a radius.",
             (Tool::PushPull, Op::Idle) => "Pick a face to push or pull.",
             (Tool::PushPull, _) => "Move to set the distance; click or type a value.",
-            (Tool::Eraser, _) => "Click an edge, line, face or group to erase it. Near an edge, the edge goes.",
+            (Tool::Eraser, _) => "Click an edge, line or group to erase it. Faces are erased from the right-click menu.",
             (Tool::Orbit, _) => "Drag to orbit.",
             (Tool::Pan, _) => "Drag to pan.",
             (Tool::Zoom, _) => "Drag up or down to zoom.",
@@ -2698,6 +2695,40 @@ mod tests {
     }
 
     #[test]
+    fn the_eraser_leaves_a_face_alone_and_does_not_highlight_it() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let (mut t, _) = with(Tool::Eraser);
+        let mut c = at(0.5, 0.5);
+        c.hit.as_mut().unwrap().face = Some(0);
+        t.hover(&c);
+        assert!(t.highlight().is_empty());
+        t.click(&mut m, &c).unwrap();
+        assert_eq!(m.mesh().face_count(), 1);
+    }
+
+    #[test]
+    fn context_menu_erase_still_removes_a_selected_face() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        assert_eq!(m.erase_all(&[0], &[], &[]), Ok(0));
+        assert_eq!(m.mesh().face_count(), 0);
+        assert!(m.undo());
+        assert_eq!(m.mesh().face_count(), 1);
+    }
+
+    #[test]
+    fn the_eraser_takes_an_edge_of_a_face_with_the_face() {
+        // an edge erased through the model (what the Eraser does near an edge): the face depending on it goes, as in SketchUp
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let e = m.mesh().to_mesh().edges()[0];
+        let e = [e.0, e.1];
+        m.erase_all(&[], &[e], &[]).unwrap();
+        assert_eq!(m.mesh().face_count(), 0);
+    }
+
+    #[test]
     fn circle_with_typed_segments_and_radius() {
         let (mut t, mut m) = with(Tool::Circle);
         t.type_entry(&mut m, "12s").unwrap();
@@ -2748,7 +2779,7 @@ mod tests {
         let mut c = at(0.5, 0.5);
         c.hit.as_mut().unwrap().face = Some(0);
         t.click(&mut m, &c).unwrap();
-        assert_eq!(m.mesh().face_count(), 0);
+        assert_eq!(m.mesh().face_count(), 1, "the Eraser leaves a face alone");
 
         let (mut r, mut m) = with(Tool::Rectangle);
         assert!(r.type_entry(&mut m, "3,2").is_err(), "no first corner yet");
