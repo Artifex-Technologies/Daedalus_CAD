@@ -139,6 +139,19 @@ pub fn format_area(square_metres: f64, units: Units) -> String {
     format!("{v:.places$} {name}")
 }
 
+/// A volume (cubic metres) as shown in `units`, as [`format_area`] does for an area.
+pub fn format_volume(cubic_metres: f64, units: Units) -> String {
+    let (v, name) = match units {
+        Units::Millimetres => (cubic_metres * 1e9, "mm³"),
+        Units::Centimetres => (cubic_metres * 1e6, "cm³"),
+        Units::Metres => (cubic_metres, "m³"),
+        Units::Inches => (cubic_metres / INCH.powi(3), "in³"),
+        Units::FeetInches => (cubic_metres / (12.0 * INCH).powi(3), "ft³"),
+    };
+    let places = if v.abs() >= 100.0 { 0 } else { 2 };
+    format!("{v:.places$} {name}")
+}
+
 pub fn parse(text: &str, units: Units) -> Option<f64> {
     let t = text.trim();
     let (neg, t) = match t.strip_prefix('-') {
@@ -172,6 +185,9 @@ mod tests {
         assert_eq!(format_area(0.5, Units::Millimetres), "500000 mm²");
         assert_eq!(format_area(0.09290304, Units::FeetInches), "1.00 ft²");
         assert_eq!(format_area(0.00064516, Units::Inches), "1.00 in²");
+        assert_eq!(format_volume(2.0, Units::Metres), "2.00 m³");
+        assert_eq!(format_volume(0.000001, Units::Centimetres), "1.00 cm³");
+        assert_eq!(format_volume(0.028316846592, Units::FeetInches), "1.00 ft³");
     }
 
     use super::*;

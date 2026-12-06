@@ -1080,12 +1080,14 @@ impl State {
             });
             Some(ui::Info::Face { area: daedalus_core::units::format_area(area, units), holes: mesh.holes_of(f).len(), texture })
         } else if inst.len() == 1 && faces.is_empty() && edges.is_empty() {
-            let def = self.model.instances().get(inst[0]).map(|i| i.def);
-            def.and_then(|d| self.model.definition(d)).map(|d| ui::Info::Group {
+            let instance = self.model.instances().get(inst[0]);
+            let (def, xf) = (instance.map(|i| i.def), instance.map(|i| i.xf));
+            def.and_then(|d| self.model.definition(d)).zip(xf).map(|(d, xf)| ui::Info::Group {
                 name: d.name.clone(),
                 component: d.component,
                 glue: d.glue,
                 cut: d.cut,
+                solid: solid_info(&d.ctx, xf, units),
             })
         } else if self.tools.has_selection() {
             Some(ui::Info::Many(faces.len() + edges.len() + inst.len()))
@@ -3235,6 +3237,30 @@ type OutlineRow = (usize, String, bool, Vec<usize>);
 type Active = ((u64, u64, bool), Tris, Vec<(u32, u32)>);
 
 /// A file's name for a message (the whole path would run into the Measurements box).
+/// Volume and surface area of a group or component placed with `xf`, as Entity Info shows them: only when its own faces are
+/// a closed solid (None otherwise, and when it holds other groups too).
+fn solid_info(
+    ctx: &daedalus_core::scene::Context,
+    xf: daedalus_core::scene::Xform,
+    units: daedalus_core::units::Units,
+) -> Option<(String, String)> {
+    if !ctx.instances.is_empty() {
+        return None;
+    }
+    let mut mesh = ctx.mesh.clone();
+    mesh.positions.iter_mut().for_each(|p| *p = xf.apply(*p));
+    let m = xf.0;
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det < 0.0 {
+        // a mirrored copy turns inside out: its faces turn back out
+        mesh.faces.iter_mut().for_each(|f| f.reverse());
+        mesh.holes.iter_mut().flatten().for_each(|h| h.reverse());
+    }
+    let p = daedalus_core::props::mass_properties(&mesh, 1.0)?;
+    Some((daedalus_core::units::format_volume(p.volume, units), daedalus_core::units::format_area(p.surface_area, units)))
+}
+
 fn short(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
 }

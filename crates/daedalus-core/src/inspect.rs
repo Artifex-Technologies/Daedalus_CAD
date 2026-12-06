@@ -166,11 +166,11 @@ fn face_edge_set(mesh: &Mesh) -> HashSet<(u32, u32)> {
     mesh.faces.iter().chain(mesh.holes.iter().flatten()).flat_map(|f| ring_edges(f)).map(|(a, b)| key(a, b)).collect()
 }
 
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
@@ -180,7 +180,7 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// Polygon area via the magnitude of the Newell vector.
-fn area(positions: &[[f64; 3]], ring: &[u32]) -> f64 {
+pub(crate) fn area(positions: &[[f64; 3]], ring: &[u32]) -> f64 {
     let mut n = [0.0f64; 3];
     for (a, b) in ring_edges(ring) {
         let (a, b) = (positions[a as usize], positions[b as usize]);

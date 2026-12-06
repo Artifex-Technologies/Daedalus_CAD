@@ -235,6 +235,8 @@ pub enum Info {
         component: bool,
         glue: bool,
         cut: bool,
+        /// Volume and surface area, shown in the units, when it is a closed solid.
+        solid: Option<(String, String)>,
     },
     /// Several things: how many.
     Many(usize),
@@ -645,9 +647,13 @@ fn entity_info(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
                     ui.data_mut(|d| d.insert_temp(id, (tw, th)));
                 }
             }
-            Some(Info::Group { name, component, glue, cut }) => {
+            Some(Info::Group { name, component, glue, cut, solid }) => {
                 ui.label(if *component { "Component" } else { "Group" });
                 row(ui, "Name", name);
+                if let Some((volume, area)) = solid {
+                    row(ui, "Volume", volume);
+                    row(ui, "Surface area", area);
+                }
                 if *component {
                     let (mut g, mut c) = (*glue, *cut);
                     let a = ui.checkbox(&mut g, "Glue to faces").on_hover_text("Moved, it stays on the face it sits on").clicked();
