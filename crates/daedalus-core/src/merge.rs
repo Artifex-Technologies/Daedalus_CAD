@@ -237,7 +237,8 @@ mod tests {
         let top = h.push_pull(0, 1.0).unwrap();
         let top = h.push_pull(top, 0.5).unwrap();
         let before = h.to_mesh();
-        assert_eq!(before.faces.len(), 10, "the second push left a band of four side faces");
+        // the side walls stretched with the push: no band of faces stacked on the old walls
+        assert_eq!(before.faces.len(), 6, "a box again");
         let (after, map) = merge_coplanar(&before, 1e-5);
         assert_eq!(after.faces.len(), 6, "a box again");
         assert_eq!(after.positions.len(), 8, "the seam's corners are gone");

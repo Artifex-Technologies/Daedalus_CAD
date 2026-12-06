@@ -15,6 +15,12 @@ fn merge_in_place(m: &mut HalfEdgeMesh, face: usize) -> usize {
     }
 }
 
+/// Push/Pull of `face` by `distance`, then the coplanar faces merged: the one edit behind the commit and the preview.
+fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<usize, TopologyError> {
+    let f = m.push_pull(face, distance)?;
+    Ok(merge_in_place(m, f))
+}
+
 /// The openings the instances `ids` of the open context cut, taken away (they are being erased).
 fn uncut_openings(m: &mut HalfEdgeMesh, s: &Scene, open: &[usize], ids: &[usize]) -> Result<(), TopologyError> {
     let Some(ctx) = s.ctx(open) else { return Ok(()) };
@@ -1488,10 +1494,14 @@ impl Model {
     /// Pushes or pulls a face, then merges coplanar faces as SketchUp does (pushing a face of a solid again leaves no seam).
     /// Returns the pushed face's index after the merge.
     pub fn push_pull(&mut self, face: usize, distance: f64) -> Result<usize, TopologyError> {
-        self.edit(|m| {
-            let f = m.push_pull(face, distance)?;
-            Ok(merge_in_place(m, f))
-        })
+        self.edit(|m| pushed(m, face, distance))
+    }
+
+    /// The mesh a push/pull of `face` by `distance` would leave (the live drag's preview), made by the very code the commit runs.
+    pub fn push_pull_preview(&self, face: usize, distance: f64) -> Result<HalfEdgeMesh, TopologyError> {
+        let mut m = self.mesh.clone();
+        pushed(&mut m, face, distance)?;
+        Ok(m)
     }
 
     /// Merges coplanar neighbouring faces (Tools > Merge Coplanar Faces). Returns how many faces went.

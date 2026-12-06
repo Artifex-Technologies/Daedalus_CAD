@@ -1,5 +1,6 @@
 //! Core geometry types for Daedalus CAD.
 
+mod collapse;
 pub mod csg;
 pub mod curve;
 pub mod dynamic;
