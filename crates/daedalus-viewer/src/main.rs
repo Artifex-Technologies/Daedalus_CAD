@@ -1007,6 +1007,20 @@ impl State {
 
     /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
     /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
+    /// How far along the edge `a`-`b` (0 at `a`, 1 at `b`) the mouse is: where the pick ray passes nearest to it.
+    fn edge_click_param(&self, a: u32, b: u32) -> f64 {
+        let (w, h) = self.size();
+        let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
+        let (pa, pb) = (DVec3::from(self.display.positions[a as usize]), DVec3::from(self.display.positions[b as usize]));
+        let (e, r) = (pb - pa, pa - origin);
+        let (ee, de, dr, er) = (e.dot(e), dir.dot(e), dir.dot(r), e.dot(r));
+        let denom = ee * dir.dot(dir) - de * de;
+        if denom.abs() < 1e-18 {
+            return 0.5;
+        }
+        ((de * dr - dir.dot(dir) * er) / denom).clamp(0.0, 1.0)
+    }
+
     fn edge_at(&self) -> Option<[u32; 2]> {
         let (w, h) = self.size();
         let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
@@ -1810,6 +1824,27 @@ impl State {
                 None => self.message = Some(format!("{}: click an edge of a solid.", self.tools.tool.label())),
             }
             self.refresh();
+            return;
+        }
+        // Trim and Extend: the line under the mouse, and how far along it the click is
+        if matches!(self.tools.tool, Tool::Trim | Tool::Extend) {
+            if self.readonly.is_some() {
+                return;
+            }
+            let result = match self.edge_at() {
+                Some([a, b]) => {
+                    let t = self.edge_click_param(a, b);
+                    if self.tools.tool == Tool::Trim {
+                        self.model.trim_line(a, b, t)
+                    } else {
+                        self.model.extend_line(a, b, t)
+                    }
+                }
+                None => Err(format!("{}: click a line.", self.tools.tool.label())),
+            };
+            self.message = result.err();
+            self.tools.model_changed();
+            self.after_edit();
             return;
         }
         // Flip Edge: the edge under the mouse turned the other way
