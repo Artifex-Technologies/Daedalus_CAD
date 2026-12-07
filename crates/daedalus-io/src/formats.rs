@@ -24,7 +24,7 @@ pub enum Format {
     Stl,
     Dae,
     Dxf,
-    /// glTF 2.0 binary (`.glb`): write only.
+    /// glTF 2.0, binary (`.glb`) or text (`.gltf`, buffer embedded): write only.
     Gltf,
 }
 
@@ -47,7 +47,7 @@ impl Format {
             Format::Stl => &["stl"],
             Format::Dae => &["dae"],
             Format::Dxf => &["dxf"],
-            Format::Gltf => &["glb"],
+            Format::Gltf => &["glb", "gltf"],
         }
     }
 
@@ -65,7 +65,7 @@ impl Format {
             Format::Stl => "STL (.stl)",
             Format::Dae => "COLLADA (.dae)",
             Format::Dxf => "DXF (.dxf)",
-            Format::Gltf => "glTF binary (.glb)",
+            Format::Gltf => "glTF (.glb binary, .gltf text)",
         }
     }
 }
@@ -162,7 +162,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     let edges: std::collections::HashSet<(u32, u32)> = flat.edges().into_iter().collect();
     let soft: std::collections::HashSet<(u32, u32)> =
         flat.seams.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|e| edges.contains(e)).collect();
-    if !soft.is_empty() {
+    if !soft.is_empty() && format != Format::Gltf {
         out.push(format!("{} (every edge is drawn)", count(soft.len(), "soft edge", "soft edges")));
     }
     // OBJ and COLLADA keep faces of any shape but no holes; STL, DXF and glTF only triangles
