@@ -184,8 +184,8 @@ struct State {
     picking: bool,
     pending_name: String,
     pending_at: Option<PathBuf>,
-    /// Text being typed into: its number in the notes and the words so far.
-    label_edit: Option<(usize, String)>,
+    /// Text being typed into: which one and the words so far.
+    label_edit: Option<(TextRef, String)>,
     /// The text box opens this frame (its words get selected).
     label_fresh: bool,
     /// Where the section plane cuts the model (black lines), rebuilt with the display.
@@ -1013,17 +1013,29 @@ impl State {
         Plane { origin: a.origin, u: a.dirs[0], v: a.dirs[1], normal: a.dirs[2] }
     }
 
-    /// The text under the mouse, if any (by where it is drawn on screen).
-    fn label_at(&self) -> Option<usize> {
+    /// The text under the mouse, if any (by where it is drawn on screen); screen text is on top.
+    fn label_at(&self) -> Option<TextRef> {
         let (w, h) = self.size();
         let ppp = self.egui_ctx.pixels_per_point();
-        self.model.notes().labels.iter().enumerate().rev().find_map(|(i, l)| {
-            let (x, y) = self.camera.project(DVec3::from(l.at), w, h)?;
-            let longest = l.text.lines().map(|t| t.chars().count()).max().unwrap_or(1).max(4) as f32;
+        let near = |l: &str, (x, y): (f32, f32)| {
+            let longest = l.lines().map(|t| t.chars().count()).max().unwrap_or(1).max(4) as f32;
             let half = (longest * 3.6 + 6.0) * ppp;
-            let tall = (l.text.lines().count().max(1) as f32 * 8.0 + 4.0) * ppp;
-            ((self.cursor.0 - x).abs() <= half && (self.cursor.1 - y).abs() <= tall).then_some(i)
-        })
+            let tall = (l.lines().count().max(1) as f32 * 8.0 + 4.0) * ppp;
+            (self.cursor.0 - x).abs() <= half && (self.cursor.1 - y).abs() <= tall
+        };
+        let notes = self.model.notes();
+        notes
+            .screen_texts
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, t)| near(&t.text, (t.x as f32 * w, t.y as f32 * h)).then_some(TextRef::Screen(i)))
+            .or_else(|| {
+                notes.labels.iter().enumerate().rev().find_map(|(i, l)| {
+                    let at = self.camera.project(DVec3::from(l.at), w, h)?;
+                    near(&l.text, at).then_some(TextRef::Model(i))
+                })
+            })
     }
 
     /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
@@ -1669,9 +1681,14 @@ impl State {
     }
 
     /// Starts typing into text `i`.
-    fn edit_label(&mut self, i: usize) {
-        if let Some(l) = self.model.notes().labels.get(i) {
-            self.label_edit = Some((i, l.text.clone()));
+    fn edit_label(&mut self, i: TextRef) {
+        let notes = self.model.notes();
+        let text = match i {
+            TextRef::Model(i) => notes.labels.get(i).map(|l| l.text.clone()),
+            TextRef::Screen(i) => notes.screen_texts.get(i).map(|t| t.text.clone()),
+        };
+        if let Some(text) = text {
+            self.label_edit = Some((i, text));
             self.label_fresh = true;
         }
     }
@@ -1680,16 +1697,28 @@ impl State {
     fn finish_label(&mut self) {
         let Some((i, text)) = self.label_edit.take() else { return };
         let text = text.trim().to_string();
-        let unchanged = self.model.notes().labels.get(i).is_some_and(|l| l.text == text);
+        let notes = self.model.notes();
+        let unchanged = match i {
+            TextRef::Model(i) => notes.labels.get(i).is_some_and(|l| l.text == text),
+            TextRef::Screen(i) => notes.screen_texts.get(i).is_some_and(|t| t.text == text),
+        };
         if !unchanged {
-            self.model.edit_notes(|n| {
-                if i < n.labels.len() {
+            self.model.edit_notes(|n| match i {
+                TextRef::Model(i) if i < n.labels.len() => {
                     if text.is_empty() {
                         n.labels.remove(i);
                     } else {
                         n.labels[i].text = text;
                     }
                 }
+                TextRef::Screen(i) if i < n.screen_texts.len() => {
+                    if text.is_empty() {
+                        n.screen_texts.remove(i);
+                    } else {
+                        n.screen_texts[i].text = text;
+                    }
+                }
+                _ => {}
             });
         }
         self.window.request_redraw();
@@ -1755,14 +1784,29 @@ impl State {
                     return;
                 }
                 Tool::Eraser => {
-                    self.model.edit_notes(|n| {
-                        n.labels.remove(i);
+                    self.model.edit_notes(|n| match i {
+                        TextRef::Model(i) => {
+                            n.labels.remove(i);
+                        }
+                        TextRef::Screen(i) => {
+                            n.screen_texts.remove(i);
+                        }
                     });
                     self.window.request_redraw();
                     return;
                 }
                 _ => {}
             }
+        }
+        // Text in empty space is screen text: fixed to the view, tied to nothing in the model
+        if self.tools.makes_screen_text(&c) {
+            let (w, h) = self.size();
+            self.tools.add_screen_text(&mut self.model, f64::from(self.cursor.0 / w), f64::from(self.cursor.1 / h));
+            if let Some(i) = self.tools.edit_screen_text.take() {
+                self.edit_label(TextRef::Screen(i));
+            }
+            self.after_edit();
+            return;
         }
         // Select near an edge or loose line takes the line, not the face behind it (a triple-click still takes everything
         // joined)
@@ -2050,7 +2094,10 @@ impl State {
         }
         // text just placed: type its words now
         if let Some(i) = self.tools.edit_label.take() {
-            self.edit_label(i);
+            self.edit_label(TextRef::Model(i));
+        }
+        if let Some(i) = self.tools.edit_screen_text.take() {
+            self.edit_label(TextRef::Screen(i));
         }
         self.after_edit();
     }
@@ -3007,10 +3054,19 @@ impl State {
                 .labels
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| self.label_edit.as_ref().is_none_or(|e| e.0 != *i))
+                .filter(|(i, _)| self.label_edit.as_ref().is_none_or(|e| e.0 != TextRef::Model(*i)))
                 .filter_map(|(_, l)| {
                     self.camera.project(DVec3::from(l.at), w, h).map(|(x, y)| (egui::pos2(x / ppp, y / ppp), l.text.clone()))
                 })
+                .collect(),
+            screen_texts: self
+                .model
+                .notes()
+                .screen_texts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.label_edit.as_ref().is_none_or(|e| e.0 != TextRef::Screen(*i)))
+                .map(|(_, t)| (screen_text_pos(t, w, h, ppp), t.text.clone()))
                 .collect(),
             can_go_back: !self.views.is_empty(),
             own_frame: frame::OWN_FRAME,
@@ -3038,11 +3094,16 @@ impl State {
         // the file dialog and the "save changes?" question are drawn over the chrome; taken out while drawn
         let mut dialog = self.dialog.take();
         let mut label_edit = self.label_edit.take();
-        let label_pos = label_edit
-            .as_ref()
-            .and_then(|(i, _)| self.model.notes().labels.get(*i))
-            .and_then(|l| self.camera.project(DVec3::from(l.at), w, h))
-            .map(|(x, y)| egui::pos2(x / ppp, y / ppp));
+        let label_pos = label_edit.as_ref().and_then(|(i, _)| match *i {
+            TextRef::Model(i) => self
+                .model
+                .notes()
+                .labels
+                .get(i)
+                .and_then(|l| self.camera.project(DVec3::from(l.at), w, h))
+                .map(|(x, y)| egui::pos2(x / ppp, y / ppp)),
+            TextRef::Screen(i) => self.model.notes().screen_texts.get(i).map(|t| screen_text_pos(t, w, h, ppp)),
+        });
         let mut label_done = false;
         // 3D Text: its window while it waits for the words
         let mut form = self.tools.wants_text3d().then(|| self.text3d.clone());
@@ -3341,6 +3402,11 @@ impl State {
     }
 }
 
+/// Where screen text is on the window, in points: its fractions of the view's size.
+fn screen_text_pos(t: &daedalus_core::scene::ScreenText, w: f32, h: f32, ppp: f32) -> egui::Pos2 {
+    egui::pos2(t.x as f32 * w / ppp, t.y as f32 * h / ppp)
+}
+
 /// A model to edit, or (when its top level is not a valid surface) its geometry shown read-only.
 fn load(scene: &Scene) -> (Model, Option<Mesh>) {
     match Model::from_scene(scene.clone()) {
@@ -3459,6 +3525,13 @@ enum AppEvent {
     },
     #[cfg(target_os = "linux")]
     Picked(Purpose, portal::Answer),
+}
+
+/// A text note of the model: pointing at a place in it, or fixed to the view (screen text); its number in the notes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TextRef {
+    Model(usize),
+    Screen(usize),
 }
 
 struct App {

@@ -28,6 +28,8 @@
 //! guide line 0 0 0 1 0 0            notes (version 3): guide point x y z, guide line x y z dx dy dz,
 //! dim 0 0 0 1 0 0 0 -0.3 0          dim a b offset, text point at "words", section point normal on|off (one line each, one on at most),
 //! axes 0 0 0 1 0 0 0 1 0 0 0 1      axes origin red green blue
+//! screentext 0.5 0.1 "words"       screen text: fixed to the view, its centre as fractions of its width and height from the top left,
+//!                                   tied to no point of the model (version 10)
 //! stress "text"                    one line of a saved Stress Test study and its results, in the order written (version 9);
 //!                                   the viewer writes and reads what the lines say, this format only keeps them
 //! ```
@@ -38,13 +40,13 @@
 //! appear. A file is written in the oldest version that holds everything in it.
 
 use crate::{IoError, MeshExporter, MeshImporter};
-use daedalus_core::scene::{Axes, Context, Definition, Dimension, Guide, Instance, Label, Scene, Section, Texture, Xform};
+use daedalus_core::scene::{Axes, Context, Definition, Dimension, Guide, Instance, Label, Scene, ScreenText, Section, Texture, Xform};
 use daedalus_core::units::Units;
 use daedalus_core::{Mesh, Paint};
 
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
-/// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`).
-pub const VERSION: u32 = 9;
+/// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`).
+pub const VERSION: u32 = 10;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -332,6 +334,14 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 let c = numbers(rest, 12, "axes are an origin and three directions", n)?;
                 scene.notes.axes = Axes { origin: p3(&c), dirs: [p3(&c[3..]), p3(&c[6..]), p3(&c[9..])] };
             }
+            "screentext" if version >= 10 => {
+                let what = "screen text is its place across and down the view, and its words";
+                if rest.len() != 3 {
+                    return Err(IoError::Parse(format!("line {n}: {what}")));
+                }
+                let c = numbers(&rest[..2], 2, what, n)?;
+                scene.notes.screen_texts.push(ScreenText { x: c[0], y: c[1], text: rest[2].clone() });
+            }
             "stress" if version >= 9 => {
                 if rest.len() != 1 {
                     return Err(IoError::Parse(format!("line {n}: a stress line is one quoted text")));
@@ -459,7 +469,9 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     let hidden = std::iter::once(&scene.root)
         .chain(scene.defs.iter().map(|d| &d.ctx))
         .any(|c| c.mesh.has_hidden() || c.instances.iter().any(|i| i.hidden));
-    let version = if scene.notes.stress.is_some() {
+    let version = if !scene.notes.screen_texts.is_empty() {
+        10
+    } else if scene.notes.stress.is_some() {
         9
     } else if hidden {
         8
@@ -519,6 +531,9 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     }
     for l in &n.labels {
         s.push_str(&format!("text {} {} {}\n", v3(l.point), v3(l.at), quote(&l.text)));
+    }
+    for t in &n.screen_texts {
+        s.push_str(&format!("screentext {} {} {}\n", t.x, t.y, quote(&t.text)));
     }
     for sec in &n.sections {
         s.push_str(&format!("section {} {} {}\n", v3(sec.point), v3(sec.normal), if sec.active { "on" } else { "off" }));
@@ -652,7 +667,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 10\n").contains("newer Daedalus"), "{}", e("daedalus 10\n"));
+        assert!(e("daedalus 11\n").contains("newer Daedalus"), "{}", e("daedalus 11\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -794,6 +809,28 @@ mod tests {
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
         assert!(e("daedalus 8\nv 0 0 0\nstress \"x\"\n").contains("unknown entry"), "the study needs version 9");
         assert!(e("daedalus 9\nv 0 0 0\nstress a b\n").contains("one quoted text"));
+    }
+
+    #[test]
+    fn screen_text_is_saved_as_version_10_and_read_back() {
+        let mut s = Scene::from_mesh(cube());
+        let flat = s.flatten();
+        s.notes.screen_texts.push(ScreenText { x: 0.25, y: 0.1, text: "Front \"view\"\nsecond # line".into() });
+        s.notes.screen_texts.push(ScreenText { x: 0.5, y: 1.0 / 3.0, text: "Title".into() });
+        assert!(!s.is_plain());
+        let bytes = write_scene(&s);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with("daedalus 10\n"), "{text}");
+        assert_eq!(read_scene(&bytes).unwrap(), s, "place and words come back exactly");
+        // it is a note, not geometry: nothing of it is in the model's faces, and a plain mesh reading keeps the cube alone
+        assert_eq!(s.flatten(), flat);
+        assert_eq!(Native.import(&bytes).unwrap().faces.len(), 6);
+        // an older file reads without any, and does not know the entry
+        assert!(read_scene(b"daedalus 9\nv 0 0 0\n").unwrap().notes.screen_texts.is_empty());
+        let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
+        assert!(e("daedalus 9\nv 0 0 0\nscreentext 0.5 0.5 \"x\"\n").contains("unknown entry"));
+        assert!(e("daedalus 10\nv 0 0 0\nscreentext 0.5 \"x\"\n").contains("screen text is"));
+        assert!(e("daedalus 10\nv 0 0 0\nscreentext a b \"x\"\n").contains("screen text is"));
     }
 
     #[test]

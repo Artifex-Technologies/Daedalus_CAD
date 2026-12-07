@@ -275,6 +275,8 @@ pub struct UiView<'a> {
     pub labels: Vec<(Pos2, String)>,
     /// Text (the Text tool): where on screen (points) and the words.
     pub texts: Vec<(Pos2, String)>,
+    /// Screen text: where on screen (points, its centre) and the words.
+    pub screen_texts: Vec<(Pos2, String)>,
     /// A section plane is placed, and whether it cuts.
     pub section: Option<bool>,
     /// Every section plane: whether it cuts.
@@ -1198,6 +1200,19 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
             painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
             painter.rect_stroke(r, 2.0, Stroke::new(1.0_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
             painter.galley(r.min + egui::vec2(5.0, 3.0), galley, Color32::from_gray(25));
+        }
+    }
+
+    // screen text: over the view, no plate and no leader, fixed to the window
+    if !v.screen_texts.is_empty() {
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("screen-texts")));
+        for (pos, text) in &v.screen_texts {
+            let font = egui::FontId::proportional(18.0);
+            let shadow = painter.layout_no_wrap(text.clone(), font.clone(), Color32::from_rgba_unmultiplied(255, 255, 255, 200));
+            let galley = painter.layout_no_wrap(text.clone(), font, Color32::from_gray(25));
+            let at = *pos - galley.size() / 2.0;
+            painter.galley(at + egui::vec2(1.0, 1.0), shadow, Color32::WHITE);
+            painter.galley(at, galley, Color32::from_gray(25));
         }
     }
 
