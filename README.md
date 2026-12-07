@@ -3,6 +3,7 @@
 # Daedalus CAD
 
 [![CI](https://github.com/Artifex-Technologies/Daedalus_CAD/actions/workflows/ci.yml/badge.svg)](https://github.com/Artifex-Technologies/Daedalus_CAD/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 
 A SketchUp-style modeler in Rust, built from first principles (no code derived from other applications).
 
@@ -182,7 +183,7 @@ View > Shaded with Textures shows them.
 
 ## SketchUp files
 SketchUp models (`.skp`) open with File > Open, groups and components kept, through the `skp-convert` helper (see the
-licence notes below). Here a house modelled in SketchUp, opened in Daedalus:
+notices below). Here a house modelled in SketchUp, opened in Daedalus:
 
 ![A two-part house modelled in SketchUp, opened in Daedalus with its walls, rooms and roof](docs/images/sketchup-import.png)
 
@@ -228,10 +229,7 @@ calls the tools make.
 | [Daedalus_CAD](https://github.com/Artifex-Technologies/Daedalus_CAD) | **this repository**: 3D modelling and CAD (SketchUp-style) |
 | [Icarus](https://github.com/Artifex-Technologies/Icarus) | vehicle diagnostics and tuning |
 
-## License
-
-MPL-2.0 (see `LICENSE`), like Labyrinth OS's other from-scratch projects. Daedalus is written independently; no source from other
-modelers is used.
+## Notices
 
 SketchUp models (`.skp`) open through the `skp-convert` helper (`tools/skp-convert`), which reads them with
 [OpenSKP](https://github.com/iamahsanmehmood/openskp) (MIT, Ahsan Mehmood); OpenSKP is installed apart from Daedalus and
