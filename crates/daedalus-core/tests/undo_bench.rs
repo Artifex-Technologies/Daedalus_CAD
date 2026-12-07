@@ -2,8 +2,11 @@
 //! 100 000, three of 33 000, a little loose geometry). Slow and a measurement, not a check, so it is ignored:
 //! `cargo test --release -p daedalus-core --test undo_bench -- --ignored --nocapture`
 
-use daedalus_core::scene::{Context, Definition, Instance, Scene, Xform};
-use daedalus_core::{Mesh, Model};
+mod common;
+
+use common::big_scene;
+use daedalus_core::scene::Xform;
+use daedalus_core::Model;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -33,42 +36,6 @@ static A: Counting = Counting;
 
 fn held() -> usize {
     HELD.load(Ordering::Relaxed)
-}
-
-/// A flat sheet of `n` x `n` quads, all wound the same way.
-fn grid(n: u32) -> Mesh {
-    let mut m = Mesh::new();
-    for j in 0..=n {
-        for i in 0..=n {
-            m.add_vertex([i as f64 * 0.01, j as f64 * 0.01, 0.0]);
-        }
-    }
-    let at = |i: u32, j: u32| j * (n + 1) + i;
-    for j in 0..n {
-        for i in 0..n {
-            m.add_face(vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
-        }
-    }
-    m
-}
-
-fn big_scene() -> Scene {
-    let mut s = Scene::default();
-    let loose = grid(10);
-    s.root.mesh = loose;
-    for (k, n) in [316u32, 182, 182, 182].into_iter().enumerate() {
-        s.defs.push(Definition {
-            name: format!("Group#{}", k + 1),
-            component: false,
-            glue: false,
-            cut: false,
-            attributes: Vec::new(),
-            part: None,
-            ctx: Context { mesh: grid(n), instances: Vec::new() },
-        });
-        s.root.instances.push(Instance { def: k, xf: Xform::translation([k as f64 * 10.0, 5.0, 0.0]), hidden: false, layer: 0 });
-    }
-    s
 }
 
 fn ms(t: Instant) -> f64 {

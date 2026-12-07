@@ -342,25 +342,35 @@ impl Mesh {
 
     /// [`Mesh::visible_edges`]; with `show_hidden` the hidden edges are in it too (View > Hidden Geometry).
     pub fn edges_to_draw(&self, show_hidden: bool) -> Vec<(u32, u32)> {
+        self.drawn_from(self.all_edges().into_iter(), show_hidden)
+    }
+
+    /// `all`, which must be [`Mesh::all_edges`] (sorted, each once), without the hidden seams and hidden edges and those on
+    /// a layer that is off (the hidden edges stay with `show_hidden`).
+    pub(crate) fn drawn_from(&self, all: impl Iterator<Item = (u32, u32)>, show_hidden: bool) -> Vec<(u32, u32)> {
+        let hidden = self.not_drawn(show_hidden);
+        // both sorted, so walked side by side (an imported model has tens of thousands of seams)
+        let mut seam = hidden.iter().peekable();
+        all.filter(|e| {
+            while seam.next_if(|s| *s < e).is_some() {}
+            seam.peek() != Some(&e)
+        })
+        .collect()
+    }
+
+    /// The edges that are not drawn though they are edges: the seams, the hidden edges (unless `show_hidden`) and those on a
+    /// layer that is off; (low, high), each once, sorted.
+    pub(crate) fn not_drawn(&self, show_hidden: bool) -> Vec<(u32, u32)> {
         let off: Vec<[u32; 2]> = if self.layers_off.is_empty() {
             Vec::new()
         } else {
             self.edge_layers.iter().filter(|(_, l)| self.layers_off.contains(l)).map(|&(e, _)| e).collect()
         };
-        let hidden = if show_hidden {
+        if show_hidden {
             sorted_pairs(self.seams.iter().chain(&off).copied())
         } else {
             sorted_pairs(self.seams.iter().chain(&self.hidden_edges).chain(&off).copied())
-        };
-        // both sorted, so walked side by side (an imported model has tens of thousands of seams)
-        let mut seam = hidden.iter().peekable();
-        self.all_edges()
-            .into_iter()
-            .filter(|e| {
-                while seam.next_if(|s| *s < e).is_some() {}
-                seam.peek() != Some(&e)
-            })
-            .collect()
+        }
     }
 
     /// Nearest face hit by a ray, as (face index, distance along the ray).
@@ -746,7 +756,7 @@ pub(crate) fn remap_layers(face_layers: &mut Vec<u16>, edge_layers: &mut Vec<([u
 
 /// Vertex pairs as (low, high), each once, sorted. Sorted as one number each (low in the high half), which orders them as
 /// the pairs order, only quicker.
-fn sorted_pairs(pairs: impl Iterator<Item = [u32; 2]>) -> Vec<(u32, u32)> {
+pub(crate) fn sorted_pairs(pairs: impl Iterator<Item = [u32; 2]>) -> Vec<(u32, u32)> {
     let mut keys: Vec<u64> = pairs.map(|[a, b]| (a.min(b) as u64) << 32 | a.max(b) as u64).collect();
     keys.sort_unstable();
     keys.dedup();
