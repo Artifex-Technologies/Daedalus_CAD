@@ -17,7 +17,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-cargo build --release --locked -p daedalus-viewer
+cargo build --release --locked -p daedalus-viewer --features fbx
 mkdir -p "$(dirname "$BIN")" "$APPS" "$ICONS"
 install -m 755 target/release/daedalus-viewer "$BIN"
 install -m 644 packaging/daedalus.svg "$ICONS/daedalus.svg"
