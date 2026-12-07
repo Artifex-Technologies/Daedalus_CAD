@@ -1,5 +1,6 @@
-use crate::scene::{Context, Definition, Instance, Layer, Notes, Page, PageCamera, Piece, Scene, Xform};
+use crate::scene::{Context, Definition, Instance, Layer, Notes, Page, PageCamera, Piece, Scene, Texture, Xform};
 use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError};
+use std::sync::Arc;
 
 /// Merges coplanar faces of `m` in place; returns where `face` went (or `face` when nothing could be rebuilt).
 fn merge_in_place(m: &mut HalfEdgeMesh, face: usize) -> usize {
@@ -248,6 +249,8 @@ pub struct Model {
     open: Vec<usize>,
     undo: Vec<(Snapshot, u64)>,
     redo: Vec<(Snapshot, u64)>,
+    /// The latest snapshot taken: the next one shares what has not changed since with it (see [`Snapshot`]).
+    base: Option<Snapshot>,
     /// Which state the mesh is in: a new number for every edit, carried along by undo and redo, so "unchanged since saving"
     /// is a comparison with the number at the save (undoing back to it counts as unchanged).
     state: u64,
@@ -267,11 +270,39 @@ fn fresh_revision() -> u64 {
     REVISIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// One undo step: the model as it was, kept in parts. A part an edit did not change is the very one the step before holds
+/// (an `Arc`, found by comparing with it), so a step costs what the edit changed: a group moved or a note added copies no
+/// mesh, an edit of the loose geometry copies no group's.
 #[derive(Debug, Clone)]
 struct Snapshot {
-    mesh: HalfEdgeMesh,
-    scene: Scene,
+    /// The geometry being edited.
+    mesh: Arc<HalfEdgeMesh>,
+    /// The scene, a part each (the open context's own mesh in `root_mesh` or a definition is stale while it is open).
+    root_mesh: Arc<Mesh>,
+    root_instances: Arc<Vec<Instance>>,
+    defs: Vec<Arc<Definition>>,
+    notes: Arc<Notes>,
+    textures: Arc<Vec<Texture>>,
+    layers: Arc<Vec<Layer>>,
+    pages: Arc<Vec<Page>>,
     open: Vec<usize>,
+    /// How many instances the open context held.
+    open_instances: usize,
+}
+
+/// `now` as an `Arc`: the one `old` holds when it is equal (nothing to copy), else a copy.
+fn shared<T: Clone + PartialEq>(now: &T, old: Option<&Arc<T>>) -> Arc<T> {
+    match old {
+        Some(a) if **a == *now => a.clone(),
+        _ => Arc::new(now.clone()),
+    }
+}
+
+/// Puts what `from` holds into `live`, copying only when they differ.
+fn put<T: Clone + PartialEq>(live: &mut T, from: &Arc<T>) {
+    if *live != **from {
+        *live = (**from).clone();
+    }
 }
 
 /// Why a group operation could not be done.
@@ -440,18 +471,46 @@ impl Model {
         self.state
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot { mesh: self.mesh.clone(), scene: self.scene.clone(), open: self.open.clone() }
+    /// The model as it is now, sharing with the latest snapshot what is the same.
+    fn snapshot(&mut self) -> Snapshot {
+        let b = self.base.as_ref();
+        let sc = &self.scene;
+        let snap = Snapshot {
+            mesh: shared(&self.mesh, b.map(|b| &b.mesh)),
+            root_mesh: shared(&sc.root.mesh, b.map(|b| &b.root_mesh)),
+            root_instances: shared(&sc.root.instances, b.map(|b| &b.root_instances)),
+            defs: sc.defs.iter().enumerate().map(|(i, d)| shared(d, b.and_then(|b| b.defs.get(i)))).collect(),
+            notes: shared(&sc.notes, b.map(|b| &b.notes)),
+            textures: shared(&sc.textures, b.map(|b| &b.textures)),
+            layers: shared(&sc.layers, b.map(|b| &b.layers)),
+            pages: shared(&sc.pages, b.map(|b| &b.pages)),
+            open: self.open.clone(),
+            open_instances: sc.ctx(&self.open).map_or(0, |c| c.instances.len()),
+        };
+        self.base = Some(snap.clone());
+        snap
     }
 
-    fn restore(&mut self, s: Snapshot) -> Snapshot {
-        let now = self.snapshot();
-        self.mesh = s.mesh;
-        self.scene = s.scene;
-        self.open = s.open;
+    /// Puts the model back as `s` has it; only what differs is copied.
+    fn restore(&mut self, s: &Snapshot) {
+        put(&mut self.mesh, &s.mesh);
+        let sc = &mut self.scene;
+        put(&mut sc.root.mesh, &s.root_mesh);
+        put(&mut sc.root.instances, &s.root_instances);
+        sc.defs.truncate(s.defs.len());
+        for (i, d) in s.defs.iter().enumerate() {
+            match sc.defs.get_mut(i) {
+                Some(live) => put(live, d),
+                None => sc.defs.push((**d).clone()),
+            }
+        }
+        put(&mut sc.notes, &s.notes);
+        put(&mut sc.textures, &s.textures);
+        put(&mut sc.layers, &s.layers);
+        put(&mut sc.pages, &s.pages);
+        self.open = s.open.clone();
         self.revision = fresh_revision();
         self.scene_revision = self.revision;
-        now
     }
 
     fn edit<R>(&mut self, f: impl FnOnce(&mut HalfEdgeMesh) -> Result<R, TopologyError>) -> Result<R, TopologyError> {
@@ -490,7 +549,9 @@ impl Model {
                 Ok(r)
             }
             Err(e) => {
-                self.restore(before);
+                self.restore(&before);
+                // nothing was kept of the failed step: the latest snapshot is the one on top again
+                self.base = self.undo.last().map(|(s, _)| s.clone());
                 if !scene {
                     // `f` never saw the scene, and what was put back is a copy of it
                     self.scene_revision = scene_before;
@@ -524,7 +585,7 @@ impl Model {
                 let [a, b] = self.mesh.lines[i];
                 crate::mesh::set_edge_layer_in(&mut self.mesh.edge_layers, a, b, cur);
             }
-            let first = before.scene.ctx(&before.open).map_or(0, |c| c.instances.len());
+            let first = before.open_instances;
             if let Some(c) = self.scene.ctx_mut(&self.open) {
                 for i in c.instances.iter_mut().skip(first) {
                     i.layer = cur;
@@ -2079,7 +2140,8 @@ impl Model {
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
             Some((prev, state)) => {
-                let now = self.restore(prev);
+                let now = self.snapshot();
+                self.restore(&prev);
                 self.redo.push((now, self.state));
                 self.state = state;
                 true
@@ -2091,7 +2153,8 @@ impl Model {
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
             Some((next, state)) => {
-                let now = self.restore(next);
+                let now = self.snapshot();
+                self.restore(&next);
                 self.undo.push((now, self.state));
                 self.state = state;
                 true
@@ -2588,6 +2651,42 @@ mod tests {
         let i = m.make_group(&all, &[], true).unwrap();
         let def = m.instances()[i].def;
         (m, i, def)
+    }
+
+    #[test]
+    fn an_undo_step_shares_what_the_edit_did_not_change() {
+        let (mut m, i, _) = cube_component();
+        m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let steps = m.undo.len();
+        m.edit_notes(|n| n.guides.push(crate::scene::Guide::Point([0.0; 3])));
+        m.transform_instances(&[i], &Xform::translation([0.0, 3.0, 0.0])).unwrap();
+        m.add_rectangle([9.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let s = |k: usize| &m.undo[steps + k].0;
+        // the step before a notes edit and the one before the move: the geometry and the definitions are the same copies
+        assert!(Arc::ptr_eq(&s(0).mesh, &s(1).mesh) && Arc::ptr_eq(&s(0).defs[0], &s(1).defs[0]));
+        assert!(!Arc::ptr_eq(&s(0).notes, &s(1).notes), "the notes are what changed");
+        // a moved group is the instance list alone: no mesh, no definition copied
+        assert!(Arc::ptr_eq(&s(1).mesh, &s(2).mesh) && Arc::ptr_eq(&s(1).defs[0], &s(2).defs[0]));
+        assert!(!Arc::ptr_eq(&s(1).root_instances, &s(2).root_instances));
+        // a step that fails leaves the model and the history as they were, and the next one still shares
+        let before = m.document();
+        let depth = m.undo.len();
+        assert!(m.push_pull(99, 1.0).is_err());
+        assert_eq!((m.document(), m.undo.len()), (before.clone(), depth));
+        m.edit_notes(|n| n.guides.clear());
+        assert!(Arc::ptr_eq(&m.undo[depth].0.defs[0], &m.undo[depth - 1].0.defs[0]));
+        // a rectangle drawn copied the mesh it changed and not the group's definition
+        assert!(!Arc::ptr_eq(&m.undo[depth].0.mesh, &m.undo[depth - 1].0.mesh));
+        assert!(m.undo());
+        // each step puts the model back as it was
+        for _ in 0..3 {
+            assert!(m.undo());
+        }
+        assert_eq!(m.mesh().face_count(), 1, "back to the one loose rectangle");
+        for _ in 0..3 {
+            assert!(m.redo());
+        }
+        assert_eq!(m.document(), before);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::fmt;
 
 const NONE: u32 = u32::MAX;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct HalfEdge {
     /// Vertex this half-edge starts at.
     origin: u32,
@@ -57,7 +57,7 @@ impl std::error::Error for TopologyError {}
 
 /// Editable half-edge mesh. Build one from an interchange [`Mesh`] with
 /// [`HalfEdgeMesh::from_mesh`] and turn it back with [`HalfEdgeMesh::to_mesh`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct HalfEdgeMesh {
     pub positions: Vec<[f64; 3]>,
     half_edges: Vec<HalfEdge>,
