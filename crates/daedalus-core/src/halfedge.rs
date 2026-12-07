@@ -73,6 +73,10 @@ pub struct HalfEdgeMesh {
     /// Hidden faces and edges (see `Mesh::hidden`, `Mesh::hidden_edges`).
     pub hidden: Vec<bool>,
     pub hidden_edges: Vec<[u32; 2]>,
+    /// Layers (see `Mesh::face_layers`, `Mesh::edge_layers`, `Mesh::layers_off`).
+    pub face_layers: Vec<u16>,
+    pub edge_layers: Vec<([u32; 2], u16)>,
+    pub layers_off: Vec<u16>,
 }
 
 impl HalfEdgeMesh {
@@ -93,6 +97,12 @@ impl HalfEdgeMesh {
         // a hidden edge is kept only while it is still an edge or a line
         let still: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
         he.hidden_edges = mesh.hidden_edges.iter().copied().filter(|&[a, b]| still.contains(&(a.min(b), a.max(b)))).collect();
+        he.edge_layers = mesh.edge_layers.iter().copied().filter(|&([a, b], _)| still.contains(&(a.min(b), a.max(b)))).collect();
+        he.face_layers = mesh.face_layers.iter().copied().take(mesh.faces.len()).collect();
+        while he.face_layers.last() == Some(&0) {
+            he.face_layers.pop();
+        }
+        he.layers_off = mesh.layers_off.clone();
         // a seam is kept only while it is still some face's edge
         let face_edges: std::collections::HashSet<(u32, u32)> = mesh.edges().into_iter().collect();
         he.seams = mesh.seams.iter().copied().filter(|&[a, b]| face_edges.contains(&(a.min(b), a.max(b)))).collect();
@@ -143,6 +153,9 @@ impl HalfEdgeMesh {
             colors: self.colors.clone(),
             hidden: self.hidden.clone(),
             hidden_edges: self.hidden_edges.clone(),
+            face_layers: self.face_layers.clone(),
+            edge_layers: self.edge_layers.clone(),
+            layers_off: self.layers_off.clone(),
             holes: Vec::new(),
         };
         for f in 0..self.faces.len() {
@@ -275,14 +288,39 @@ impl HalfEdgeMesh {
         Ok(face)
     }
 
-    /// Whether face `face` is hidden.
+    /// Whether face `face` is not shown: hidden, or on a layer that is switched off.
     pub fn is_hidden(&self, face: usize) -> bool {
+        self.hide_flag(face) || self.face_off(face)
+    }
+
+    /// Whether Hide hid face `face`.
+    pub fn hide_flag(&self, face: usize) -> bool {
         self.hidden.get(face).copied().unwrap_or(false)
     }
 
-    /// Whether the edge between `a` and `b` is hidden.
+    /// Whether face `face` is on a layer that is switched off.
+    pub fn face_off(&self, face: usize) -> bool {
+        !self.layers_off.is_empty() && self.layers_off.contains(&self.layer_of(face))
+    }
+
+    /// The layer face `face` is on.
+    pub fn layer_of(&self, face: usize) -> u16 {
+        self.face_layers.get(face).copied().unwrap_or(0)
+    }
+
+    /// Whether the edge between `a` and `b` is not shown: hidden, or on a layer that is switched off.
     pub fn edge_hidden(&self, a: u32, b: u32) -> bool {
+        self.edge_hide_flag(a, b) || (!self.layers_off.is_empty() && self.layers_off.contains(&self.edge_layer(a, b)))
+    }
+
+    /// Whether Hide hid the edge between `a` and `b`.
+    pub fn edge_hide_flag(&self, a: u32, b: u32) -> bool {
         self.hidden_edges.iter().any(|&[x, y]| (x == a && y == b) || (x == b && y == a))
+    }
+
+    /// The layer the edge between `a` and `b` is on.
+    pub fn edge_layer(&self, a: u32, b: u32) -> u16 {
+        crate::mesh::edge_layer_of(&self.edge_layers, a, b)
     }
 
     /// Hides (`hide`) or shows the given faces and edges (face edges or loose lines, as vertex pairs).
@@ -761,6 +799,9 @@ impl HalfEdgeMesh {
         if self.hidden.get(face) == Some(&true) {
             self.hidden.resize(new_face as usize + 1, false);
             self.hidden[new_face as usize] = true;
+        }
+        if let Some(&l) = self.face_layers.get(face).filter(|&&l| l != 0) {
+            crate::mesh::set_face_layer(&mut self.face_layers, new_face as usize, l);
         }
         Ok(new_face as usize)
     }

@@ -66,6 +66,22 @@ pub enum UiAction {
     /// opening the groups it is in).
     Outliner,
     OutlinerPick(usize),
+    /// Window > Layers and Window > Scenes: their panels, open or shut. The layer panel: add one, rename or delete one (what
+    /// is on it goes to Layer0), switch one on or off, make one current, move the selection onto one. The name typed is in
+    /// `UiView::text_out`. The scene panel: save one, go to one, update one, rename or delete one.
+    Layers,
+    LayerAdd,
+    LayerRename(usize),
+    LayerDelete(usize),
+    LayerVisible(usize, bool),
+    LayerCurrent(usize),
+    LayerAssign(usize),
+    Scenes,
+    SceneAdd,
+    SceneGo(usize),
+    SceneUpdate(usize),
+    SceneRename(usize),
+    SceneDelete(usize),
     /// Window > Component Attributes and Component Options: their panels, open or shut.
     ComponentAttributes,
     ComponentOptions,
@@ -325,6 +341,15 @@ pub struct UiView<'a> {
     /// The Outliner is open, and its rows: depth, name, component, selected, open for editing.
     pub outliner_open: bool,
     pub outline: Vec<(usize, String, bool, bool, bool)>,
+    /// The Layers panel: open, each layer's name and whether it is on, and the current one. The Scenes panel: open, their
+    /// names, and the one last gone to. `text_out` takes what is typed in their name boxes.
+    pub layers_open: bool,
+    pub layers: Vec<(String, bool)>,
+    pub current_layer: usize,
+    pub scenes_open: bool,
+    pub scenes: Vec<String>,
+    pub scene_now: Option<usize>,
+    pub text_out: &'a std::cell::RefCell<String>,
     /// Exactly one group or component is selected: whether it is a component.
     pub one_instance: Option<bool>,
     /// The groups and components open for editing, from the top ("Group#1 › Component#2"), if any.
@@ -366,6 +391,8 @@ pub fn context_menu(ctx: &egui::Context, at: Pos2, v: &UiView, fresh: bool) -> (
                 };
                 item(ui, true, "Entity Info", "", UiAction::EntityInfo);
                 item(ui, true, "Outliner", "", UiAction::Outliner);
+                item(ui, true, "Layers", "", UiAction::Layers);
+                item(ui, true, "Scenes", "", UiAction::Scenes);
                 item(ui, true, "Component Options", "", UiAction::ComponentOptions);
                 item(ui, true, "Component Attributes", "", UiAction::ComponentAttributes);
                 if v.sheet.is_some() {
@@ -416,7 +443,10 @@ fn tray(ctx: &egui::Context, v: &UiView, actions: &mut Vec<UiAction>) {
         if v.stress_open {
             egui::ScrollArea::vertical()
                 .id_salt("stress")
-                .max_height(ui.available_height() * if v.sheet_open || v.info_open || v.outliner_open { 0.6 } else { 1.0 })
+                .max_height(
+                    ui.available_height()
+                        * if v.sheet_open || v.info_open || v.outliner_open || v.layers_open || v.scenes_open { 0.6 } else { 1.0 },
+                )
                 .show(ui, |ui| {
                     crate::stressui::panel(ui, v, actions);
                 });
@@ -425,7 +455,9 @@ fn tray(ctx: &egui::Context, v: &UiView, actions: &mut Vec<UiAction>) {
         if v.sheet_open {
             egui::ScrollArea::vertical()
                 .id_salt("sheet")
-                .max_height(ui.available_height() * if v.info_open || v.outliner_open { 0.7 } else { 1.0 })
+                .max_height(
+                    ui.available_height() * if v.info_open || v.outliner_open || v.layers_open || v.scenes_open { 0.7 } else { 1.0 },
+                )
                 .show(ui, |ui| {
                     crate::sheetui::panel(ui, v, actions);
                 });
@@ -433,6 +465,12 @@ fn tray(ctx: &egui::Context, v: &UiView, actions: &mut Vec<UiAction>) {
         }
         if v.info_open {
             entity_info(ui, v, actions);
+        }
+        if v.layers_open {
+            crate::layersui::layers(ui, v, actions);
+        }
+        if v.scenes_open {
+            crate::layersui::scenes(ui, v, actions);
         }
         if v.outliner_open {
             if v.info_open {
@@ -913,6 +951,16 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     actions.push(UiAction::Outliner);
                     ui.close_menu();
                 }
+                let mut layers = v.layers_open;
+                if ui.checkbox(&mut layers, "Layers").clicked() {
+                    actions.push(UiAction::Layers);
+                    ui.close_menu();
+                }
+                let mut scenes = v.scenes_open;
+                if ui.checkbox(&mut scenes, "Scenes").clicked() {
+                    actions.push(UiAction::Scenes);
+                    ui.close_menu();
+                }
                 let mut options = v.options_open;
                 if ui.checkbox(&mut options, "Component Options").clicked() {
                     actions.push(UiAction::ComponentOptions);
@@ -1227,7 +1275,15 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
             painter.text(pos + egui::vec2(10.0, 10.0), egui::Align2::LEFT_TOP, snap.label(), egui::FontId::proportional(13.0), color);
         }
     }
-    if v.info_open || v.outliner_open || v.options_open || v.attributes_open || v.sheet_open || v.stress_open {
+    if v.info_open
+        || v.outliner_open
+        || v.layers_open
+        || v.scenes_open
+        || v.options_open
+        || v.attributes_open
+        || v.sheet_open
+        || v.stress_open
+    {
         tray(ctx, v, &mut actions);
     }
     actions

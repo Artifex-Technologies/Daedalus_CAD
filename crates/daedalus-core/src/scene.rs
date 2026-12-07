@@ -117,6 +117,8 @@ pub struct Instance {
     pub xf: Xform,
     /// Hidden (Hide on a group or component): not drawn, picked, exported or counted by the solid tools.
     pub hidden: bool,
+    /// The layer it is on (an index into `Scene::layers`); a layer switched off hides it like Hide does.
+    pub layer: u16,
 }
 
 /// Loose geometry and the instances placed among it: the model's top level, or the inside of a definition.
@@ -247,14 +249,64 @@ impl Notes {
     }
 }
 
+/// A layer (SketchUp's tag): a name and whether what is on it is shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub name: String,
+    pub visible: bool,
+}
+
+/// What Layer0 is called: the first layer, which everything is on until it is moved, and which cannot be renamed or deleted.
+pub const LAYER0: &str = "Layer0";
+
+/// Where the camera of a saved scene stands (what the viewer's orbit camera is made of).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageCamera {
+    pub target: [f64; 3],
+    pub distance: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub ortho: bool,
+}
+
+/// A saved scene (SketchUp's Scenes, called pages there once): a name, the camera, the layers that are switched off and the
+/// display style, to come back to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub name: String,
+    pub camera: PageCamera,
+    /// The layers switched off, by number. A layer made after the scene was saved is shown.
+    pub layers_off: Vec<u16>,
+    /// The face style (the viewer's key for it: "shaded", "wireframe", ...) and whether back edges are drawn.
+    pub style: String,
+    pub back_edges: bool,
+}
+
 /// A whole model: the top level, the definitions placed in it, and the notes.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     pub root: Context,
     pub defs: Vec<Definition>,
     pub notes: Notes,
     /// The textures faces are painted with (`Paint::texture` numbers them), shared by every context.
     pub textures: Vec<Texture>,
+    /// The layers, Layer0 first (always there).
+    pub layers: Vec<Layer>,
+    /// The saved scenes, in their order.
+    pub pages: Vec<Page>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Scene {
+            root: Context::default(),
+            defs: Vec::new(),
+            notes: Notes::default(),
+            textures: Vec::new(),
+            layers: vec![Layer { name: LAYER0.into(), visible: true }],
+            pages: Vec::new(),
+        }
+    }
 }
 
 /// A texture (Paint Bucket's "Texture from file"): an image file, tiled across a face; one tile is `size` (width, height,
@@ -302,7 +354,63 @@ impl Scene {
 
     /// Whether this is only loose geometry (no instances, no notes): it can be written as a plain mesh.
     pub fn is_plain(&self) -> bool {
-        self.root.instances.is_empty() && self.notes.is_empty() && self.textures.is_empty()
+        self.root.instances.is_empty() && self.notes.is_empty() && self.textures.is_empty() && !self.has_layers() && self.pages.is_empty()
+    }
+
+    fn contexts(&self) -> impl Iterator<Item = &Context> {
+        std::iter::once(&self.root).chain(self.defs.iter().map(|d| &d.ctx))
+    }
+
+    /// Whether layers are in use: one besides Layer0, Layer0 switched off, or anything put on a layer.
+    pub fn has_layers(&self) -> bool {
+        self.layers.len() > 1
+            || self.layers.first().is_some_and(|l| !l.visible)
+            || self
+                .contexts()
+                .any(|c| !c.mesh.face_layers.is_empty() || !c.mesh.edge_layers.is_empty() || c.instances.iter().any(|i| i.layer != 0))
+    }
+
+    /// Whether layer `id` is switched off.
+    pub fn layer_off(&self, id: u16) -> bool {
+        self.layers.get(id as usize).is_some_and(|l| !l.visible)
+    }
+
+    /// The layers that are switched off, by number.
+    pub fn layers_off(&self) -> Vec<u16> {
+        (0..self.layers.len()).filter(|&i| !self.layers[i].visible).map(|i| i as u16).collect()
+    }
+
+    /// Tells every mesh which layers are off (`Mesh::layers_off`), so that what is on them is hidden. Call after the layers
+    /// change, and for a scene just made or read.
+    pub fn sync_layers(&mut self) {
+        let off = self.layers_off();
+        for c in std::iter::once(&mut self.root).chain(self.defs.iter_mut().map(|d| &mut d.ctx)) {
+            c.mesh.layers_off.clone_from(&off);
+        }
+    }
+
+    /// Deletes layer `id` (not Layer0): what was on it goes to Layer0, the layers after it move down one, and the scenes
+    /// forget it.
+    pub fn remove_layer(&mut self, id: u16) -> bool {
+        if id == 0 || id as usize >= self.layers.len() {
+            return false;
+        }
+        let map = |l: u16| match l.cmp(&id) {
+            std::cmp::Ordering::Less => l,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => l - 1,
+        };
+        for c in std::iter::once(&mut self.root).chain(self.defs.iter_mut().map(|d| &mut d.ctx)) {
+            crate::mesh::remap_layers(&mut c.mesh.face_layers, &mut c.mesh.edge_layers, map);
+            c.instances.iter_mut().for_each(|i| i.layer = map(i.layer));
+        }
+        for p in &mut self.pages {
+            p.layers_off.retain(|&l| l != id);
+            p.layers_off.iter_mut().for_each(|l| *l = map(*l));
+        }
+        self.layers.remove(id as usize);
+        self.sync_layers();
+        true
     }
 
     /// The context reached by opening the instances along `path` (indices into each level's instances), from the top.
@@ -363,7 +471,7 @@ impl Scene {
         parent: &HashMap<String, f64>,
         out: &mut dyn FnMut(Piece<'a>),
     ) {
-        if inst.hidden {
+        if inst.hidden || self.layer_off(inst.layer) {
             return;
         }
         let Some(view) = crate::model::dc_view(self, inst, parent) else { return };
@@ -408,7 +516,7 @@ impl Scene {
         let mut s = self.clone();
         for c in std::iter::once(&mut s.root).chain(s.defs.iter_mut().map(|d| &mut d.ctx)) {
             c.mesh = c.mesh.without_hidden();
-            c.instances.retain(|i| !i.hidden);
+            c.instances.retain(|i| !i.hidden && !self.layer_off(i.layer));
         }
         s.purge();
         s
@@ -418,7 +526,7 @@ impl Scene {
     pub fn has_hidden(&self) -> bool {
         std::iter::once(&self.root)
             .chain(self.defs.iter().map(|d| &d.ctx))
-            .any(|c| c.mesh.has_hidden() || c.instances.iter().any(|i| i.hidden))
+            .any(|c| c.mesh.has_hidden() || c.instances.iter().any(|i| i.hidden || self.layer_off(i.layer)))
     }
 
     /// While the context at `path` is open: each of its instances as placed in the model (by index), and everything
@@ -558,7 +666,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: unit, instances: vec![] },
         });
-        let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]), hidden: false };
+        let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]), hidden: false, layer: 0 };
         s.defs.push(Definition {
             name: "Box".into(),
             component: false,
@@ -568,7 +676,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: Mesh::new(), instances: vec![inner, inner] },
         });
-        s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false });
+        s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0 });
         let flat = s.flatten();
         assert_eq!(flat.faces.len(), 2);
         assert!(close(flat.positions[0], [5.0, 0.0, 1.0]));

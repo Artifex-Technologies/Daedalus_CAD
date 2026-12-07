@@ -457,7 +457,7 @@ impl<'a> Builder<'a> {
             let ins = e.point(10);
             ocs.world([r[0] + ins[0], r[1] + ins[1], r[2] + ins[2]])
         });
-        Some(Instance { def, xf: to, hidden: false })
+        Some(Instance { def, xf: to, hidden: false, layer: 0 })
     }
 }
 

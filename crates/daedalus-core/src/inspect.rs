@@ -422,8 +422,19 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     }
 
     // repair renumbers and drops faces, so colours are not carried (it is for imported meshes, which have none)
-    let mut out =
-        Mesh { positions, faces, lines, seams, colors: Vec::new(), hidden: Vec::new(), hidden_edges: Vec::new(), holes: Vec::new() };
+    let mut out = Mesh {
+        positions,
+        faces,
+        lines,
+        seams,
+        colors: Vec::new(),
+        hidden: Vec::new(),
+        hidden_edges: Vec::new(),
+        face_layers: Vec::new(),
+        edge_layers: Vec::new(),
+        layers_off: Vec::new(),
+        holes: Vec::new(),
+    };
     for (i, h) in holes.into_iter().enumerate() {
         out.set_holes(i, h);
     }
