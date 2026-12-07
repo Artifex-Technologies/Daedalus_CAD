@@ -1,16 +1,17 @@
 use crate::weld::Welder;
 use crate::{IoError, MeshExporter, MeshImporter};
-use daedalus_core::scene::{Context, Definition, Instance, Layer, Scene, Xform};
+use daedalus_core::scene::{Context, Definition, Instance, Layer, Scene, Xform, LAYER0};
 use daedalus_core::units::Units;
 use daedalus_core::Mesh;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 /// DXF, ASCII or binary. Reads `3DFACE`, polyface meshes, `LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (2D and 3D,
 /// with bulges), and `BLOCK`s placed by `INSERT` (with scale and rotation) as components; the `$INSUNITS` header gives the
 /// units. Arcs and circles are drawn as straight segments, which `daedalus_core::curve` takes for one arc or circle again.
-/// Every entity goes on the layer it names (the scene's layers; `0` is Layer0), and an `INSERT` too. Every other entity is
-/// named in [`Read::skipped`]. Writes `3DFACE` entities, each on its face's layer (see [`write`]).
+/// Every entity goes on the layer it names (the scene's layers; `0`, or `Layer0` in any case, is Layer0), and an `INSERT` too;
+/// a layer the LAYER table freezes or switches off (negative colour) comes in switched off. Every other entity is named in
+/// [`Read::skipped`]. Writes `3DFACE` entities, each on its face's layer, and loose lines as `LINE`s (see [`write`]).
 pub struct Dxf;
 
 /// What [`read`] makes of a DXF file.
@@ -131,13 +132,15 @@ struct Block {
 
 struct File {
     insunits: i32,
+    /// The layers the LAYER table switches off (frozen, or with a negative colour), by lower-case name.
+    off: HashSet<String>,
     model: Vec<Ent>,
     blocks: HashMap<String, Block>,
 }
 
-/// Sorts a file's pairs into the `$INSUNITS` header, the BLOCKS and the ENTITIES.
+/// Sorts a file's pairs into the `$INSUNITS` header, the LAYER table's switched-off layers, the BLOCKS and the ENTITIES.
 fn sections(pairs: Pairs) -> File {
-    let mut file = File { insunits: 0, model: Vec::new(), blocks: HashMap::new() };
+    let mut file = File { insunits: 0, off: HashSet::new(), model: Vec::new(), blocks: HashMap::new() };
     let mut section = String::new();
     let mut open: Option<String> = None; // the block being read
     let mut i = 0;
@@ -155,6 +158,20 @@ fn sections(pairs: Pairs) -> File {
         if section == "HEADER" {
             if *code == 9 && val == "$INSUNITS" {
                 file.insunits = pairs.get(i).and_then(|p| p.1.parse().ok()).unwrap_or(0);
+            }
+            continue;
+        }
+        if section == "TABLES" {
+            // a layer table entry: frozen (bit 1 of the flags) or off (the colour is negative) is a layer off in the model
+            if *code == 0 && val == "LAYER" {
+                let end = pairs[i..].iter().position(|p| p.0 == 0).map_or(pairs.len(), |n| i + n);
+                let entry = Ent { name: val.clone(), data: pairs[i..end].to_vec() };
+                i = end;
+                if let Some(name) = entry.s(2).map(str::trim) {
+                    if entry.flags() & 1 != 0 || entry.or(62, 0.0) < 0.0 {
+                        file.off.insert(name.to_lowercase());
+                    }
+                }
             }
             continue;
         }
@@ -303,10 +320,12 @@ impl<'a> Builder<'a> {
         *self.skipped.entry(what).or_default() += 1;
     }
 
-    /// The scene's layer for the layer an entity names (group code 8): "0" (or none) is Layer0, any other name a layer of its
-    /// own, made when first met. DXF takes the case of layer names as no difference.
+    /// The scene's layer for the layer an entity names (group code 8): "0" (or none), or "Layer0" in any case, is the model's
+    /// own Layer0, any other name a layer of its own, made when first met. DXF takes the case of layer names as no difference.
     fn layer_of(&mut self, e: &Ent) -> u16 {
-        let Some(name) = e.s(8).map(str::trim).filter(|n| !n.is_empty() && *n != "0") else { return 0 };
+        let Some(name) = e.s(8).map(str::trim).filter(|n| !n.is_empty() && *n != "0" && !n.eq_ignore_ascii_case(LAYER0)) else {
+            return 0;
+        };
         if let Some(i) = self.layers.iter().position(|l| l.eq_ignore_ascii_case(name)) {
             return (i + 1) as u16;
         }
@@ -585,7 +604,9 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     let mut b = Builder { blocks: &file.blocks, built: HashMap::new(), defs: Vec::new(), skipped: BTreeMap::new(), layers: Vec::new() };
     let root = b.context(&file.model);
     let mut scene = Scene { root, defs: b.defs, ..Scene::default() };
-    scene.layers.extend(b.layers.iter().map(|name| Layer { name: name.clone(), visible: true }));
+    scene.layers.extend(b.layers.iter().map(|name| Layer { name: name.clone(), visible: !file.off.contains(&name.to_lowercase()) }));
+    scene.layers[0].visible = !(file.off.contains("0") || file.off.contains(&LAYER0.to_lowercase()));
+    scene.sync_layers();
     let skipped: Vec<String> = b.skipped.iter().map(|(n, k)| format!("{k} {n}")).collect();
     let empty = scene.root.mesh.faces.is_empty() && scene.root.mesh.lines.is_empty() && scene.root.instances.is_empty();
     if empty {
@@ -633,7 +654,7 @@ fn layer_name(name: &str) -> String {
     }
 }
 
-/// Writes `mesh` as `3DFACE`s, each on its face's layer. `names` are the scene's layers by number (`Scene::layers`): layer 0 is
+/// Writes `mesh` as `3DFACE`s, each on its face's layer, and its loose lines as `LINE`s on theirs. `names` are the scene's layers by number (`Scene::layers`): layer 0 is
 /// always "0", and a layer without a name here is written as `Layer<number>`. A layer table is written when a layer besides
 /// "0" is used, so other programs know its name.
 pub fn write(mesh: &Mesh, names: &[String]) -> String {
@@ -643,7 +664,8 @@ pub fn write(mesh: &Mesh, names: &[String]) -> String {
         (_, None) => format!("Layer{l}"),
     };
     let mut s = String::new();
-    let used: BTreeSet<u16> = (0..mesh.faces.len()).map(|f| mesh.layer_of(f)).collect();
+    let line_layer = |&[a, b]: &[u32; 2]| mesh.edge_layer(a, b);
+    let used: BTreeSet<u16> = (0..mesh.faces.len()).map(|f| mesh.layer_of(f)).chain(mesh.lines.iter().map(line_layer)).collect();
     if used.iter().any(|&l| l != 0) {
         let mut table: Vec<String> = std::iter::once("0".to_string()).chain(used.iter().map(|&l| name_of(l))).collect();
         table.sort_by_key(|n| n.to_lowercase());
@@ -664,6 +686,13 @@ pub fn write(mesh: &Mesh, names: &[String]) -> String {
             for (k, pt) in [p[0], p[1], p[2], p[2]].iter().enumerate() {
                 let _ = write!(s, "{}\n{}\n{}\n{}\n{}\n{}\n", 10 + k, pt[0], 20 + k, pt[1], 30 + k, pt[2]);
             }
+        }
+    }
+    for l in &mesh.lines {
+        let (p, q) = (mesh.positions[l[0] as usize], mesh.positions[l[1] as usize]);
+        let _ = write!(s, "0\nLINE\n8\n{}\n", name_of(line_layer(l)));
+        for (k, pt) in [p, q].iter().enumerate() {
+            let _ = write!(s, "{}\n{}\n{}\n{}\n{}\n{}\n", 10 + k, pt[0], 20 + k, pt[1], 30 + k, pt[2]);
         }
     }
     s.push_str("0\nENDSEC\n0\nEOF\n");
@@ -863,10 +892,23 @@ mod tests {
         assert_eq!(s.flatten().faces.len(), 1, "only the face on Layer0 is left");
         // writing it back: each 3DFACE on its layer, with a layer table (and the layers a mesh alone lacks the names of)
         let text = write(&r.scene.flatten(), &names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
-        assert!(text.contains("2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n2\n0\nLAYER\n2\n0\n") && text.contains("\nLAYER\n2\nWalls\n"), "{text}");
+        assert!(text.contains("2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n4\n0\nLAYER\n2\n0\n") && text.contains("\nLAYER\n2\nWalls\n"), "{text}");
         let again = read(text.as_bytes()).unwrap();
         let (back, flat) = (&again.scene.root.mesh, r.scene.flatten());
-        assert_eq!(again.scene.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "Walls"]);
+        assert_eq!(
+            again.scene.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            ["Layer0", "Walls", "Doors", "Inner"],
+            "the faces' layers, then the loose lines'"
+        );
+        // the loose lines came back as lines, each on its layer (DAE-22)
+        assert_eq!(back.lines.len(), flat.lines.len());
+        let line_layers = |m: &Mesh| {
+            let mut v: Vec<u16> = m.lines.iter().map(|&[a, b]| m.edge_layer(a, b)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(line_layers(back), [0, 2, 3]);
+        assert_eq!(text.matches("0\nLINE\n8\n").count(), 3);
         assert_eq!(back.faces.len(), 3);
         assert_eq!(
             (0..3).map(|f| back.layer_of(f)).collect::<Vec<_>>(),
@@ -879,6 +921,78 @@ mod tests {
         // names DXF cannot hold
         assert_eq!(layer_name("Roof: \"north\"/2"), "Roof_ _north__2");
         assert_eq!(layer_name("  "), "_");
+    }
+
+    /// DAE-22: the LAYER table's frozen and off layers come in switched off; what is on them is hidden.
+    #[test]
+    fn frozen_and_off_layers_come_in_hidden() {
+        let tri = |layer: &str, x: i32| {
+            format!(
+                "0\n3DFACE\n8\n{layer}\n10\n{x}\n20\n0\n30\n0\n11\n{}\n21\n0\n31\n0\n12\n{x}\n22\n1\n32\n0\n13\n{x}\n23\n1\n33\n0\n",
+                x + 1
+            )
+        };
+        let entry = |name: &str, flags: i32, colour: i32| format!("0\nLAYER\n2\n{name}\n70\n{flags}\n62\n{colour}\n6\nCONTINUOUS\n");
+        let table = format!(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n5\n{}{}{}{}{}0\nENDTAB\n0\nENDSEC\n",
+            entry("Shown", 0, 7),
+            entry("Frozen", 1, 7),
+            entry("Off", 0, -7),
+            entry("LOCKED", 4, 7),
+            entry("0", 1, 7)
+        );
+        let ents = format!("{}{}{}{}{}", tri("Shown", 0), tri("frozen", 10), tri("Off", 20), tri("Locked", 30), tri("0", 40));
+        let r = read(format!("{table}{}", entities(&ents)).as_bytes()).unwrap();
+        let visible: Vec<(&str, bool)> = r.scene.layers.iter().map(|l| (l.name.as_str(), l.visible)).collect();
+        assert_eq!(visible, [("Layer0", false), ("Shown", true), ("frozen", false), ("Off", false), ("Locked", true)]);
+        // the model hides what is on them, the way Hide does
+        assert_eq!(r.scene.root.mesh.faces.len(), 5);
+        assert_eq!(r.scene.flatten().faces.len(), 2, "only Shown and Locked are left");
+        // a file with no table, or with every layer on, shows everything
+        let plain = read(entities(&tri("Shown", 0)).as_bytes()).unwrap();
+        assert!(plain.scene.layers.iter().all(|l| l.visible));
+    }
+
+    /// DAE-22: a layer named Layer0 (any case) is the model's own Layer0, not a second one.
+    #[test]
+    fn a_layer_named_layer0_is_the_models_layer0() {
+        let line = |layer: &str, y: i32| format!("0\nLINE\n8\n{layer}\n10\n0\n20\n{y}\n30\n0\n11\n3\n21\n{y}\n31\n0\n");
+        let ents = format!("{}{}{}{}{}", line("Layer0", 0), line("LAYER0", 1), line("layer0", 2), line("0", 3), line("Other", 4));
+        let r = read(entities(&ents).as_bytes()).unwrap();
+        assert_eq!(r.scene.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "Other"]);
+        let m = &r.scene.root.mesh;
+        assert_eq!(m.lines.iter().map(|&[a, b]| m.edge_layer(a, b)).collect::<Vec<_>>(), [0, 0, 0, 0, 1]);
+        // and the table's Layer0 entry switches Layer0 off
+        let table = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\nLAYER0\n70\n0\n62\n-7\n0\nENDTAB\n0\nENDSEC\n";
+        let off = read(format!("{table}{}", entities(&ents)).as_bytes()).unwrap();
+        assert!(!off.scene.layers[0].visible && off.scene.layers[1].visible);
+    }
+
+    /// DAE-22: loose lines are written as LINE entities on their layers, and come back as lines.
+    #[test]
+    fn loose_lines_are_written_as_line_entities_on_their_layers() {
+        let mut m = Mesh::new();
+        let (a, b, c) = (m.add_vertex([0.0, 0.0, 0.0]), m.add_vertex([1.0, 2.0, 3.0]), m.add_vertex([4.0, 5.0, 6.0]));
+        m.lines.push([a, b]);
+        m.lines.push([b, c]);
+        m.set_edge_layer(b, c, 1);
+        let text = write(&m, &["Layer0".to_string(), "Guides".to_string()]);
+        assert!(text.contains("0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n2\n31\n3\n"), "{text}");
+        assert!(text.contains("0\nLINE\n8\nGuides\n10\n1\n20\n2\n30\n3\n11\n4\n21\n5\n31\n6\n"), "{text}");
+        assert!(text.contains("\nLAYER\n2\nGuides\n"), "a layer only a line uses is in the table");
+        let back = read(text.as_bytes()).unwrap();
+        let (bm, names) = (&back.scene.root.mesh, back.scene.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>());
+        assert_eq!(names, ["Layer0", "Guides"]);
+        assert_eq!(bm.lines.len(), 2);
+        assert_eq!(bm.faces.len(), 0);
+        let mut on: Vec<u16> = bm.lines.iter().map(|&[p, q]| bm.edge_layer(p, q)).collect();
+        on.sort();
+        assert_eq!(on, [0, 1]);
+        // lines alone on Layer0 write no layer table
+        let mut plain = Mesh::new();
+        let (p, q) = (plain.add_vertex([0.0; 3]), plain.add_vertex([1.0, 0.0, 0.0]));
+        plain.lines.push([p, q]);
+        assert!(!write(&plain, &[]).contains("TABLES"));
     }
 
     fn square() -> Mesh {
