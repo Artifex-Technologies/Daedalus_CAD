@@ -1,7 +1,7 @@
 //! STEP (ISO 10303-21) in AP214, "automotive design", the schema every CAD program and fabrication service reads; to be the
 //! format new models are saved in (decided 2026-11-08), so a model never needs Daedalus to be opened. Written from the
 //! standard (Part 21 for the file, Part 42 for geometry and topology, AP214 for products, assemblies and colours) with no
-//! geometry kernel: every Daedalus face is flat, so it is a PLANE bounded by straight edges.
+//! geometry kernel: every Daedalus face is flat, so it is a PLANE bounded by straight edges (what it reads is wider, below).
 //!
 //! How a model is written:
 //! - each face an ADVANCED_FACE on a PLANE, its outline a FACE_OUTER_BOUND and each hole a FACE_BOUND, every bound an
@@ -27,9 +27,13 @@
 //! Reading takes what this writer writes and flat-faced STEP from other programs: ADVANCED_FACE or FACE_SURFACE on a PLANE
 //! bounded by lines, polylines, circles or ellipses (curved edges in segments, as Daedalus draws circles), faceted B-reps,
 //! assemblies with their placements (MAPPED_ITEM copies too), colours, units, wireframe curves as loose lines, and edges in
-//! the "Soft edges" layer or any layer made invisible as soft edges. Faces on curved surfaces (cylinders, cones,
-//! spheres, tori, B-splines) are not read yet: [`read`] names them in [`Read::skipped`] and reads the rest, and
+//! the "Soft edges" layer or any layer made invisible as soft edges. Faces on cylinders, cones, spheres and tori are read as
+//! triangles with corners on the true surface (see `curved`), the edges between them soft so they shade smooth and the
+//! circles on their edges still circles of 24 segments; faces on B-spline surfaces are made from their outline only, and say
+//! so in [`Read::notes`]. Other surfaces are not read: [`read`] names them in [`Read::skipped`] and reads the rest, and
 //! [`read_scene`] refuses such a file, naming them, rather than open it with faces missing.
+
+mod curved;
 
 use crate::{IoError, MeshExporter, MeshImporter};
 use daedalus_core::scene::{Context, Definition, Instance, Scene, Xform};
@@ -1687,7 +1691,7 @@ pub fn read_scene(bytes: &[u8]) -> Result<Scene, IoError> {
     let r = read(bytes)?;
     if !r.skipped.is_empty() {
         return Err(IoError::Unsupported(format!(
-            "this STEP file has what Daedalus cannot read yet: {} (only flat faces so far)",
+            "this STEP file has what Daedalus cannot read yet: {} (flat faces and cylinders, cones, spheres and tori so far)",
             r.skipped.join(", ")
         )));
     }
@@ -1695,7 +1699,8 @@ pub fn read_scene(bytes: &[u8]) -> Result<Scene, IoError> {
 }
 
 /// Reads a STEP file: products as groups and components (the top one as the model itself), their faces, placements, colours
-/// and units. Faces on curved surfaces and what else is not read are listed in [`Read::skipped`].
+/// and units. Faces on surfaces other than planes, cylinders, cones, spheres and tori, and what else is not read, are listed
+/// in [`Read::skipped`].
 pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     let file = parse(bytes).map_err(IoError::Parse)?;
     let index = Index::of(&file);
@@ -1737,7 +1742,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
         }
         if top.is_none() {
             for pd in roots {
-                scene.root.instances.push(Instance { def: def_of[&pd], xf: Xform::IDENTITY });
+                scene.root.instances.push(Instance { def: def_of[&pd], xf: Xform::IDENTITY, hidden: false });
             }
         }
     }
@@ -2147,7 +2152,7 @@ impl<'f> Reader<'f> {
                 self.note("parts with no placement given (put at the origin)");
                 Xform::IDENTITY
             });
-            b.instances.push(Instance { def, xf });
+            b.instances.push(Instance { def, xf, hidden: false });
         }
         Context { mesh: b.mesh, instances: b.instances }
     }
@@ -2398,7 +2403,7 @@ impl<'f> Reader<'f> {
             Some(inv) => to.after(&inv),
             None => to,
         };
-        b.instances.push(Instance { def, xf });
+        b.instances.push(Instance { def, xf, hidden: false });
     }
 
     /// A shell's faces (`flip`: used the other way round, as an inner void or an oriented shell may be).
@@ -2435,15 +2440,25 @@ impl<'f> Reader<'f> {
                 }
             }
             Some(("ADVANCED_FACE" | "FACE_SURFACE", p)) => {
+                let same = flag(p, 3).unwrap_or(true);
                 let normal = match at(p, 2) {
                     Some(s) => match self.plane_normal(s, 0) {
                         Ok(n) => n,
-                        Err(t) => return self.skip(format!("faces on {t}")),
+                        Err(t) => {
+                            if let Some(surface) = self.surface(s, scale) {
+                                return self.curved_face(list(p, 1), &surface, same, flip, scale, b, colour);
+                            }
+                            if t.contains("B_SPLINE") {
+                                // outline only: its corners as one face, the surface between them not followed
+                                self.note("faces on B-spline surfaces tessellated coarsely, from their outline only");
+                                return self.add_face(list(p, 1), None, flip != !same, scale, b, colour);
+                            }
+                            return self.skip(format!("faces on {t}"));
+                        }
                     },
                     None => return self.skip("faces with no surface".into()),
                 };
                 // the face's own normal: its surface's, turned when it says so, and again when it is used turned
-                let same = flag(p, 3).unwrap_or(true);
                 let normal = if same != flip { normal } else { times(normal, -1.0) };
                 self.add_face(list(p, 1), Some(normal), flip, scale, b, colour);
             }
@@ -2451,6 +2466,117 @@ impl<'f> Reader<'f> {
             _ => {
                 let t = f.type_name(id);
                 self.skip(format!("faces of type {t}"));
+            }
+        }
+    }
+
+    /// A cylinder, cone, sphere or torus, as its axes and sizes in metres.
+    fn surface(&self, s: u64, scale: Scale) -> Option<curved::Surface> {
+        use curved::{Kind, Surface};
+        let (name, p) = self.f.simple(s)?;
+        let ax = self.axes(at(p, 1)?, scale);
+        let len = |i: usize| num(p.get(i)).map(|v| scale.metres(v)).filter(|v| *v > 0.0);
+        let kind = match name {
+            "CYLINDRICAL_SURFACE" => Kind::Cylinder { r: len(2)? },
+            "CONICAL_SURFACE" => {
+                // the radius at the placement (0 is a cone's tip there) and the half angle between its axis and its side
+                let r = num(p.get(2)).map(|v| scale.metres(v)).filter(|v| *v >= 0.0)?;
+                let a = num(p.get(3))?;
+                let tan = a.tan();
+                if !(tan.is_finite() && tan.abs() > 1e-9 && a.abs() < std::f64::consts::FRAC_PI_2) {
+                    return None;
+                }
+                Kind::Cone { r, tan }
+            }
+            "SPHERICAL_SURFACE" => Kind::Sphere { r: len(2)? },
+            "TOROIDAL_SURFACE" => {
+                let (major, minor) = (len(2)?, len(3)?);
+                if minor >= major {
+                    return None;
+                }
+                Kind::Torus { major, minor }
+            }
+            _ => return None,
+        };
+        Some(Surface { o: ax.origin(), x: column(&ax, 0), y: column(&ax, 1), z: column(&ax, 2), kind })
+    }
+
+    /// A face on a curved surface as triangles on it, every edge between two of them soft so it shades smooth; when the face
+    /// cannot be made, it is named.
+    #[allow(clippy::too_many_arguments)]
+    fn curved_face(
+        &mut self,
+        bounds: &[P],
+        surface: &curved::Surface,
+        same: bool,
+        flip: bool,
+        scale: Scale,
+        b: &mut Builder,
+        colour: Option<[u8; 3]>,
+    ) {
+        let f = self.f;
+        let mut rings: Vec<Vec<u32>> = Vec::new();
+        let mut used = Vec::new();
+        for bound in bounds.iter().filter_map(|x| if let P::Ref(id) = x { Some(*id) } else { None }) {
+            let Some((_, p)) = f.simple(bound) else { continue };
+            let Some(lp) = at(p, 1) else { continue };
+            let mut ring = match self.ring(lp, scale, b, &mut used) {
+                Ok(r) => r,
+                Err(Some(what)) => return self.skip(format!("faces bounded by {what}")),
+                Err(None) => continue,
+            };
+            if flag(p, 2) == Some(false) {
+                ring.reverse();
+            }
+            let pos = &b.mesh.positions;
+            ring.dedup_by(|x, y| pos[*x as usize] == pos[*y as usize]);
+            while ring.len() > 1 && pos[ring[0] as usize] == pos[ring[ring.len() - 1] as usize] {
+                ring.pop();
+            }
+            if ring.len() >= 3 {
+                rings.push(ring);
+            }
+        }
+        let name = match surface.kind {
+            curved::Kind::Cylinder { .. } => "cylinders",
+            curved::Kind::Cone { .. } => "cones",
+            curved::Kind::Sphere { .. } => "spheres",
+            curved::Kind::Torus { .. } => "tori",
+        };
+        let tris = match curved::tessellate(surface, &mut b.mesh, &rings, same) {
+            Ok(t) => t,
+            Err(why) => return self.skip(format!("faces on {name} that could not be made ({why})")),
+        };
+        // facing the face's own way: the surface's normal, turned when the face says so, and again when it is used turned
+        let out = same != flip;
+        let mut shared: HashMap<(u32, u32), usize> = HashMap::new();
+        for t in &tris {
+            for k in 0..3 {
+                let (x, y) = (t[k], t[(k + 1) % 3]);
+                *shared.entry((x.min(y), x.max(y))).or_default() += 1;
+            }
+        }
+        for t in tris {
+            let pos = &b.mesh.positions;
+            let (p0, p1, p2) = (pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]);
+            let centre = times(plus(plus(p0, p1), p2), 1.0 / 3.0);
+            let want = if out { surface.normal(centre) } else { times(surface.normal(centre), -1.0) };
+            let ring = if dot(cross(sub(p1, p0), sub(p2, p0)), want) >= 0.0 { vec![t[0], t[1], t[2]] } else { vec![t[0], t[2], t[1]] };
+            let face = b.mesh.faces.len();
+            b.mesh.add_face(ring);
+            if let Some(c) = colour {
+                b.mesh.set_color(face, Some(Paint::from(c)));
+            }
+        }
+        let mut inner: Vec<[u32; 2]> = shared.into_iter().filter(|(_, n)| *n >= 2).map(|((x, y), _)| [x, y]).collect();
+        inner.sort_unstable();
+        b.mesh.seams.extend(inner);
+        for e in used {
+            if self.index.soft.contains(&e) && b.soft_done.insert(e) {
+                if let Some(Ok((start, end, along))) = b.edges.get(&e) {
+                    let run: Vec<u32> = std::iter::once(*start).chain(along.iter().copied()).chain(std::iter::once(*end)).collect();
+                    b.mesh.seams.extend(run.windows(2).filter(|w| w[0] != w[1]).map(|w| [w[0], w[1]]));
+                }
             }
         }
     }
@@ -3074,7 +3200,7 @@ mod tests {
             turn([1.0, 2.0, 3.0], 137.0, [0.5, -0.25, 3.0]),
             Xform::translation([0.0, 0.0, -4.5]).after(&turn([1.0, 0.0, 0.0], 90.0, [0.0; 3])),
         ];
-        s.root.instances = places.iter().map(|&xf| Instance { def: 0, xf }).collect();
+        s.root.instances = places.iter().map(|&xf| Instance { def: 0, xf, hidden: false }).collect();
         let w = written(&s);
         assert_eq!(
             (n(&w.text, "PRODUCT"), n(&w.text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"), n(&w.text, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")),
@@ -3135,10 +3261,14 @@ mod tests {
         let mut s = Scene::from_mesh(root);
         s.defs.push(def("Leg", true, leg, Vec::new()));
         let legs = vec![
-            Instance { def: 0, xf: Xform::translation([0.05, 0.05, 0.0]) },
-            Instance { def: 0, xf: Xform::translation([1.1, 0.05, 0.0]) },
-            Instance { def: 0, xf: turn([0.0, 0.0, 1.0], 90.0, [1.125, 1.125, 0.0]).after(&Xform::translation([1.1, 1.1, 0.0])) },
-            Instance { def: 0, xf: Xform::translation([0.05, 1.1, 0.0]) },
+            Instance { def: 0, xf: Xform::translation([0.05, 0.05, 0.0]), hidden: false },
+            Instance { def: 0, xf: Xform::translation([1.1, 0.05, 0.0]), hidden: false },
+            Instance {
+                def: 0,
+                xf: turn([0.0, 0.0, 1.0], 90.0, [1.125, 1.125, 0.0]).after(&Xform::translation([1.1, 1.1, 0.0])),
+                hidden: false,
+            },
+            Instance { def: 0, xf: Xform::translation([0.05, 1.1, 0.0]), hidden: false },
         ];
         s.defs.push(def("Table", false, top, legs));
         let mut shelf_def = def("Shelf 'A' \"Tür\" \\ #1 € 😀", true, shelf, Vec::new());
@@ -3147,10 +3277,10 @@ mod tests {
         s.defs.push(shelf_def);
         s.defs.push(def("", false, triangle, Vec::new()));
         s.root.instances = vec![
-            Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]) },
-            Instance { def: 0, xf: turn([1.0, 2.0, 3.0], 37.0, [0.5, 0.5, 0.0]) },
-            Instance { def: 2, xf: Xform::translation([0.0, 5.0, 1.0]).after(&turn([0.0, 0.0, 1.0], 90.0, [0.0; 3])) },
-            Instance { def: 3, xf: Xform::IDENTITY },
+            Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false },
+            Instance { def: 0, xf: turn([1.0, 2.0, 3.0], 37.0, [0.5, 0.5, 0.0]), hidden: false },
+            Instance { def: 2, xf: Xform::translation([0.0, 5.0, 1.0]).after(&turn([0.0, 0.0, 1.0], 90.0, [0.0; 3])), hidden: false },
+            Instance { def: 3, xf: Xform::IDENTITY, hidden: false },
         ];
 
         let w = written(&s);
@@ -3185,7 +3315,7 @@ mod tests {
         let mirror = Xform::from_fn(|p| [1.0 - p[0], p[1], p[2]]);
         let stretch = turn([0.0, 0.0, 1.0], 30.0, [0.0; 3]).after(&Xform::from_fn(|p| [2.0 * p[0], p[1] + 1.0, 0.5 * p[2]]));
         let slant = Xform::from_fn(|p| [p[0] + 0.5 * p[1], p[1] - 2.0, p[2]]);
-        s.root.instances = [Xform::IDENTITY, mirror, stretch, slant].iter().map(|&xf| Instance { def: 0, xf }).collect();
+        s.root.instances = [Xform::IDENTITY, mirror, stretch, slant].iter().map(|&xf| Instance { def: 0, xf, hidden: false }).collect();
         let w = written(&s);
         assert_eq!(w.products, 5, "the model, the bracket, and three brackets reshaped");
         assert_eq!(w.left_out, vec!["3 scaled or mirrored copies (each written as a part of its own)".to_string()]);
@@ -3206,7 +3336,10 @@ mod tests {
         let mut ghost = def("Ghost", true, cube(1.0), Vec::new());
         ghost.attributes = vec![a("Hidden", "true")];
         let mut s = Scene { defs: vec![post, ghost], ..Default::default() };
-        s.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY }, Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]) }];
+        s.root.instances = vec![
+            Instance { def: 0, xf: Xform::IDENTITY, hidden: false },
+            Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false },
+        ];
         let drawn = s.flatten();
         assert_eq!(drawn.faces.len(), 18, "three posts, no ghost");
         let w = written(&s);
@@ -3313,8 +3446,8 @@ mod tests {
         m.lines.push([1, v]);
         let mut s = Scene::default();
         s.defs.push(def("Box", true, m, Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [2.0 * p[0], p[1], 3.0 * p[2]]) });
-        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [-p[0], p[1], p[2]]) });
+        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [2.0 * p[0], p[1], 3.0 * p[2]]), hidden: false });
+        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [-p[0], p[1], p[2]]), hidden: false });
         let w = written(&s);
         let back = read_back(&w).scene.flatten();
         let flat = s.flatten();
@@ -3493,7 +3626,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Scene::from_mesh(cube(1.0));
         s.defs.push(def("Box", true, cube(0.5), Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]) });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false });
         for name in ["model.step", "model.STP"] {
             let path = dir.join(name);
             crate::save_scene(&s, &path).unwrap();
@@ -3703,11 +3836,11 @@ END-ISO-10303-21;
 #14=AXIS2_PLACEMENT_3D('',#50,$,$);
 #20=ADVANCED_FACE('',(#21),#22,.T.);
 #21=FACE_OUTER_BOUND('',#13,.T.);
-#22=CYLINDRICAL_SURFACE('',#14,5.);
+#22=SURFACE_OF_REVOLUTION('',#13,#14);
 #30=ADVANCED_FACE('',(#21),#31,.T.);
 #31=(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,1,((#50,#51),(#53,#52)),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.)))REPRESENTATION_ITEM('')SURFACE());
 #40=ADVANCED_FACE('',(#21),#41,.T.);
-#41=CYLINDRICAL_SURFACE('',#14,7.);
+#41=SURFACE_OF_REVOLUTION('',#13,#14);
 #50=CARTESIAN_POINT('',(0.,0.,0.));
 #51=CARTESIAN_POINT('',(10.,0.,0.));
 #52=CARTESIAN_POINT('',(10.,10.,0.));
@@ -3715,10 +3848,11 @@ END-ISO-10303-21;
 {TAIL}"
         );
         let r = read(text.as_bytes()).unwrap();
-        assert_eq!(r.scene.root.mesh.faces.len(), 1, "the flat face is read");
-        assert_eq!(r.skipped, vec!["2 faces on CYLINDRICAL_SURFACE".to_string(), "1 face on RATIONAL_B_SPLINE_SURFACE".to_string()]);
+        assert_eq!(r.scene.root.mesh.faces.len(), 2, "the flat face is read, and the B-spline face by its outline");
+        assert_eq!(r.skipped, vec!["2 faces on SURFACE_OF_REVOLUTION".to_string()]);
+        assert_eq!(r.notes, vec!["1 face on B-spline surfaces tessellated coarsely, from their outline only".to_string()]);
         let e = read_scene(text.as_bytes()).unwrap_err().to_string();
-        assert!(e.contains("2 faces on CYLINDRICAL_SURFACE") && e.contains("1 face on RATIONAL_B_SPLINE_SURFACE"), "{e}");
+        assert!(e.contains("2 faces on SURFACE_OF_REVOLUTION"), "{e}");
     }
 
     #[test]
@@ -3839,5 +3973,328 @@ END-ISO-10303-21;
 #4=PRODUCT('b','b','',());\n#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION('','',#5,$);\n\
 #7=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#3,#6,$);\n#8=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#6,#3,$);\n";
         assert!(e(&format!("{HEAD}{products}{TAIL}")).contains("holds itself"));
+    }
+
+    // ---- faces on cylinders, cones, spheres and tori ----
+
+    /// A STEP file of a surface model: the entities after the length unit (mm) and the shape, `faces` the ADVANCED_FACE ids.
+    fn model(faces: &str, body: &str) -> String {
+        format!(
+            "{HEAD}#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));
+#3=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#4),#2);
+#4=SHELL_BASED_SURFACE_MODEL('',(#5));
+#5=OPEN_SHELL('',({faces}));
+{body}{TAIL}"
+        )
+    }
+
+    /// The points, directions and axes the curved-face files share: the origin and the axes at z = 0, 10 and 0 facing down.
+    const AXES: &str = "#100=CARTESIAN_POINT('',(0.,0.,0.));
+#101=CARTESIAN_POINT('',(0.,0.,10.));
+#102=DIRECTION('',(0.,0.,1.));
+#103=DIRECTION('',(1.,0.,0.));
+#104=DIRECTION('',(0.,0.,-1.));
+#110=AXIS2_PLACEMENT_3D('',#100,#102,#103);
+#111=AXIS2_PLACEMENT_3D('',#101,#102,#103);
+#112=AXIS2_PLACEMENT_3D('',#100,#104,#103);
+";
+
+    fn volume(m: &Mesh) -> f64 {
+        daedalus_core::inspect::signed_volume(m)
+    }
+
+    fn tri_area(m: &Mesh) -> f64 {
+        m.triangles()
+            .iter()
+            .map(|t| {
+                length(cross(
+                    sub(m.positions[t[1] as usize], m.positions[t[0] as usize]),
+                    sub(m.positions[t[2] as usize], m.positions[t[0] as usize]),
+                )) / 2.0
+            })
+            .sum()
+    }
+
+    /// A cylinder of radius 5 mm and height 10 mm round the z axis: the wall (`wall` the surface and sense), a bottom and a top.
+    fn cylinder(surface: &str, sense: &str) -> String {
+        let body = format!(
+            "{AXES}#10=ADVANCED_FACE('',(#11),#12,{sense});
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#12={surface};
+#13=EDGE_LOOP('',(#14,#15,#16,#17));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#15=ORIENTED_EDGE('',*,*,#21,.T.);
+#16=ORIENTED_EDGE('',*,*,#22,.F.);
+#17=ORIENTED_EDGE('',*,*,#21,.F.);
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#21=EDGE_CURVE('',#30,#31,#41,.T.);
+#22=EDGE_CURVE('',#31,#31,#42,.T.);
+#30=VERTEX_POINT('',#50);
+#31=VERTEX_POINT('',#51);
+#40=CIRCLE('',#110,5.);
+#41=LINE('',#50,#52);
+#42=CIRCLE('',#111,5.);
+#50=CARTESIAN_POINT('',(5.,0.,0.));
+#51=CARTESIAN_POINT('',(5.,0.,10.));
+#52=VECTOR('',#102,10.);
+#60=ADVANCED_FACE('',(#61),#62,.T.);
+#61=FACE_OUTER_BOUND('',#63,.T.);
+#62=PLANE('',#112);
+#63=EDGE_LOOP('',(#64));
+#64=ORIENTED_EDGE('',*,*,#20,.F.);
+#70=ADVANCED_FACE('',(#71),#72,.T.);
+#71=FACE_OUTER_BOUND('',#73,.T.);
+#72=PLANE('',#111);
+#73=EDGE_LOOP('',(#74));
+#74=ORIENTED_EDGE('',*,*,#22,.T.);
+"
+        );
+        model("#10,#60,#70", &body)
+    }
+
+    /// The area of a regular 24-gon of radius `r`.
+    fn gon(r: f64) -> f64 {
+        12.0 * r * r * (std::f64::consts::TAU / 24.0).sin()
+    }
+
+    #[test]
+    fn a_cylinder_opens_as_a_prism_of_circle_segments() {
+        let r = read(cylinder("CYLINDRICAL_SURFACE('',#110,5.)", ".T.").as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        // 48 triangles on the wall and the two 24-gon caps
+        assert_eq!(m.faces.len(), 50);
+        assert!(m.faces[..48].iter().all(|f| f.len() == 3));
+        // the volume is the 24-gon prism's, facing out (a positive signed volume), the part's size in metres
+        let want = gon(5.0) * 10.0 * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+        let (lo, hi) = m.bounds().unwrap();
+        assert!(length(sub(hi, [0.005, 0.005, 0.01])) < 1e-9 && lo[2].abs() < 1e-12 && (lo[0] + 0.005).abs() < 1e-9, "{lo:?} {hi:?}");
+        // every wall corner is on the cylinder
+        for f in &m.faces[..48] {
+            for &v in f {
+                let p = m.positions[v as usize];
+                assert!((p[0].hypot(p[1]) - 0.005).abs() < 1e-12);
+            }
+        }
+        // the edges between the wall's triangles (the seam among them) are soft: 24 columns, a diagonal in each, and the seam
+        assert_eq!(m.seams.len(), 48);
+        let seam = |a: V3, b: V3| {
+            m.seams.iter().any(|s| {
+                let (p, q) = (m.positions[s[0] as usize], m.positions[s[1] as usize]);
+                (length(sub(p, a)) < 1e-12 && length(sub(q, b)) < 1e-12) || (length(sub(p, b)) < 1e-12 && length(sub(q, a)) < 1e-12)
+            })
+        };
+        assert!(seam([0.005, 0.0, 0.0], [0.005, 0.0, 0.01]), "the seam is soft");
+        // the circles stay edges, and are known as a circle of 24 segments
+        let top = m.positions.iter().position(|p| (p[2] - 0.01).abs() < 1e-12).unwrap() as u32;
+        let next = m
+            .visible_edges()
+            .into_iter()
+            .find(|&(a, b)| (a == top || b == top) && m.positions[a as usize][2] == m.positions[b as usize][2])
+            .unwrap();
+        let c = daedalus_core::curve::curve_through(m, next.0, next.1).expect("the top edge is a circle");
+        assert!(c.closed && c.segments() == 24 && (c.radius - 0.005).abs() < 1e-12, "{c:?}");
+    }
+
+    #[test]
+    fn a_cylinder_face_turned_round_faces_in() {
+        let r = read(cylinder("CYLINDRICAL_SURFACE('',#110,5.)", ".F.").as_bytes()).unwrap();
+        let m = &r.scene.root.mesh;
+        // the wall now faces in, the caps still out: the volume is what the wall's inward side and the caps leave
+        let wall: f64 = m.faces[..48].iter().map(|f| area_normal(&m.positions, f)[2]).sum::<f64>();
+        assert!(wall.abs() < 1e-12, "the wall has no net z");
+        let outward = |f: &Vec<u32>| {
+            let n = area_normal(&m.positions, f);
+            let c = corners(m, f).iter().fold([0.0; 3], |a, p| plus(a, *p));
+            dot(n, [c[0], c[1], 0.0]) > 0.0
+        };
+        assert!(m.faces[..48].iter().all(|f| !outward(f)));
+    }
+
+    #[test]
+    fn a_cone_frustum_and_a_cone_to_its_tip_open() {
+        // a frustum: radius 5 at the base growing by 0.5 a unit (half angle tan = 0.5), up to z = 10 where it is 10
+        let half = 0.5f64.atan();
+        let frustum = cylinder(&format!("CONICAL_SURFACE('',#110,5.,{half:?})"), ".T.")
+            .replace("#42=CIRCLE('',#111,5.)", "#42=CIRCLE('',#111,10.)")
+            .replace("#51=CARTESIAN_POINT('',(5.,0.,10.))", "#51=CARTESIAN_POINT('',(10.,0.,10.))");
+        let r = read(frustum.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let m = &r.scene.root.mesh;
+        let (a1, a2) = (gon(5.0), gon(10.0));
+        let want = 10.0 / 3.0 * (a1 + a2 + (a1 * a2).sqrt()) * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+        assert_eq!(m.faces.len(), 50);
+        // a cone to its tip: one circle at the base, the half angle turned the other way, and a base disc
+        let tip = format!(
+            "{AXES}#10=ADVANCED_FACE('',(#11),#12,.T.);
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#12=CONICAL_SURFACE('',#110,5.,{:?});
+#13=EDGE_LOOP('',(#14));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#30=VERTEX_POINT('',#50);
+#40=CIRCLE('',#110,5.);
+#50=CARTESIAN_POINT('',(5.,0.,0.));
+#60=ADVANCED_FACE('',(#61),#62,.T.);
+#61=FACE_OUTER_BOUND('',#63,.T.);
+#62=PLANE('',#112);
+#63=EDGE_LOOP('',(#64));
+#64=ORIENTED_EDGE('',*,*,#20,.F.);
+",
+            -half
+        );
+        let r = read(model("#10,#60", &tip).as_bytes()).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let m = &r.scene.root.mesh;
+        let want = gon(5.0) * 10.0 / 3.0 * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+        let (_, hi) = m.bounds().unwrap();
+        assert!((hi[2] - 0.01).abs() < 1e-12, "the tip is at z = 10 mm: {hi:?}");
+    }
+
+    #[test]
+    fn a_hemisphere_opens_with_its_pole_and_equator_in_place() {
+        let body = format!(
+            "{AXES}#10=ADVANCED_FACE('',(#11),#12,.T.);
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#12=SPHERICAL_SURFACE('',#110,5.);
+#13=EDGE_LOOP('',(#14));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#30=VERTEX_POINT('',#50);
+#40=CIRCLE('',#110,5.);
+#50=CARTESIAN_POINT('',(5.,0.,0.));
+#60=ADVANCED_FACE('',(#61),#62,.T.);
+#61=FACE_OUTER_BOUND('',#63,.T.);
+#62=PLANE('',#112);
+#63=EDGE_LOOP('',(#64));
+#64=ORIENTED_EDGE('',*,*,#20,.F.);
+"
+        );
+        let r = read(model("#10,#60", &body).as_bytes()).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let m = &r.scene.root.mesh;
+        let (lo, hi) = m.bounds().unwrap();
+        assert!((hi[2] - 0.005).abs() < 1e-12 && lo[2].abs() < 1e-12 && (hi[0] - 0.005).abs() < 1e-12, "{lo:?} {hi:?}");
+        // every corner is on the sphere, and the dome (inscribed in it) holds most of the half sphere's 261.8 mm3
+        assert!(m.positions.iter().all(|p| (length(*p) - 0.005).abs() < 1e-12));
+        let half = 2.0 / 3.0 * std::f64::consts::PI * 125.0 * 1e-9;
+        let v = volume(m);
+        assert!(v > 0.92 * half && v < half, "{v} of {half}");
+        // facing out, smooth
+        assert!(!m.seams.is_empty());
+        let dome = &m.faces[..m.faces.len() - 1];
+        assert!(dome.iter().all(|f| {
+            let c = corners(m, f).iter().fold([0.0; 3], |a, p| plus(a, *p));
+            dot(area_normal(&m.positions, f), c) > 0.0
+        }));
+    }
+
+    #[test]
+    fn a_quarter_of_a_torus_opens_on_the_torus() {
+        // major radius 10, minor 3: the part for u 0..90 degrees, v 0..90 degrees, bounded by four arcs
+        let body = "#100=CARTESIAN_POINT('',(0.,0.,0.));
+#101=CARTESIAN_POINT('',(0.,0.,3.));
+#102=CARTESIAN_POINT('',(10.,0.,0.));
+#103=CARTESIAN_POINT('',(0.,10.,0.));
+#104=DIRECTION('',(0.,0.,1.));
+#105=DIRECTION('',(1.,0.,0.));
+#106=DIRECTION('',(0.,-1.,0.));
+#107=DIRECTION('',(0.,1.,0.));
+#110=AXIS2_PLACEMENT_3D('',#100,#104,#105);
+#111=AXIS2_PLACEMENT_3D('',#101,#104,#105);
+#112=AXIS2_PLACEMENT_3D('',#102,#106,#105);
+#113=AXIS2_PLACEMENT_3D('',#103,#105,#107);
+#10=ADVANCED_FACE('',(#11),#12,.T.);
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#12=TOROIDAL_SURFACE('',#110,10.,3.);
+#13=EDGE_LOOP('',(#14,#15,#16,#17));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#15=ORIENTED_EDGE('',*,*,#21,.T.);
+#16=ORIENTED_EDGE('',*,*,#22,.F.);
+#17=ORIENTED_EDGE('',*,*,#23,.F.);
+#20=EDGE_CURVE('',#30,#31,#40,.T.);
+#21=EDGE_CURVE('',#31,#32,#41,.T.);
+#22=EDGE_CURVE('',#33,#32,#42,.T.);
+#23=EDGE_CURVE('',#30,#33,#43,.T.);
+#30=VERTEX_POINT('',#50);
+#31=VERTEX_POINT('',#51);
+#32=VERTEX_POINT('',#52);
+#33=VERTEX_POINT('',#53);
+#40=CIRCLE('',#110,13.);
+#41=CIRCLE('',#113,3.);
+#42=CIRCLE('',#111,10.);
+#43=CIRCLE('',#112,3.);
+#50=CARTESIAN_POINT('',(13.,0.,0.));
+#51=CARTESIAN_POINT('',(0.,13.,0.));
+#52=CARTESIAN_POINT('',(0.,10.,3.));
+#53=CARTESIAN_POINT('',(10.,0.,3.));
+";
+        let r = read(model("#10", body).as_bytes()).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let m = &r.scene.root.mesh;
+        let (lo, hi) = m.bounds().unwrap();
+        assert!(length(sub(hi, [0.013, 0.013, 0.003])) < 1e-12 && length(lo) < 1e-12, "{lo:?} {hi:?}");
+        // every corner is on the torus: (distance from the axis - 10)^2 + z^2 = 3^2
+        for p in &m.positions {
+            let d = (p[0].hypot(p[1]) - 0.01).powi(2) + p[2] * p[2];
+            assert!((d - 9e-6).abs() < 1e-14, "{p:?} {d}");
+        }
+        // the patch's area is (pi/2) * 3 * (10 * pi/2 + 3) = 264.5 mm2; inscribed triangles hold nearly all of it
+        let want = std::f64::consts::FRAC_PI_2 * 3.0 * (10.0 * std::f64::consts::FRAC_PI_2 + 3.0) * 1e-6;
+        let got = tri_area(m);
+        assert!(got < want && got > 0.97 * want, "{got} of {want}");
+        // facing out: away from the tube's centre
+        for f in &m.faces {
+            let c = corners(m, f).iter().fold([0.0; 3], |a, p| plus(a, times(*p, 1.0 / 3.0)));
+            let rho = c[0].hypot(c[1]);
+            let tube = [c[0] / rho * 0.01, c[1] / rho * 0.01, 0.0];
+            assert!(dot(area_normal(&m.positions, f), sub(c, tube)) > 0.0);
+        }
+        assert!(!m.seams.is_empty());
+    }
+
+    #[test]
+    fn a_curved_face_that_cannot_be_made_is_named() {
+        // a cylinder wall with only its bottom circle: nothing says where the wall ends
+        let body = format!(
+            "{AXES}#10=ADVANCED_FACE('',(#11),#12,.T.);
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#12=CYLINDRICAL_SURFACE('',#110,5.);
+#13=EDGE_LOOP('',(#14));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#30=VERTEX_POINT('',#50);
+#40=CIRCLE('',#110,5.);
+#50=CARTESIAN_POINT('',(5.,0.,0.));
+"
+        );
+        let r = read(model("#10", &body).as_bytes()).unwrap();
+        assert!(r.scene.root.mesh.faces.is_empty());
+        assert_eq!(
+            r.skipped,
+            vec!["1 face on cylinders that could not be made (a loop round the axis with no end to the surface)".to_string()]
+        );
+        assert!(r.scene.root.mesh.positions.iter().all(|p| p[2] == 0.0), "no stray corners from the failed face");
+    }
+
+    #[test]
+    fn a_cylinder_wall_with_no_seam_is_two_circles_joined() {
+        // the wall bounded by its two circles alone, as some programs write it: opens as the same prism
+        let text = cylinder("CYLINDRICAL_SURFACE('',#110,5.)", ".T.")
+            .replace("#10=ADVANCED_FACE('',(#11),#12,.T.);", "#10=ADVANCED_FACE('',(#11,#18),#12,.T.);")
+            .replace(
+                "#13=EDGE_LOOP('',(#14,#15,#16,#17));",
+                "#13=EDGE_LOOP('',(#14));\n#18=FACE_BOUND('',#19,.T.);\n#19=EDGE_LOOP('',(#16));",
+            )
+            .replace("#16=ORIENTED_EDGE('',*,*,#22,.F.);\n#17=ORIENTED_EDGE('',*,*,#21,.F.);", "#16=ORIENTED_EDGE('',*,*,#22,.F.);");
+        let r = read(text.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let m = &r.scene.root.mesh;
+        let want = gon(5.0) * 10.0 * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
     }
 }

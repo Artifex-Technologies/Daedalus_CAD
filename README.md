@@ -49,6 +49,9 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 - Groups and components: select faces (a triple-click takes a whole object) and use Edit > Make Group, or Make Component
   (`G`). Double-click one to edit inside it (the rest fades); click outside it or press Esc to close it. Copies of a
   component change together; Edit > Make Unique separates one. Edit > Explode turns it back into loose geometry.
+- Hide: right-click a selection, Hide (or Edit > Hide). Hidden faces, edges, groups and components are not drawn, picked,
+  snapped to, exported (a `.ddls` keeps them) or counted by the Solid Tools. View > Hidden Geometry shows them faded and lets
+  you pick them (right-click, Unhide); Edit > Unhide > All shows everything hidden in what is open again.
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type. 3D Text: type the words, height and depth, then click a face
@@ -124,9 +127,9 @@ Known limitations: no hide, layers or scenes; no sheet layouts with vector PDF/D
 | PSD | load | flattened composite only (`psd` crate) |
 | PDF | not supported | `pdfium-render` needs the pdfium library at runtime |
 | FBX | import (optional) | meshes only, binary FBX 7.x, behind the cargo feature `fbx` (`cargo build -p daedalus-viewer --features fbx`; off by default so the plain build stays lean). Reads each mesh's vertices and polygons, scaled to metres by the file's unit; models and their transforms, materials, animation and the text form of FBX are not read; the up-axis choice for OBJ and STL applies to it. Uses the pure-Rust `fbxcel` crate (MIT or Apache-2.0) |
-| Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again); `.daedalus`, its earlier name, still opens and saves under its own name |
+| Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again; version 8 records what is hidden); `.daedalus`, its earlier name, still opens and saves under its own name |
 | SKP | import | through `tools/skp-convert` (OpenSKP, installed apart), which writes `.dskp` for Daedalus to read |
-| STEP (`.step`, `.stp`) | read (flat faces) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units. Curved faces (cylinders, B-splines...) are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |
+| STEP (`.step`, `.stp`) | read (flat faces, cylinders, cones, spheres, tori) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units. Cylinders, cones, spheres and tori are read as triangles on the true surface with soft edges between them (circles stay circles); B-spline faces are made from their outline only, and other surfaces are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |
 | DWG | not supported | LibreDWG is GPLv3, so isolate in an optional crate |
 | F3D/F3Z/CAM360 | blocked | no public spec; use STEP instead |
 | RBZ | not supported | needs a reimplementation of the public SketchUp Ruby API |
@@ -166,7 +169,7 @@ Files are meant to be shared, so they should not need Daedalus to be opened. Fil
 was opened in when Daedalus writes it (STEP, `.ddls`, OBJ, STL, DAE, DXF) and writes the file in place, with no dialog; a
 `.daedalus` file is saved back under its own name. A new model asks where, with STEP chosen to start with; `.ddls` (keeps
 everything), OBJ, STL, DAE and DXF are offered too. A SketchUp model (`.skp`, or `.dskp`) is saved beside itself as STEP,
-never over the `.skp`, and so is a STEP file Daedalus read only in part (curved faces); after that, Save goes to the file
+never over the `.skp`, and so is a STEP file Daedalus read only in part (surfaces it does not read); after that, Save goes to the file
 chosen. When the format cannot hold everything, a notice says what was left out (STEP: notes, textures, Dynamic Component
 formulas, sheet-metal steps; STL: groups and components, colours, lines, the faces' shapes, the unit, and so on), with a
 button to save a full `.ddls` copy beside it too. File > Export STEP for Fabrication is something else: exact solids for a
@@ -175,7 +178,7 @@ shop (sheet-metal parts with true bends), leaving out what is not a closed solid
 `.ddls` is Daedalus's own file: plain text (`v x y z` per vertex, `f` and vertex numbers per face) with a version on the
 first line, so it is readable, diffable and kept bit-exact. It holds lines, colours, groups and components, guides,
 dimensions, text, the section plane, the drawing axes, textures, Dynamic Components and sheet-metal parts. Opening a STEP
-file takes its length unit; what Daedalus does not read yet (curved faces) is named in a notice. Open, Save As, Import
+file takes its length unit; what Daedalus does not read yet (some surfaces) is named in a notice. Open, Save As, Import
 (STEP, STL, OBJ, DXF, DAE) and Export use the desktop's own file dialog (Minos on the Yggdrasil desktop), or a file browser
 built into the window where there is none. The title shows a dot while there are unsaved changes, and New, Open, Import or
 closing the window asks before throwing them away.

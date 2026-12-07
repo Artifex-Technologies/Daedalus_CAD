@@ -71,6 +71,8 @@ struct State {
     context_fresh: bool,
     /// The Entity Info panel is open.
     info_open: bool,
+    /// View > Hidden Geometry: hidden faces, edges, groups and components are drawn faded, and can be picked (to unhide them).
+    show_hidden: bool,
     /// The Dynamic Components panels are open; what they hand back (a whole new attribute list).
     attributes_open: bool,
     options_open: bool,
@@ -256,6 +258,7 @@ impl State {
             cursor_shown: None,
             context_fresh: false,
             info_open: false,
+            show_hidden: false,
             attributes_open: false,
             options_open: false,
             dc_out: std::cell::RefCell::new(None),
@@ -509,7 +512,7 @@ impl State {
                     }
                     self.replace(&r.scene, file);
                     self.message = Some(format!("{verb} {} (lengths in {}).", short(path), self.tools.units.name().to_lowercase()));
-                    self.not_all_read(path, &r.skipped, &[], "STEP", import);
+                    self.not_all_read(path, &r.skipped, &r.notes, "STEP", import);
                 }
                 Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
             }
@@ -756,7 +759,7 @@ impl State {
         (self.tris, self.edges) = match (&preview, &self.active) {
             (None, Some((k, t, e))) if *k == key => (t.clone(), e.clone()),
             _ => {
-                let (t, e) = (self.display.face_triangles(), self.display.visible_edges());
+                let (t, e) = (self.display.face_triangles_with(self.show_hidden), self.display.edges_to_draw(self.show_hidden));
                 self.active = if preview.is_none() { Some((key, t.clone(), e.clone())) } else { None };
                 (t, e)
             }
@@ -811,6 +814,14 @@ impl State {
             self.faded_vertex = self.display.positions.len() as u32;
             for p in &parts.outside {
                 pieces::append(&mut self.display, &mut self.tris, &mut self.edges, p, None);
+            }
+            // View > Hidden Geometry: the hidden groups and components, faded (unhidden with Edit > Unhide > All)
+            if self.show_hidden {
+                let hidden = self.model.hidden_parts();
+                let base = self.display.positions.len() as u32;
+                self.tris.extend(hidden.face_triangles().iter().map(|ts| ts.iter().map(|t| t.map(|v| v + base)).collect::<Vec<_>>()));
+                self.edges.extend(hidden.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
+                self.display.append(&hidden);
             }
         } else {
             self.faded_from = self.display.faces.len();
@@ -2052,11 +2063,30 @@ impl State {
             active_faces: self.active_faces,
             active_vertices: self.active_vertices,
             owners,
+            show_hidden: self.show_hidden,
         };
         let r = boxsel::Rect::new(self.press_at, self.cursor);
         let picked = boxsel::pick(&d, |p| self.camera.project(DVec3::from(p), w, h), r, boxsel::is_crossing(self.press_at, self.cursor));
         self.tools.select_box(&picked.faces, &picked.edges, &picked.instances, self.modifiers.control_key(), self.modifiers.shift_key());
         self.refresh();
+    }
+
+    /// Hide on the selection (right-click, Edit > Hide), or, with `show`, Unhide on it.
+    fn hide_selected(&mut self, show: bool) {
+        if self.readonly.is_some() || !self.tools.has_selection() {
+            return;
+        }
+        let done = if show {
+            self.model.unhide(&self.tools.selected, &self.tools.edges, &self.tools.instances)
+        } else {
+            self.model.hide(&self.tools.selected, &self.tools.edges, &self.tools.instances)
+        };
+        match done {
+            Ok(_) => {}
+            Err(e) => self.message = Some(e.to_string()),
+        }
+        self.tools.model_changed();
+        self.after_edit();
     }
 
     fn erase_selected(&mut self) {
@@ -2118,6 +2148,14 @@ impl State {
             Err(e) => self.message = Some(format!("Not grouped: {e}.")),
         }
         self.after_edit();
+    }
+
+    /// Whether something selected is hidden (possible while hidden geometry is shown).
+    fn selection_hidden(&self) -> bool {
+        let mesh = self.model.mesh();
+        self.tools.selected.iter().any(|&f| mesh.is_hidden(f))
+            || self.tools.instances.iter().any(|&i| self.model.instances().get(i).is_some_and(|inst| inst.hidden))
+            || self.tools.edges.iter().any(|&[a, b]| mesh.edge_hidden(a, b))
     }
 
     /// The one selected group or component, if exactly one is selected.
@@ -2346,6 +2384,19 @@ impl State {
             UiAction::DeleteDimensions => self.model.edit_notes(|n| n.dims.clear()),
             UiAction::MakeGroup => self.make_group(false),
             UiAction::Erase => self.erase_selected(),
+            UiAction::Hide => self.hide_selected(false),
+            UiAction::UnhideSelected => self.hide_selected(true),
+            UiAction::UnhideAll => {
+                if self.readonly.is_none() && self.model.unhide_all() {
+                    self.tools.model_changed();
+                    self.after_edit();
+                }
+            }
+            UiAction::HiddenGeometry => {
+                self.show_hidden = !self.show_hidden;
+                self.active = None;
+                self.refresh();
+            }
             UiAction::FromContours => {
                 if self.readonly.is_some() {
                     return;
@@ -2414,7 +2465,7 @@ impl State {
                 settings::save("back_edges", if self.style.back_edges { "on" } else { "off" });
             }
             UiAction::SelectAll => {
-                self.tools.select_all(&self.model);
+                self.tools.select_all(&self.model, self.show_hidden);
                 self.refresh();
             }
             UiAction::DeleteGuides => self.model.edit_notes(|n| n.guides.clear()),
@@ -2811,6 +2862,9 @@ impl State {
             section: self.model.notes().section().map(|s| s.active),
             sections: self.model.notes().sections.iter().map(|s| s.active).collect(),
             has_selection: self.tools.has_selection(),
+            selection_hidden: self.show_hidden && self.selection_hidden(),
+            has_hidden: self.model.has_hidden(),
+            show_hidden: self.show_hidden,
             info_open: self.info_open,
             info,
             outliner_open: self.outliner_open,

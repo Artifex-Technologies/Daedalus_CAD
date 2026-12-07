@@ -47,6 +47,12 @@ pub enum UiAction {
     MakeComponent,
     /// Erase the selection (Delete; the right-click menu's Erase).
     Erase,
+    /// Hide the selection (right-click, Edit > Hide); show the selected hidden things again (right-click, Edit > Unhide >
+    /// Selected, while hidden geometry is shown); Edit > Unhide > All; View > Hidden Geometry.
+    Hide,
+    UnhideSelected,
+    UnhideAll,
+    HiddenGeometry,
     /// Sandbox on the selection: a terrain from the selected contour lines; selected ground faces split finer.
     FromContours,
     AddDetail,
@@ -270,6 +276,11 @@ pub struct UiView<'a> {
     pub can_go_back: bool,
     /// Something is selected (faces or groups).
     pub has_selection: bool,
+    /// Hide: the selection holds something hidden, the open group or model holds something hidden, and View > Hidden
+    /// Geometry is on.
+    pub selection_hidden: bool,
+    pub has_hidden: bool,
+    pub show_hidden: bool,
     /// The Entity Info panel is open, and what it shows (None: nothing selected).
     pub info_open: bool,
     pub info: Option<Info>,
@@ -356,6 +367,10 @@ pub fn context_menu(ctx: &egui::Context, at: Pos2, v: &UiView, fresh: bool) -> (
                     item(ui, v.editable, "Make Sheet Metal Part…", "", UiAction::SheetMetal);
                 }
                 item(ui, v.editable && v.has_selection, "Erase", "Delete", UiAction::Erase);
+                item(ui, v.editable && v.has_selection, "Hide", "", UiAction::Hide);
+                if v.selection_hidden {
+                    item(ui, v.editable, "Unhide", "", UiAction::UnhideSelected);
+                }
                 ui.separator();
                 let kind = if v.one_instance == Some(true) { "Component" } else { "Group" };
                 item(ui, v.one_instance.is_some(), &format!("Edit {kind}"), "", UiAction::EditGroup);
@@ -771,6 +786,21 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     ui.close_menu();
                 }
                 ui.separator();
+                if ui.add_enabled(v.editable && v.has_selection, egui::Button::new("Hide")).clicked() {
+                    actions.push(UiAction::Hide);
+                    ui.close_menu();
+                }
+                ui.menu_button("Unhide", |ui| {
+                    if ui.add_enabled(v.editable && v.selection_hidden, egui::Button::new("Selected")).clicked() {
+                        actions.push(UiAction::UnhideSelected);
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(v.editable && v.has_hidden, egui::Button::new("All")).clicked() {
+                        actions.push(UiAction::UnhideAll);
+                        ui.close_menu();
+                    }
+                });
+                ui.separator();
                 if ui.add_enabled(v.editable && v.has_selection, egui::Button::new("Make Group")).clicked() {
                     actions.push(UiAction::MakeGroup);
                     ui.close_menu();
@@ -873,6 +903,11 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                         actions.push(UiAction::FaceStyle(f));
                         ui.close_menu();
                     }
+                }
+                let mut hidden = v.show_hidden;
+                if ui.checkbox(&mut hidden, "Hidden Geometry").clicked() {
+                    actions.push(UiAction::HiddenGeometry);
+                    ui.close_menu();
                 }
                 let mut back = v.style.back_edges;
                 if ui.checkbox(&mut back, "Back Edges").clicked() {
