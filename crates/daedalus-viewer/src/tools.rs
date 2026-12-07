@@ -649,6 +649,18 @@ impl Tools {
         self.last_copy = None;
     }
 
+    /// The identities of the selected faces, to find them again after an edit (see [`Tools::reselect`]).
+    pub fn selected_ids(&self, model: &Model) -> Vec<daedalus_core::FaceId> {
+        self.selected.iter().filter_map(|&f| model.mesh().face_ids().get(f).copied()).collect()
+    }
+
+    /// Selects the faces with identities `ids` that are still in the model, wherever their numbers went (Push/Pull, undo and
+    /// redo keep a selected face selected while it exists).
+    pub fn reselect(&mut self, model: &Model, ids: &[daedalus_core::FaceId]) {
+        self.selected = model.mesh().face_indices(ids).into_iter().flatten().collect();
+        self.selected.sort_unstable();
+    }
+
     /// Whether anything is selected (faces, edges or groups).
     pub fn has_selection(&self) -> bool {
         !self.selected.is_empty() || !self.instances.is_empty() || !self.edges.is_empty()
@@ -1558,8 +1570,10 @@ impl Tools {
             }
             (Entry::Value(d), Op::Idle) if self.tool == Tool::PushPull && self.last_push.is_some() => {
                 let (face, _) = self.last_push.expect("checked");
+                // the selection as it is now, found again once the push is taken back and made again
+                let keep = self.selected_ids(model);
                 model.undo();
-                self.push(model, face, d)?;
+                self.push_keeping(model, face, d, &keep)?;
             }
             (_, op) => {
                 self.op = op;
@@ -2045,11 +2059,18 @@ impl Tools {
     }
 
     fn push(&mut self, model: &mut Model, face: usize, distance: f64) -> Result<(), String> {
+        let keep = self.selected_ids(model);
+        self.push_keeping(model, face, distance, &keep)
+    }
+
+    /// [`Tools::push`], the faces with identities `keep` staying selected.
+    fn push_keeping(&mut self, model: &mut Model, face: usize, distance: f64, keep: &[daedalus_core::FaceId]) -> Result<(), String> {
         if distance == 0.0 {
             return Ok(());
         }
         model.push_pull(face, distance).map_err(|e| e.to_string())?;
         self.model_changed();
+        self.reselect(model, keep);
         self.last_push = Some((face, distance));
         Ok(())
     }
@@ -2834,6 +2855,48 @@ mod tests {
         t.type_entry(&mut m, "2").unwrap();
         assert_eq!(m.mesh().face_vertices(0).len(), 12);
         assert_eq!(t.circle_segments, 12);
+    }
+
+    #[test]
+    fn selected_faces_stay_selected_through_push_pull_and_undo() {
+        let (mut m, _) = box_model();
+        // a 2 m box with a 1 m square on its top face, pocketed in so new walls are made and faces change numbers
+        let mut t = Tools::default();
+        let n = m.mesh().face_count();
+        let side = (0..n).find(|&f| m.mesh().face_normal(f)[0] > 0.9).unwrap();
+        let bottom = (0..n).find(|&f| m.mesh().face_normal(f)[2] < -0.9).unwrap();
+        let top = (0..n).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        let (side_id, bottom_id) = (m.mesh().face_id(side), m.mesh().face_id(bottom));
+        t.selected = vec![side.min(bottom), side.max(bottom)];
+        let pts = [[0.5, 0.5, 2.0], [1.5, 0.5, 2.0], [1.5, 1.5, 2.0], [0.5, 1.5, 2.0]];
+        m.add_outline(&pts).unwrap();
+        t.model_changed();
+        t.reselect(&m, &[side_id, bottom_id]);
+        assert_eq!(t.selected.len(), 2, "still there after the outline cut the top");
+        let inner = (0..m.mesh().face_count())
+            .find(|&f| m.mesh().face_vertices(f).len() == 4 && m.mesh().face_normal(f)[2] > 0.9 && f != top)
+            .unwrap();
+        t.push(&mut m, inner, -0.5).unwrap();
+        let now: Vec<_> = t.selected.iter().map(|&f| m.mesh().face_id(f)).collect();
+        assert_eq!(t.selected.len(), 2, "the two faces are still selected after the push");
+        assert!(now.contains(&side_id) && now.contains(&bottom_id), "and they are the same faces");
+        // undo and redo take the selection along as well
+        let keep = t.selected_ids(&m);
+        assert!(m.undo());
+        t.model_changed();
+        t.reselect(&m, &keep);
+        assert_eq!(t.selected.iter().map(|&f| m.mesh().face_id(f)).collect::<Vec<_>>().len(), 2);
+        assert!(m.redo());
+        t.model_changed();
+        t.reselect(&m, &keep);
+        assert_eq!(t.selected.len(), 2);
+        // a face that is gone is dropped from the selection, the rest stay
+        t.selected = vec![m.mesh().face_index(side_id).unwrap(), m.mesh().face_index(bottom_id).unwrap()];
+        let keep = t.selected_ids(&m);
+        m.erase_face(m.mesh().face_index(side_id).unwrap()).unwrap();
+        t.model_changed();
+        t.reselect(&m, &keep);
+        assert_eq!(t.selected, vec![m.mesh().face_index(bottom_id).unwrap()]);
     }
 
     #[test]

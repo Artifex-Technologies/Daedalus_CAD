@@ -818,7 +818,9 @@ mod tests {
     /// corner for corner, from the same first corner) and edges, or the same error. Returns what the one-pass drawing left
     /// to `add_line` and `close_loop`.
     fn same_both_ways(outlines: &[Vec<[f64; 2]>], plane: &Plane) -> Counts {
-        let (quick, plain) = (faces(outlines, plane), faces_line_by_line(outlines, plane));
+        // each way gives its faces identities of their own (never the same twice): leave them out of the comparison
+        let bare = |m: Mesh| Mesh { face_ids: Vec::new(), ..m };
+        let (quick, plain) = (faces(outlines, plane).map(bare), faces_line_by_line(outlines, plane).map(bare));
         if let (Ok(q), Ok(p)) = (&quick, &plain) {
             assert_eq!(q.faces, p.faces, "faces");
             assert_eq!(q.holes, p.holes, "holes");
@@ -1146,11 +1148,12 @@ mod tests {
                 h.add_line(plane.to_world(a[0], a[1]), plane.to_world(b[0], b[1])).unwrap();
             }
         }
-        let plain = format!("{:?}", h.to_mesh());
+        let bare = |m: Mesh| Mesh { face_ids: Vec::new(), ..m };
+        let plain = format!("{:?}", bare(h.to_mesh()));
         // the grid outgrown after a few lines, or a few outlines: the same drawing
         for budget in [0, 20, 60] {
             let (m, counts) = draw_within(&order, &plane, Some(budget)).unwrap();
-            assert_eq!(format!("{m:?}"), plain, "budget {budget}");
+            assert_eq!(format!("{:?}", bare(m)), plain, "budget {budget}");
             assert!(counts.lines > 0, "budget {budget}: the rest went to add_line");
         }
         assert_eq!(draw_within(&order, &plane, None).unwrap().1, Counts::default());

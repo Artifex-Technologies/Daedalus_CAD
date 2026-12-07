@@ -1,3 +1,4 @@
+use crate::mesh::{fresh_face_id, FaceId};
 use crate::Mesh;
 use std::collections::HashMap;
 use std::fmt;
@@ -77,6 +78,8 @@ pub struct HalfEdgeMesh {
     pub face_layers: Vec<u16>,
     pub edge_layers: Vec<([u32; 2], u16)>,
     pub layers_off: Vec<u16>,
+    /// The identity of each face, one per face (see [`FaceId`]): kept across the edits that keep a face, while its index moves.
+    face_ids: Vec<FaceId>,
 }
 
 impl HalfEdgeMesh {
@@ -86,6 +89,8 @@ impl HalfEdgeMesh {
             return Err(TopologyError::VertexOutOfRange(a.max(b)));
         }
         he.lines = mesh.lines.clone();
+        crate::mesh::reserve_face_ids(mesh.face_ids.iter().copied().max().unwrap_or(0));
+        he.face_ids = (0..mesh.faces.len()).map(|f| Some(mesh.face_id(f)).filter(|&id| id != 0).unwrap_or_else(fresh_face_id)).collect();
         he.colors = mesh.colors.iter().copied().take(mesh.faces.len()).collect();
         while he.colors.last() == Some(&None) {
             he.colors.pop();
@@ -157,6 +162,7 @@ impl HalfEdgeMesh {
             edge_layers: self.edge_layers.clone(),
             layers_off: self.layers_off.clone(),
             holes: Vec::new(),
+            face_ids: self.face_ids.clone(),
         };
         for f in 0..self.faces.len() {
             m.faces.push(self.face_vertices(f));
@@ -167,6 +173,27 @@ impl HalfEdgeMesh {
 
     pub fn vertex_count(&self) -> usize {
         self.positions.len()
+    }
+
+    /// The identity of face `face` (see [`FaceId`]), which stays with the face while its index changes.
+    pub fn face_id(&self, face: usize) -> FaceId {
+        self.face_ids[face]
+    }
+
+    /// Every face's identity, by index.
+    pub fn face_ids(&self) -> &[FaceId] {
+        &self.face_ids
+    }
+
+    /// The index face `id` has now, if it is still there. A scan; for many at once use [`HalfEdgeMesh::face_indices`].
+    pub fn face_index(&self, id: FaceId) -> Option<usize> {
+        self.face_ids.iter().position(|&x| x == id)
+    }
+
+    /// [`HalfEdgeMesh::face_index`] for each of `ids`, in one pass over the faces.
+    pub fn face_indices(&self, ids: &[FaceId]) -> Vec<Option<usize>> {
+        let at: HashMap<FaceId, usize> = self.face_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        ids.iter().map(|id| at.get(id).copied()).collect()
     }
 
     pub fn face_count(&self) -> usize {
@@ -628,17 +655,24 @@ impl HalfEdgeMesh {
         };
 
         // the pushed face keeps its colour (and so does the base it leaves behind); the new side walls start unpainted
+        // and the face that was pushed (the far one) keeps its identity; the base it leaves behind is a new face
         let color = m.color_of(face);
+        let id = m.face_id(face);
+        let layer = m.layer_of(face);
         m.remove_face(face);
-        let put = |m: &mut Mesh, mut rings: Vec<Vec<u32>>, color: Option<crate::Paint>| {
+        let put = |m: &mut Mesh, mut rings: Vec<Vec<u32>>, color: Option<crate::Paint>, id: FaceId| {
             let outline = rings.remove(0);
             m.faces.push(outline);
             let f = m.faces.len() - 1;
             m.set_color(f, color);
+            m.set_face_id(f, id);
+            if id != 0 {
+                m.set_layer(f, layer);
+            }
             m.set_holes(f, rings);
         };
         if let Some(b) = base {
-            put(&mut m, b, color);
+            put(&mut m, b, color, 0);
         }
         for (ring, top) in loops.iter().zip(&tops) {
             let n_ring = ring.len();
@@ -648,7 +682,7 @@ impl HalfEdgeMesh {
                 m.faces.push(if outward { vec![a, b, b2, a2] } else { vec![b, a, a2, b2] });
             }
         }
-        put(&mut m, far, color);
+        put(&mut m, far, color, id);
 
         // a pocket whose floor lands on the face opposite, or flush with a face around it, is closed up (SketchUp)
         let at = if attached {
@@ -776,6 +810,7 @@ impl HalfEdgeMesh {
         }
         self.faces[face] = he_a;
         self.faces.push(he_b);
+        self.face_ids.push(fresh_face_id());
         self.holes.push(Vec::new());
         // each hole goes with the half it lies in
         let holes = std::mem::take(&mut self.holes[face]);
@@ -1023,7 +1058,10 @@ mod tests {
     #[test]
     fn round_trips_through_mesh() {
         let c = cube();
-        assert_eq!(HalfEdgeMesh::from_mesh(&c).unwrap().to_mesh(), c);
+        let mut back = HalfEdgeMesh::from_mesh(&c).unwrap().to_mesh();
+        assert_eq!(back.face_ids.len(), 6, "every face has an identity once it is a half-edge mesh");
+        back.face_ids.clear();
+        assert_eq!(back, c);
     }
 
     #[test]
@@ -1205,5 +1243,199 @@ mod tests {
         assert_eq!(h.face_count(), 2);
         let mesh = h.to_mesh();
         assert!(mesh.tolerance() < 1e-9, "a 2 mm part's tolerance is under a nanometre: {}", mesh.tolerance());
+    }
+
+    // ---- face identity (DAE-11) ----
+
+    fn solid_box() -> HalfEdgeMesh {
+        let mut h = HalfEdgeMesh::default();
+        let f = h.add_polygon(&[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 4.0, 0.0], [0.0, 4.0, 0.0]]).unwrap();
+        h.push_pull(f, 2.0).unwrap();
+        h
+    }
+
+    fn top_of(h: &HalfEdgeMesh) -> usize {
+        (0..h.face_count()).find(|&f| h.face_vertices(f).iter().all(|&v| h.positions[v as usize][2] == 2.0)).expect("a top")
+    }
+
+    fn assert_distinct(h: &HalfEdgeMesh) {
+        let mut ids = h.face_ids().to_vec();
+        assert_eq!(ids.len(), h.face_count(), "one identity per face");
+        assert!(!ids.contains(&0));
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), h.face_count(), "no two faces share one");
+    }
+
+    /// A rectangle drawn on the box's top, as a hole in the top and a face of its own filling it.
+    fn with_square_on_top(h: &mut HalfEdgeMesh) -> usize {
+        let pts = [[1.0, 1.0, 2.0], [3.0, 1.0, 2.0], [3.0, 3.0, 2.0], [1.0, 3.0, 2.0]];
+        let mut made = None;
+        for i in 0..4 {
+            made = h.add_line(pts[i], pts[(i + 1) % 4]).unwrap().or(made);
+        }
+        made.expect("the loop closed")
+    }
+
+    #[test]
+    fn identities_are_distinct_and_look_up_both_ways() {
+        let h = solid_box();
+        assert_distinct(&h);
+        for f in 0..h.face_count() {
+            assert_eq!(h.face_index(h.face_id(f)), Some(f));
+        }
+        assert_eq!(h.face_index(u64::MAX), None);
+        let ids = [h.face_id(3), u64::MAX, h.face_id(0)];
+        assert_eq!(h.face_indices(&ids), vec![Some(3), None, Some(0)]);
+        // a copy of the mesh and the mesh it was made from agree
+        let again = HalfEdgeMesh::from_mesh(&h.to_mesh()).unwrap();
+        assert_eq!(again.face_ids(), h.face_ids());
+    }
+
+    #[test]
+    fn a_mesh_without_identities_gets_new_ones_and_read_ones_are_not_given_out_again() {
+        let a = HalfEdgeMesh::from_mesh(&cube()).unwrap();
+        let b = HalfEdgeMesh::from_mesh(&cube()).unwrap();
+        assert!(a.face_ids().iter().all(|id| !b.face_ids().contains(id)), "two models never share one");
+        let mut m = cube();
+        m.set_face_id(0, 5_000_000_000);
+        let h = HalfEdgeMesh::from_mesh(&m).unwrap();
+        assert_eq!(h.face_id(0), 5_000_000_000);
+        let c = HalfEdgeMesh::from_mesh(&cube()).unwrap();
+        assert!(c.face_ids().iter().all(|&id| id > 5_000_000_000), "numbers a read model holds are taken");
+    }
+
+    #[test]
+    fn a_pushed_free_face_keeps_its_identity_on_the_far_side() {
+        let mut h = HalfEdgeMesh::default();
+        let f = h.add_polygon(&[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]]).unwrap();
+        let id = h.face_id(f);
+        let far = h.push_pull(f, 1.0).unwrap();
+        assert_distinct(&h);
+        assert_eq!(h.face_id(far), id, "the face that moved is the same face");
+        assert_eq!(h.face_count(), 6);
+        assert_eq!(h.face_ids().iter().filter(|&&x| x == id).count(), 1, "the base it leaves is a new one");
+        assert!(h.face_vertices(far).iter().all(|&v| h.positions[v as usize][2] == 1.0));
+    }
+
+    #[test]
+    fn a_face_that_moves_with_its_walls_keeps_every_identity() {
+        let mut h = solid_box();
+        let before: Vec<(FaceId, usize)> = h.face_ids().iter().map(|&id| (id, 0)).collect();
+        let top = top_of(&h);
+        let far = h.push_pull(top, 1.0).unwrap();
+        assert_distinct(&h);
+        assert_eq!(h.face_count(), 6);
+        let ids: Vec<FaceId> = before.iter().map(|b| b.0).collect();
+        assert_eq!(h.face_id(far), ids[top]);
+        let mut now = h.face_ids().to_vec();
+        let mut was = ids;
+        now.sort_unstable();
+        was.sort_unstable();
+        assert_eq!(now, was, "nothing was added or lost");
+    }
+
+    #[test]
+    fn a_pocket_pushed_in_with_new_walls_keeps_the_other_faces_and_the_pushed_one() {
+        let mut h = solid_box();
+        let inner = with_square_on_top(&mut h);
+        assert_distinct(&h);
+        let before = h.face_ids().to_vec();
+        let id = h.face_id(inner);
+        let floor = h.push_pull(inner, -0.5).unwrap();
+        assert_distinct(&h);
+        assert_eq!(h.face_id(floor), id, "the pushed face is the pocket's floor");
+        let kept = h.face_ids().iter().filter(|x| before.contains(x)).count();
+        assert_eq!(kept, before.len(), "every face that was there still is, by identity");
+        assert_eq!(h.face_count(), before.len() + 4, "four new walls");
+    }
+
+    #[test]
+    fn collapsing_a_bump_back_into_its_opening_leaves_the_original_faces_with_their_identities() {
+        let mut h = solid_box();
+        let box_ids = h.face_ids().to_vec();
+        let inner = with_square_on_top(&mut h);
+        let up = h.push_pull(inner, 0.5).unwrap();
+        assert_eq!(h.face_count(), 11);
+        // back down flush: the bump's walls shrink to nothing and its top fills the opening
+        h.push_pull(up, -0.5).unwrap();
+        assert_distinct(&h);
+        let mut now = h.face_ids().to_vec();
+        let mut was = box_ids;
+        now.sort_unstable();
+        was.sort_unstable();
+        assert_eq!(now, was, "the six faces of the box, each with its own identity");
+    }
+
+    #[test]
+    fn erasing_a_face_keeps_the_others_and_moves_their_indices() {
+        let mut h = solid_box();
+        let ids = h.face_ids().to_vec();
+        h.erase_face(1).unwrap();
+        assert_eq!(h.face_ids(), &[ids[0], ids[2], ids[3], ids[4], ids[5]]);
+        assert_eq!(h.face_index(ids[1]), None);
+        assert_eq!(h.face_index(ids[5]), Some(4));
+    }
+
+    #[test]
+    fn erasing_an_edge_between_coplanar_faces_keeps_the_first_face() {
+        let mut h = HalfEdgeMesh::default();
+        h.add_polygon(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]).unwrap();
+        h.add_line([0.0, 0.5, 0.0], [1.0, 0.5, 0.0]).unwrap();
+        assert_eq!(h.face_count(), 2);
+        let ids = h.face_ids().to_vec();
+        let mid: Vec<[u32; 2]> =
+            h.to_mesh().edges().into_iter().map(|(a, b)| [a, b]).filter(|e| e.iter().all(|&v| h.positions[v as usize][1] == 0.5)).collect();
+        assert_eq!(h.erase_edges(&mid).unwrap(), 0);
+        assert_eq!(h.face_ids(), &[ids[0]]);
+    }
+
+    #[test]
+    fn splitting_a_face_gives_the_new_half_a_new_identity() {
+        let mut h = HalfEdgeMesh::default();
+        let f = h.add_polygon(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]).unwrap();
+        let id = h.face_id(f);
+        let g = h.split_face(f, 0, 2).unwrap();
+        assert_eq!(h.face_id(f), id);
+        assert_ne!(h.face_id(g), id);
+        assert_distinct(&h);
+    }
+
+    #[test]
+    fn repair_keeps_the_identities_of_the_faces_it_keeps() {
+        let mut m = HalfEdgeMesh::from_mesh(&cube()).unwrap().to_mesh();
+        let ids = m.face_ids.clone();
+        m.faces.push(m.faces[0].clone()); // a duplicate, without an identity
+        m.faces.push(vec![0, 1, 1]); // a degenerate one
+        let (fixed, s) = crate::inspect::repair(&m, 1e-9);
+        assert_eq!((s.removed_duplicate_faces, s.removed_degenerate_faces), (1, 1));
+        assert_eq!(fixed.face_ids, ids);
+        // a face dropped from the middle: the ones after it keep theirs
+        let mut open = HalfEdgeMesh::from_mesh(&cube()).unwrap().to_mesh();
+        let ids = open.face_ids.clone();
+        open.faces.push(open.faces[2].clone());
+        open.set_face_id(6, ids[2] + 1_000_000); // a duplicate with an identity of its own
+        open.faces.remove(0);
+        open.face_ids.remove(0);
+        let (fixed, _) = crate::inspect::repair(&open, 1e-9);
+        assert_eq!(fixed.face_ids[..4], ids[1..5]);
+    }
+
+    #[test]
+    fn a_filleted_edge_keeps_the_identities_of_the_faces_round_it_and_adds_new_ones() {
+        let h = solid_box();
+        let m = h.to_mesh();
+        let ids = m.face_ids.clone();
+        let e = {
+            let at = |p: [f64; 3]| m.positions.iter().position(|&q| q == p).unwrap() as u32;
+            [at([4.0, 0.0, 0.0]), at([4.0, 0.0, 2.0])]
+        };
+        let out = crate::fillet::round_edges(&m, &[e], 0.5, crate::fillet::Round::Fillet { segments: 4 }).unwrap();
+        let after = HalfEdgeMesh::from_mesh(&out).unwrap();
+        assert_distinct(&after);
+        assert_eq!(after.face_count(), 6 + 4);
+        for (f, id) in ids.iter().enumerate() {
+            assert_eq!(after.face_index(*id), Some(f), "face {f} is still that face");
+        }
     }
 }

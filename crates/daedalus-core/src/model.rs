@@ -344,6 +344,14 @@ impl Model {
         self.document().parts(&self.open)
     }
 
+    /// The identities of the faces of instance `i` of the open context, in the order [`Model::parts`] has them (see
+    /// [`Scene::part_face_ids`]): a face can be found again after an edit by its identity.
+    pub fn part_face_ids(&self, i: usize) -> Vec<crate::FaceId> {
+        let doc = self.document();
+        let (inside, _) = doc.part_pieces(&self.open);
+        inside.iter().find(|(k, _)| *k == i).map(|(_, pieces)| Scene::part_face_ids(pieces)).unwrap_or_default()
+    }
+
     /// [`Model::parts`] piece by piece ([`Scene::part_pieces`] of the [`Model::document`]), handed to `f`, without copying
     /// the scene: while `f` runs, the open context's geometry stands in its definition as a save would write it.
     pub fn with_part_pieces<R>(&mut self, f: impl for<'s> FnOnce(Vec<(usize, Vec<Piece<'s>>)>, Vec<Piece<'s>>) -> R) -> R {
@@ -497,9 +505,12 @@ impl Model {
         let cur = self.current_layer();
         if cur != 0 && self.open == before.open {
             let faces = self.mesh.face_count();
-            let first = before.mesh.face_count().min(faces);
             let there: std::collections::HashSet<(u32, u32)> = before.mesh.to_mesh().all_edges().into_iter().collect();
-            for f in first..faces {
+            // a face is new when its identity was not there before (not by its index: an edit that erases faces and adds
+            // others moves the rest)
+            let old: std::collections::HashSet<crate::FaceId> = before.mesh.face_ids().iter().copied().collect();
+            let new: Vec<usize> = (0..faces).filter(|&f| !old.contains(&self.mesh.face_id(f))).collect();
+            for f in new {
                 crate::mesh::set_face_layer(&mut self.mesh.face_layers, f, cur);
                 let ring = self.mesh.face_vertices(f);
                 for i in 0..ring.len() {
@@ -3394,6 +3405,29 @@ mod tests {
         let f2 = m.add_rectangle([0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
         assert!(!m.mesh().is_hidden(f2));
         assert_eq!(m.flatten().faces.len(), 2, "the group is off with its layer; two plain faces are drawn");
+    }
+
+    #[test]
+    fn an_edit_that_erases_and_adds_faces_puts_the_new_ones_on_the_current_layer_and_no_others() {
+        let mut m = Model::new();
+        let l = m.add_layer("Plan").unwrap() as u16;
+        let base = m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        let drawn = m.mesh().face_id(base);
+        m.set_current_layer(l as usize);
+        // the face is taken out and its far copy, a base and four walls put in: six faces where there was one, so the
+        // old rule (everything past the old count is new) tagged five of the six and missed a new face before the end
+        let far = m.push_pull(base, 1.0).unwrap();
+        assert_eq!(m.mesh().face_count(), 6);
+        for f in 0..6 {
+            let want = if m.mesh().face_id(f) == drawn { 0 } else { l };
+            assert_eq!(m.mesh().layer_of(f), want, "face {f} (the pushed one is {far})");
+        }
+        assert_eq!(m.mesh().face_index(drawn), Some(far), "the face that was pushed is the far one");
+        // undo puts the face and its layer back
+        m.undo();
+        assert_eq!(m.mesh().face_count(), 1);
+        assert_eq!(m.mesh().face_id(0), drawn);
+        assert_eq!(m.mesh().layer_of(0), 0);
     }
 
     #[test]

@@ -2180,9 +2180,12 @@ impl State {
         if self.readonly.is_some() {
             return;
         }
+        // a selected face stays selected through undo and redo while it is still there
+        let keep = self.tools.selected_ids(&self.model);
         let changed = if undo { self.model.undo() } else { self.model.redo() };
         if changed {
             self.tools.model_changed();
+            self.tools.reselect(&self.model, &keep);
             self.after_edit();
         }
     }
