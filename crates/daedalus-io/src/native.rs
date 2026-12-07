@@ -16,12 +16,12 @@
 //!                                   twelve numbers when it is hidden (version 8)
 //! hf 2                              face 2 is hidden (version 8)
 //! he 0 1                            the edge or loose line between vertices 0 and 1 is hidden (version 8)
-//! layer "Walls" [off]               the top of the file: a layer after Layer0, and "off" when it is switched off (version 10);
+//! layer "Walls" [off]               the top of the file: a layer after Layer0, and "off" when it is switched off (version 11);
 //!                                   the layers are numbered from 1 in the order they appear; "layer0 off" switches Layer0 off
-//! lf 2 1                            face 2 is on layer 1 (version 10; faces not listed are on Layer0)
-//! le 0 1 1                          the edge or loose line between vertices 0 and 1 is on layer 1 (version 10)
-//!                                   an instance may end with "layer 1" after its "hidden" (version 10)
-//! page "Front" shaded 0 0 0 10 0.3 0.7 0 1 2   a saved scene (version 10): name, face style, the camera's target x y z,
+//! lf 2 1                            face 2 is on layer 1 (version 11; faces not listed are on Layer0)
+//! le 0 1 1                          the edge or loose line between vertices 0 and 1 is on layer 1 (version 11)
+//!                                   an instance may end with "layer 1" after its "hidden" (version 11)
+//! page "Front" shaded 0 0 0 10 0.3 0.7 0 1 2   a saved scene (version 11): name, face style, the camera's target x y z,
 //!                                   distance, yaw, pitch, 1 when parallel, 1 when back edges are drawn, then the layers it
 //!                                   switches off
 //! def "Group#1" group               a definition: its own v, f, l, s, c, i lines up to "end" (version 3); a component
@@ -36,6 +36,8 @@
 //! guide line 0 0 0 1 0 0            notes (version 3): guide point x y z, guide line x y z dx dy dz,
 //! dim 0 0 0 1 0 0 0 -0.3 0          dim a b offset, text point at "words", section point normal on|off (one line each, one on at most),
 //! axes 0 0 0 1 0 0 0 1 0 0 0 1      axes origin red green blue
+//! screentext 0.5 0.1 "words"       screen text: fixed to the view, its centre as fractions of its width and height from the top left,
+//!                                   tied to no point of the model (version 10)
 //! stress "text"                    one line of a saved Stress Test study and its results, in the order written (version 9);
 //!                                   the viewer writes and reads what the lines say, this format only keeps them
 //! ```
@@ -47,15 +49,15 @@
 
 use crate::{IoError, MeshExporter, MeshImporter};
 use daedalus_core::scene::{
-    Axes, Context, Definition, Dimension, Guide, Instance, Label, Layer, Page, PageCamera, Scene, Section, Texture, Xform,
+    Axes, Context, Definition, Dimension, Guide, Instance, Label, Layer, Page, PageCamera, Scene, ScreenText, Section, Texture, Xform,
 };
 use daedalus_core::units::Units;
 use daedalus_core::{Mesh, Paint};
 
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
-/// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 layers and saved scenes (`layer`, `lf`, `le`,
-/// `page`).
-pub const VERSION: u32 = 10;
+/// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`); 11 layers and saved
+/// scenes (`layer`, `lf`, `le`, `page`).
+pub const VERSION: u32 = 11;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -244,7 +246,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
                 mesh.set_edge_hidden(a, b, true);
             }
-            "layer" if version >= 10 && block.is_none() => {
+            "layer" if version >= 11 && block.is_none() => {
                 let name = rest.first().cloned().ok_or_else(|| IoError::Parse(format!("line {n}: a layer needs a name")))?;
                 let visible = match rest.get(1).map(String::as_str) {
                     None => true,
@@ -253,13 +255,13 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 };
                 scene.layers.push(Layer { name, visible });
             }
-            "layer0" if version >= 10 && block.is_none() => {
+            "layer0" if version >= 11 && block.is_none() => {
                 if rest != ["off"] {
                     return Err(IoError::Parse(format!("line {n}: layer0 can only be \"off\"")));
                 }
                 scene.layers[0].visible = false;
             }
-            "lf" if version >= 10 => {
+            "lf" if version >= 11 => {
                 let idx = indices(rest, "a face's layer is a face number and a layer number", n)?;
                 let [f, l] = idx[..] else {
                     return Err(IoError::Parse(format!("line {n}: a face's layer is a face number and a layer number")));
@@ -269,7 +271,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
                 mesh.set_layer(f as usize, l as u16);
             }
-            "le" if version >= 10 => {
+            "le" if version >= 11 => {
                 let idx = indices(rest, "an edge's layer is two vertex numbers and a layer number", n)?;
                 let [a, b, l] = idx[..] else {
                     return Err(IoError::Parse(format!("line {n}: an edge's layer is two vertex numbers and a layer number")));
@@ -279,7 +281,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
                 mesh.set_edge_layer(a, b, l as u16);
             }
-            "page" if version >= 10 && block.is_none() => {
+            "page" if version >= 11 && block.is_none() => {
                 let what = "a scene is a name, a style, the camera and the layers it switches off";
                 if rest.len() < 10 {
                     return Err(IoError::Parse(format!("line {n}: {what}")));
@@ -313,7 +315,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                     while let Some(w) = it.next() {
                         match w.as_str() {
                             "hidden" => hidden = true,
-                            "layer" if version >= 10 => {
+                            "layer" if version >= 11 => {
                                 layer = it
                                     .next()
                                     .and_then(|l| l.parse().ok())
@@ -414,6 +416,14 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
             "axes" if v3 => {
                 let c = numbers(rest, 12, "axes are an origin and three directions", n)?;
                 scene.notes.axes = Axes { origin: p3(&c), dirs: [p3(&c[3..]), p3(&c[6..]), p3(&c[9..])] };
+            }
+            "screentext" if version >= 10 => {
+                let what = "screen text is its place across and down the view, and its words";
+                if rest.len() != 3 {
+                    return Err(IoError::Parse(format!("line {n}: {what}")));
+                }
+                let c = numbers(&rest[..2], 2, what, n)?;
+                scene.notes.screen_texts.push(ScreenText { x: c[0], y: c[1], text: rest[2].clone() });
             }
             "stress" if version >= 9 => {
                 if rest.len() != 1 {
@@ -567,6 +577,8 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
         .chain(scene.defs.iter().map(|d| &d.ctx))
         .any(|c| c.mesh.has_hide_flags() || c.instances.iter().any(|i| i.hidden));
     let version = if scene.has_layers() || !scene.pages.is_empty() {
+        11
+    } else if !scene.notes.screen_texts.is_empty() {
         10
     } else if scene.notes.stress.is_some() {
         9
@@ -634,6 +646,9 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     }
     for l in &n.labels {
         s.push_str(&format!("text {} {} {}\n", v3(l.point), v3(l.at), quote(&l.text)));
+    }
+    for t in &n.screen_texts {
+        s.push_str(&format!("screentext {} {} {}\n", t.x, t.y, quote(&t.text)));
     }
     for sec in &n.sections {
         s.push_str(&format!("section {} {} {}\n", v3(sec.point), v3(sec.normal), if sec.active { "on" } else { "off" }));
@@ -785,7 +800,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 11\n").contains("newer Daedalus"), "{}", e("daedalus 11\n"));
+        assert!(e("daedalus 12\n").contains("newer Daedalus"), "{}", e("daedalus 12\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -857,9 +872,9 @@ mod tests {
         assert_eq!(Native.import(&bytes).unwrap().faces.len(), 6 * 3);
     }
 
-    /// DAE-16: layers and saved scenes are written as version 10 and read back whole.
+    /// DAE-16: layers and saved scenes are written as version 11 and read back whole.
     #[test]
-    fn layers_and_scenes_are_saved_as_version_10_and_read_back() {
+    fn layers_and_scenes_are_saved_as_version_11_and_read_back() {
         let mut s = Scene::from_mesh(cube());
         s.layers.push(Layer { name: "Walls \"outer\"".into(), visible: true });
         s.layers.push(Layer { name: "Roof".into(), visible: false });
@@ -897,7 +912,7 @@ mod tests {
         s.sync_layers();
         let bytes = write_scene(&s);
         let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(text.starts_with("daedalus 10\n"), "{text}");
+        assert!(text.starts_with("daedalus 11\n"), "{text}");
         assert!(text.contains("\nlayer \"Roof\" off\n") && text.contains("\nlf 1 1\n") && text.contains("\nle 0 1 2\n"), "{text}");
         let back = read_scene(&bytes).unwrap();
         assert_eq!(back, s);
@@ -923,11 +938,11 @@ mod tests {
     #[test]
     fn a_layer_the_file_does_not_list_is_refused_and_one_a_scene_lacks_is_written_on_layer0() {
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 10\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nlf 0 3\n").contains("layer is used"));
-        assert!(e("daedalus 10\nlayer \"A\"\npage \"P\" shaded 0 0 0 1 0 0 0 1 4\n").contains("layer is used"));
-        assert!(e("daedalus 8\nlayer \"A\"\n").contains("unknown entry"), "layers need version 10");
-        assert!(e("daedalus 10\nlayer \"A\" maybe\n").contains("\"off\""));
-        assert!(e("daedalus 10\npage \"P\" shaded 0 0 0\n").contains("scene is a name"));
+        assert!(e("daedalus 11\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nlf 0 3\n").contains("layer is used"));
+        assert!(e("daedalus 11\nlayer \"A\"\npage \"P\" shaded 0 0 0 1 0 0 0 1 4\n").contains("layer is used"));
+        assert!(e("daedalus 8\nlayer \"A\"\n").contains("unknown entry"), "layers need version 11");
+        assert!(e("daedalus 11\nlayer \"A\" maybe\n").contains("\"off\""));
+        assert!(e("daedalus 11\npage \"P\" shaded 0 0 0\n").contains("scene is a name"));
         // a mesh that was flattened from a layered model has layer numbers and no names: written on Layer0
         let mut m = cube();
         m.set_layer(0, 3);
@@ -1005,6 +1020,28 @@ mod tests {
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
         assert!(e("daedalus 8\nv 0 0 0\nstress \"x\"\n").contains("unknown entry"), "the study needs version 9");
         assert!(e("daedalus 9\nv 0 0 0\nstress a b\n").contains("one quoted text"));
+    }
+
+    #[test]
+    fn screen_text_is_saved_as_version_10_and_read_back() {
+        let mut s = Scene::from_mesh(cube());
+        let flat = s.flatten();
+        s.notes.screen_texts.push(ScreenText { x: 0.25, y: 0.1, text: "Front \"view\"\nsecond # line".into() });
+        s.notes.screen_texts.push(ScreenText { x: 0.5, y: 1.0 / 3.0, text: "Title".into() });
+        assert!(!s.is_plain());
+        let bytes = write_scene(&s);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with("daedalus 10\n"), "{text}");
+        assert_eq!(read_scene(&bytes).unwrap(), s, "place and words come back exactly");
+        // it is a note, not geometry: nothing of it is in the model's faces, and a plain mesh reading keeps the cube alone
+        assert_eq!(s.flatten(), flat);
+        assert_eq!(Native.import(&bytes).unwrap().faces.len(), 6);
+        // an older file reads without any, and does not know the entry
+        assert!(read_scene(b"daedalus 9\nv 0 0 0\n").unwrap().notes.screen_texts.is_empty());
+        let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
+        assert!(e("daedalus 9\nv 0 0 0\nscreentext 0.5 0.5 \"x\"\n").contains("unknown entry"));
+        assert!(e("daedalus 10\nv 0 0 0\nscreentext 0.5 \"x\"\n").contains("screen text is"));
+        assert!(e("daedalus 10\nv 0 0 0\nscreentext a b \"x\"\n").contains("screen text is"));
     }
 
     #[test]

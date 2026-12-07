@@ -133,6 +133,7 @@ no source from those projects is used.
 - Solid operations (Solid Tools; Outer Shell takes any number of solids) and a watertightness guard (Solid Inspector)
 - Native save format; SKP read through `skp-convert` instead of the SDK
 - Sheet metal in the model and STEP export; flat patterns to DXF
+- Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry)
 - Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study and each case's last result are saved in the `.ddls` and drawn again on opening (marked old when the part has changed)
 
 Known limitations: no sheet layouts with vector PDF/DXF output.
@@ -148,7 +149,7 @@ Known limitations: no sheet layouts with vector PDF/DXF output.
 | PSD | load | flattened composite only (`psd` crate) |
 | PDF | not supported | `pdfium-render` needs the pdfium library at runtime |
 | FBX | import (optional) | meshes only, binary FBX 7.x, behind the cargo feature `fbx` (`cargo build -p daedalus-viewer --features fbx`; off by default so the plain build stays lean). Reads each mesh's vertices and polygons, scaled to metres by the file's unit; models and their transforms, materials, animation and the text form of FBX are not read; the up-axis choice for OBJ and STL applies to it. Uses the pure-Rust `fbxcel` crate (MIT or Apache-2.0) |
-| Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again; version 8 records what is hidden; version 9 records layers, what is on them and the saved scenes); `.daedalus`, its earlier name, still opens and saves under its own name |
+| Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again; version 8 records what is hidden; version 11 records layers, what is on them and the saved scenes); `.daedalus`, its earlier name, still opens and saves under its own name |
 | SKP | import | through `tools/skp-convert` (OpenSKP, installed apart), which writes `.dskp` for Daedalus to read |
 | STEP (`.step`, `.stp`) | read (flat faces, cylinders, cones, spheres, tori) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units. Cylinders, cones, spheres and tori are read as triangles on the true surface with soft edges between them (circles stay circles); B-spline faces are made from their outline only, and other surfaces are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |
 | DWG | not supported | LibreDWG is GPLv3, so isolate in an optional crate |

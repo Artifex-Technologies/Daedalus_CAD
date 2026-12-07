@@ -1056,6 +1056,7 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
         (n.guides.len(), "guide", "guides"),
         (n.dims.len(), "dimension", "dimensions"),
         (n.labels.len(), "text note", "text notes"),
+        (n.screen_texts.len(), "screen text", "screen texts"),
         (n.sections.len(), "section plane", "section planes"),
     ] {
         if k > 0 {

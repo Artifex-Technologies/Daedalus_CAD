@@ -171,6 +171,15 @@ pub struct Label {
     pub text: String,
 }
 
+/// Screen text (the Text tool clicked in empty space): words fixed to the window, not to anything in the model. `x` and `y` are
+/// where its centre is, as fractions of the view's width and height from the top left, so it stays put as the model is orbited.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenText {
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+}
+
 /// A section plane: a point on it and the normal of the side it cuts away; `active` while it cuts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Section {
@@ -204,6 +213,8 @@ pub struct Notes {
     pub guides: Vec<Guide>,
     pub dims: Vec<Dimension>,
     pub labels: Vec<Label>,
+    /// Screen text: drawn over the view, tied to no point of the model, and part of no exported geometry.
+    pub screen_texts: Vec<ScreenText>,
     /// Section planes, in the order they were placed; at most one cuts (`active`), as in SketchUp.
     pub sections: Vec<Section>,
     pub axes: Axes,
@@ -216,6 +227,7 @@ impl Notes {
         self.guides.is_empty()
             && self.dims.is_empty()
             && self.labels.is_empty()
+            && self.screen_texts.is_empty()
             && self.sections.is_empty()
             && self.axes.is_default()
             && self.stress.is_none()
