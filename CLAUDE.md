@@ -58,7 +58,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   `split_face`, `erase_face`), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `triangulate`
   (ear clipping), `inspect` (solid checks and repair), `sheetmetal` (flat patterns)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
-  our own AP214 reader and writer: flat faces, assemblies, colours, units, loose lines as wireframe, soft edges in an
+  our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
   invisible "Soft edges" layer; STL, OBJ, DXF, DAE), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
 - `crates/daedalus-app`: CLI (`inspect`, `flatten`, stats)
@@ -95,7 +95,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - `.ddls` is versioned: a model with soft edges must be written as version 4 or later (versions 2 and 3 join faces across
   seams on reading).
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
-  AP214 reader and writer (flat faces).
+  AP214 reader and writer (writes flat faces).
 
 ### The window on Linux
 No system frame (Hyprland draws none): the menu bar is the title bar (drag to move, double-click to maximize, buttons at its
