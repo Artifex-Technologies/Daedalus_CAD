@@ -1075,6 +1075,23 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// DAE-22: Save as DXF writes the model's layers, and opening that file puts each face back on its layer.
+    #[test]
+    fn a_dxf_saved_from_a_layered_model_opens_with_its_layers() {
+        let dir = std::env::temp_dir().join(format!("daedalus-dxf-layer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Scene::from_mesh(cube());
+        s.layers.push(Layer { name: "Roof".into(), visible: true });
+        s.root.mesh.set_layer(0, 1);
+        s.root.mesh.set_layer(1, 1);
+        crate::save_scene(&s, &dir.join("m.dxf")).unwrap();
+        let back = crate::open_scene(&dir.join("m.dxf")).unwrap();
+        assert_eq!(back.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "Roof"]);
+        let m = &back.root.mesh;
+        assert_eq!((0..m.faces.len()).filter(|&f| m.layer_of(f) == 1).count(), 4, "two quads, each two triangles");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn broken_definitions_are_refused() {
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();

@@ -141,6 +141,12 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if !n.axes.is_default() {
         out.push("the drawing axes".into());
     }
+    if format != Format::Dxf && scene.has_layers() {
+        out.push(format!("layers ({}, everything is written together)", count(scene.layers.len(), "layer", "layers")));
+    }
+    if !scene.pages.is_empty() {
+        out.push(count(scene.pages.len(), "scene", "scenes"));
+    }
     if n.stress.is_some() {
         out.push("the Stress Test study and its results".into());
     }
@@ -254,6 +260,26 @@ mod tests {
         }
         m.add_face(vec![0, 1, 2, 3]);
         m
+    }
+
+    #[test]
+    fn layers_and_scenes_are_left_out_of_every_format_but_ddls_and_dxf_keeps_the_layers() {
+        use daedalus_core::scene::{Layer, Page, PageCamera};
+        let mut s = Scene::from_mesh(square());
+        s.layers.push(Layer { name: "A".into(), visible: true });
+        s.root.mesh.set_layer(0, 1);
+        s.pages.push(Page {
+            name: "P".into(),
+            camera: PageCamera { target: [0.0; 3], distance: 1.0, yaw: 0.0, pitch: 0.0, ortho: false },
+            layers_off: vec![],
+            style: "shaded".into(),
+            back_edges: true,
+        });
+        assert!(left_out(Format::Native, &s).is_empty());
+        let obj = left_out(Format::Obj, &s);
+        assert!(obj.iter().any(|l| l.starts_with("layers (2 layers")) && obj.contains(&"1 scene".to_string()), "{obj:?}");
+        let dxf = left_out(Format::Dxf, &s);
+        assert!(!dxf.iter().any(|l| l.starts_with("layers")) && dxf.contains(&"1 scene".to_string()), "{dxf:?}");
     }
 
     #[test]
