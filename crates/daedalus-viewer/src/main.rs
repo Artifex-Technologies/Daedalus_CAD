@@ -369,6 +369,16 @@ impl State {
         }
     }
 
+    /// [`App::document`] with the Stress Test study and its results, for the formats that keep them (a `.ddls`) and for the
+    /// note of what the others leave out.
+    fn document_with_stress(&self) -> Scene {
+        let mut scene = self.document();
+        if self.readonly.is_none() {
+            scene.notes.stress = self.stress.as_ref().and_then(|s| s.to_text());
+        }
+        scene
+    }
+
     /// Replaces the document (a new one, an opened file, or an import).
     fn replace(&mut self, scene: &Scene, path: Option<PathBuf>) {
         let (model, readonly) = load(scene);
@@ -390,6 +400,17 @@ impl State {
         self.tools.units = units;
         self.flagged.clear();
         self.typed.clear();
+        // the Stress Test the file was saved with comes back, its result drawn (marked old when the part has changed)
+        self.stress = None;
+        if let (Some(text), None) = (&scene.notes.stress, &self.readonly) {
+            match stressui::Stress::from_text(&self.model, text) {
+                Ok(s) => {
+                    self.stress_open = true;
+                    self.stress = Some(s);
+                }
+                Err(e) => eprintln!("note: {e}"),
+            }
+        }
         self.camera = match mesh.bounds() {
             Some((lo, hi)) => Camera::fit(DVec3::from(lo), DVec3::from(hi)),
             None => Camera::fit(DVec3::new(-1.0, -1.0, 0.0), DVec3::new(6.0, 6.0, 2.0)),
@@ -452,7 +473,7 @@ impl State {
     /// format could not hold is shown in a notice, with a button to keep everything in a `.ddls` copy too.
     fn save_to(&mut self, path: &Path) -> bool {
         let opts = daedalus_io::SaveOptions { units: self.tools.units };
-        match daedalus_io::save_scene_with(&self.document(), path, &opts) {
+        match daedalus_io::save_scene_with(&self.document_with_stress(), path, &opts) {
             Ok(left_out) => {
                 self.path = Some(path.to_path_buf());
                 self.partial = false;
@@ -480,7 +501,7 @@ impl State {
 
     /// Writes the whole document to a `.ddls` file; the document's own file and its saved state stay as they are.
     fn save_copy(&mut self, path: &Path) {
-        match std::fs::write(path, daedalus_io::native::write_scene(&self.document())) {
+        match std::fs::write(path, daedalus_io::native::write_scene(&self.document_with_stress())) {
             Ok(()) => {
                 self.message = Some(format!("Saved a full copy as {}.", short(path)));
                 self.notice = None;

@@ -205,11 +205,18 @@ pub struct Notes {
     /// Section planes, in the order they were placed; at most one cuts (`active`), as in SketchUp.
     pub sections: Vec<Section>,
     pub axes: Axes,
+    /// A Stress Test study with its results, as the text the viewer writes and reads (the core does not look inside it).
+    pub stress: Option<String>,
 }
 
 impl Notes {
     pub fn is_empty(&self) -> bool {
-        self.guides.is_empty() && self.dims.is_empty() && self.labels.is_empty() && self.sections.is_empty() && self.axes.is_default()
+        self.guides.is_empty()
+            && self.dims.is_empty()
+            && self.labels.is_empty()
+            && self.sections.is_empty()
+            && self.axes.is_default()
+            && self.stress.is_none()
     }
 
     /// Which section plane is current: the one cutting, else the last placed.
