@@ -49,6 +49,9 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 - Groups and components: select faces (a triple-click takes a whole object) and use Edit > Make Group, or Make Component
   (`G`). Double-click one to edit inside it (the rest fades); click outside it or press Esc to close it. Copies of a
   component change together; Edit > Make Unique separates one. Edit > Explode turns it back into loose geometry.
+- Hide: right-click a selection, Hide (or Edit > Hide). Hidden faces, edges, groups and components are not drawn, picked,
+  snapped to, exported (a `.ddls` keeps them) or counted by the Solid Tools. View > Hidden Geometry shows them faded and lets
+  you pick them (right-click, Unhide); Edit > Unhide > All shows everything hidden in what is open again.
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type. 3D Text: type the words, height and depth, then click a face
@@ -124,7 +127,7 @@ Known limitations: no hide, layers or scenes; no sheet layouts with vector PDF/D
 | PSD | load | flattened composite only (`psd` crate) |
 | PDF | not supported | `pdfium-render` needs the pdfium library at runtime |
 | FBX | not supported | `fbxcel` |
-| Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again); `.daedalus`, its earlier name, still opens and saves under its own name |
+| Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again; version 8 records what is hidden); `.daedalus`, its earlier name, still opens and saves under its own name |
 | SKP | import | through `tools/skp-convert` (OpenSKP, installed apart), which writes `.dskp` for Daedalus to read |
 | STEP (`.step`, `.stp`) | read (flat faces) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units. Curved faces (cylinders, B-splines...) are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |
 | DWG | not supported | LibreDWG is GPLv3, so isolate in an optional crate |

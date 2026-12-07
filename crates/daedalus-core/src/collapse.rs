@@ -66,6 +66,7 @@ pub(crate) fn settle(m: &mut Mesh, moved: &[u32], face: usize) -> Option<usize> 
     }
     m.lines = m.lines.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
     m.seams = m.seams.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
+    m.hidden_edges = m.hidden_edges.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
     for hs in m.holes.iter_mut() {
         hs.retain(|h| h.len() >= 3);
     }
@@ -176,7 +177,15 @@ fn punch(m: &mut Mesh, track: &mut Option<usize>) {
 /// Drops the vertices no face, hole or line uses, numbering the rest in their old order.
 pub(crate) fn compact(m: &mut Mesh) {
     let mut used = vec![false; m.positions.len()];
-    for &v in m.faces.iter().chain(m.holes.iter().flatten()).flatten().chain(m.lines.iter().flatten()).chain(m.seams.iter().flatten()) {
+    for &v in m
+        .faces
+        .iter()
+        .chain(m.holes.iter().flatten())
+        .flatten()
+        .chain(m.lines.iter().flatten())
+        .chain(m.seams.iter().flatten())
+        .chain(m.hidden_edges.iter().flatten())
+    {
         used[v as usize] = true;
     }
     let mut renumber = vec![u32::MAX; m.positions.len()];
@@ -191,7 +200,7 @@ pub(crate) fn compact(m: &mut Mesh) {
     for v in m.faces.iter_mut().chain(m.holes.iter_mut().flatten()).flatten() {
         *v = renumber[*v as usize];
     }
-    for l in m.lines.iter_mut().chain(m.seams.iter_mut()) {
+    for l in m.lines.iter_mut().chain(m.seams.iter_mut()).chain(m.hidden_edges.iter_mut()) {
         *l = l.map(|v| renumber[v as usize]);
     }
 }

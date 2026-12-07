@@ -746,9 +746,9 @@ impl Tools {
     }
 
     /// Ctrl+A.
-    pub fn select_all(&mut self, model: &Model) {
-        self.selected = (0..model.mesh().face_count()).collect();
-        self.instances = (0..model.instances().len()).collect();
+    pub fn select_all(&mut self, model: &Model, show_hidden: bool) {
+        self.selected = (0..model.mesh().face_count()).filter(|&f| show_hidden || !model.mesh().is_hidden(f)).collect();
+        self.instances = (0..model.instances().len()).filter(|&i| show_hidden || !model.instances()[i].hidden).collect();
     }
 
     /// What Move, Rotate and Scale work on: the selection, else the face or group under the mouse.
@@ -2507,6 +2507,19 @@ mod tests {
     }
 
     #[test]
+    fn select_all_leaves_out_what_is_hidden_unless_it_is_shown() {
+        let (mut m, _) = box_model();
+        m.hide(&[0], &[], &[]).unwrap();
+        let n = m.mesh().face_count();
+        let mut t = Tools::default();
+        t.select_all(&m, false);
+        assert_eq!(t.selected.len(), n - 1);
+        assert!(!t.selected.contains(&0));
+        t.select_all(&m, true);
+        assert_eq!(t.selected.len(), n);
+    }
+
+    #[test]
     fn rotate_snaps_to_15_degrees() {
         assert!((snap_angle(44.0f64.to_radians()) - 45f64.to_radians()).abs() < 1e-6);
         assert!((snap_angle(40.0f64.to_radians()) - 40f64.to_radians()).abs() < 1e-6);
@@ -2516,7 +2529,7 @@ mod tests {
     fn scale_by_a_factor_from_the_opposite_corner() {
         let (mut m, _) = box_model();
         let mut t = Tools::default();
-        t.select_all(&m);
+        t.select_all(&m, false);
         t.set_tool(Tool::Scale);
         // grip the top corner at (2,2,2): the anchor is the corner at the origin
         let grip = Cursor {

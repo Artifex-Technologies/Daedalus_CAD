@@ -133,6 +133,8 @@ fn face_vertices(
             3.0
         } else if selected.binary_search(&fi).is_ok() {
             1.0
+        } else if mesh.is_hidden(fi) {
+            3.0
         } else if flagged.binary_search(&fi).is_ok() {
             2.0
         } else {
@@ -179,10 +181,12 @@ const SELECTED_EDGE: [f32; 4] = [0.05, 0.33, 0.95, 1.0];
 /// `edges`: the mesh's edges to draw (`Mesh::visible_edges`). `selected`: edges drawn in the selection colour, as vertex
 /// pairs (lower number first), sorted.
 fn edge_vertices(mesh: &Mesh, edges: &[(u32, u32)], faded_vertex: u32, selected: &[[u32; 2]]) -> Vec<LineVertex> {
+    // hidden edges, shown with View > Hidden Geometry, are drawn faded
+    let hidden: std::collections::HashSet<(u32, u32)> = mesh.hidden_edges.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
     edges
         .iter()
         .flat_map(|&(a, b)| {
-            let color = if a.min(b) >= faded_vertex {
+            let color = if a.min(b) >= faded_vertex || hidden.contains(&(a.min(b), a.max(b))) {
                 FADED_EDGE
             } else if selected.binary_search(&[a.min(b), a.max(b)]).is_ok() {
                 SELECTED_EDGE

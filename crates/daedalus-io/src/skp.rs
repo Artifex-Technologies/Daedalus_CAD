@@ -430,7 +430,11 @@ fn context(b: &Block, colors: &HashMap<i64, [u8; 3]>, scene: &mut Scene, ids: &H
         .iter()
         .filter_map(|(def, m)| {
             let d = *ids.get(def)?;
-            Some(Instance { def: d, xf: Xform([[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]]) })
+            Some(Instance {
+                def: d,
+                xf: Xform([[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]]),
+                hidden: false,
+            })
         })
         .collect();
     let (mut mesh, mut rest) = surface(polys, &points);
@@ -462,8 +466,8 @@ fn context(b: &Block, colors: &HashMap<i64, [u8; 3]>, scene: &mut Scene, ids: &H
         });
         let d = scene.defs.len() - 1;
         match holder {
-            None => instances.push(Instance { def: d, xf: Xform::IDENTITY }),
-            Some(h) => scene.defs[h].ctx.instances.push(Instance { def: d, xf: Xform::IDENTITY }),
+            None => instances.push(Instance { def: d, xf: Xform::IDENTITY, hidden: false }),
+            Some(h) => scene.defs[h].ctx.instances.push(Instance { def: d, xf: Xform::IDENTITY, hidden: false }),
         }
         holder = Some(d);
     }

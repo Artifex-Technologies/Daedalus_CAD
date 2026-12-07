@@ -12,7 +12,10 @@
 //! l 0 4            a loose line (version 2)
 //! s 0 1            a hidden seam: a face edge not drawn (version 2)
 //! c 2 200 80 40    face 2 painted red, green, blue (version 2)
-//! i 0 1 0 0 2  0 1 0 0  0 0 1 0     an instance of definition 0: three rows of its transform (version 3)
+//! i 0 1 0 0 2  0 1 0 0  0 0 1 0     an instance of definition 0: three rows of its transform (version 3); "hidden" after the
+//!                                   twelve numbers when it is hidden (version 8)
+//! hf 2                              face 2 is hidden (version 8)
+//! he 0 1                            the edge or loose line between vertices 0 and 1 is hidden (version 8)
 //! def "Group#1" group               a definition: its own v, f, l, s, c, i lines up to "end" (version 3); a component
 //!                                   may add "glue" and "cut" (glued to faces, cutting an opening in the one it is on)
 //! attr "LenX" "=Width*2" "Width"    inside a definition: a Dynamic Components attribute, its value or formula, and (for one
@@ -37,8 +40,9 @@ use daedalus_core::scene::{Axes, Context, Definition, Dimension, Guide, Instance
 use daedalus_core::units::Units;
 use daedalus_core::{Mesh, Paint};
 
-/// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units.
-pub const VERSION: u32 = 7;
+/// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
+/// hidden (`hf`, `he`, an instance's `hidden`).
+pub const VERSION: u32 = 8;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -211,12 +215,34 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
                 mesh.set_color(f as usize, Some(Paint { rgb: [r as u8, g as u8, b as u8], texture: t.map(|t| t as u16) }));
             }
+            "hf" if version >= 8 => {
+                let idx = indices(rest, "a hidden face is a face number", n)?;
+                let [f] = idx[..] else { return Err(IoError::Parse(format!("line {n}: a hidden face is a face number"))) };
+                if f as usize >= mesh.faces.len() {
+                    return Err(IoError::Parse(format!("line {n}: face {f} is not defined above")));
+                }
+                mesh.set_hidden(f as usize, true);
+            }
+            "he" if version >= 8 => {
+                let idx = indices(rest, "a hidden edge lists two vertex numbers", n)?;
+                let [a, b] = idx[..] else { return Err(IoError::Parse(format!("line {n}: a hidden edge lists two vertex numbers"))) };
+                if a.max(b) as usize >= mesh.positions.len() {
+                    return Err(IoError::Parse(format!("line {n}: vertex {} is not defined above", a.max(b))));
+                }
+                mesh.set_edge_hidden(a, b, true);
+            }
             "i" if v3 => {
                 let what = "an instance is a definition number and twelve numbers";
                 let def: usize = rest.first().and_then(|d| d.parse().ok()).ok_or_else(|| IoError::Parse(format!("line {n}: {what}")))?;
-                let c = numbers(&rest[1..], 12, what, n)?;
+                let mut nums = &rest[1..];
+                let mut hidden = false;
+                if version >= 8 && nums.last().map(String::as_str) == Some("hidden") {
+                    hidden = true;
+                    nums = &nums[..nums.len() - 1];
+                }
+                let c = numbers(nums, 12, what, n)?;
                 let xf = Xform([[c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]], [c[8], c[9], c[10], c[11]]]);
-                ctx.instances.push(Instance { def, xf });
+                ctx.instances.push(Instance { def, xf, hidden });
             }
             "def" if v3 => {
                 if block.is_some() {
@@ -370,6 +396,12 @@ fn write_mesh(s: &mut String, mesh: &Mesh) {
     for [a, b] in &mesh.seams {
         s.push_str(&format!("s {a} {b}\n"));
     }
+    for (f, _) in mesh.hidden.iter().enumerate().filter(|(_, &h)| h) {
+        s.push_str(&format!("hf {f}\n"));
+    }
+    for [a, b] in &mesh.hidden_edges {
+        s.push_str(&format!("he {a} {b}\n"));
+    }
     for (f, c) in mesh.colors.iter().enumerate() {
         if let Some(Paint { rgb: [r, g, b], texture }) = c {
             match texture {
@@ -387,6 +419,9 @@ fn write_instances(s: &mut String, instances: &[Instance]) {
             for c in row {
                 s.push_str(&format!(" {c}"));
             }
+        }
+        if i.hidden {
+            s.push_str(" hidden");
         }
         s.push('\n');
     }
@@ -409,7 +444,12 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     // model with soft edges of its own (SketchUp's, between faces that stay apart) is written as version 4 at least
     let seams = std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| !c.mesh.seams.is_empty());
     let holes = holes || !scene.textures.is_empty() || seams;
-    let version = if units != Units::Metres {
+    let hidden = std::iter::once(&scene.root)
+        .chain(scene.defs.iter().map(|d| &d.ctx))
+        .any(|c| c.mesh.has_hidden() || c.instances.iter().any(|i| i.hidden));
+    let version = if hidden {
+        8
+    } else if units != Units::Metres {
         7
     } else if scene.defs.iter().any(|d| d.part.is_some()) {
         6
@@ -593,7 +633,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 8\n").contains("newer Daedalus"), "{}", e("daedalus 8\n"));
+        assert!(e("daedalus 9\n").contains("newer Daedalus"), "{}", e("daedalus 9\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -627,10 +667,10 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
-            ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn }] },
+            ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn, hidden: false }] },
         });
-        s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]) });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY });
+        s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false });
         s.notes.guides = vec![Guide::Point([1.0, 2.0, 3.0]), Guide::Line([0.0; 3], [0.0, 1.0, 0.0])];
         s.notes.dims.push(Dimension { a: [0.0; 3], b: [1.0, 0.0, 0.0], offset: [0.0, -0.3, 0.0] });
         s.notes.labels.push(Label { point: [1.0; 3], at: [1.5, 1.5, 2.0], text: "Area # 1\nsecond \\ line".into() });
@@ -663,6 +703,71 @@ mod tests {
         assert_eq!(read_scene(&bytes).unwrap(), s);
         // read as a plain mesh, the instances are put in place
         assert_eq!(Native.import(&bytes).unwrap().faces.len(), 6 * 3);
+    }
+
+    #[test]
+    fn what_is_hidden_is_saved_as_version_8_and_read_back() {
+        let mut s = Scene::from_mesh(cube());
+        s.root.mesh.set_hidden(1, true);
+        s.root.mesh.set_hidden(4, true);
+        s.root.mesh.set_edge_hidden(1, 0, true);
+        s.root.mesh.lines.push([2, 6]);
+        s.root.mesh.set_edge_hidden(2, 6, true);
+        s.defs.push(Definition {
+            name: "Group#1".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: cube(), instances: vec![Instance { def: 1, xf: Xform::IDENTITY, hidden: true }] },
+        });
+        s.defs.push(Definition {
+            name: "Group#2".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: cube(), instances: Vec::new() },
+        });
+        s.defs[0].ctx.mesh.set_hidden(0, true);
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([1.0, 0.0, 0.0]), hidden: true });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false });
+        let bytes = write_scene(&s);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with("daedalus 8\n"), "{text}");
+        assert!(text.contains("hf 1\n") && text.contains("he 0 1\n") && text.contains(" hidden\n"));
+        assert_eq!(read_scene(&bytes).unwrap(), s, "every flag comes back, in the top level and in a definition");
+        // a model with nothing hidden is still written in the oldest version that holds it
+        let mut plain = s.clone();
+        plain.root.mesh.show_all();
+        plain.defs[0].ctx.mesh.show_all();
+        plain.root.instances.iter_mut().for_each(|i| i.hidden = false);
+        plain.defs[0].ctx.instances.iter_mut().for_each(|i| i.hidden = false);
+        assert!(String::from_utf8(write_scene(&plain)).unwrap().starts_with("daedalus 3\n"));
+        // an older file still reads (version 7 has no hidden entries), and does not know them
+        assert!(read_scene(b"daedalus 7\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").is_ok());
+        let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
+        assert!(e("daedalus 7\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nhf 0\n").contains("unknown entry"));
+        assert!(e("daedalus 8\nv 0 0 0\nhf 3\n").contains("face 3 is not defined"));
+        assert!(e("daedalus 8\nv 0 0 0\nhe 0 4\n").contains("vertex 4 is not defined"));
+        // read as a plain mesh, what is hidden is left out: the top level's 6 - 2 faces, and the shown copy's 6 - 1
+        assert_eq!(Native.import(&bytes).unwrap().faces.len(), 4 + 5);
+    }
+
+    #[test]
+    fn only_a_ddls_file_keeps_what_is_hidden() {
+        let dir = std::env::temp_dir().join(format!("daedalus-hide-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Scene::from_mesh(cube());
+        s.root.mesh.set_hidden(0, true);
+        crate::save_scene(&s, &dir.join("m.obj")).unwrap();
+        assert_eq!(crate::open_scene(&dir.join("m.obj")).unwrap().root.mesh.faces.len(), 5, "an OBJ has no hidden face");
+        crate::save_scene(&s, &dir.join("m.ddls")).unwrap();
+        let back = crate::open_scene(&dir.join("m.ddls")).unwrap().root.mesh;
+        assert!(back.faces.len() == 6 && back.is_hidden(0), "a .ddls keeps it, hidden");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

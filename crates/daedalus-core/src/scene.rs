@@ -100,6 +100,8 @@ impl Xform {
 pub struct Instance {
     pub def: usize,
     pub xf: Xform,
+    /// Hidden (Hide on a group or component): not drawn, picked, exported or counted by the solid tools.
+    pub hidden: bool,
 }
 
 /// Loose geometry and the instances placed among it: the model's top level, or the inside of a definition.
@@ -264,7 +266,8 @@ pub struct Piece<'a> {
 impl Piece<'_> {
     /// The geometry in the model, painted: what is added to a flattened model for this piece.
     pub fn placed(&self) -> Mesh {
-        let mut m = self.mesh.transformed(&self.xf);
+        // what is hidden in it is left out
+        let mut m = if self.mesh.has_hidden() { self.mesh.without_hidden().transformed(&self.xf) } else { self.mesh.transformed(&self.xf) };
         if let Some(p) = self.paint {
             // a Material paints what is left unpainted, as SketchUp's default material does
             for f in 0..m.faces.len() {
@@ -345,6 +348,9 @@ impl Scene {
         parent: &HashMap<String, f64>,
         out: &mut dyn FnMut(Piece<'a>),
     ) {
+        if inst.hidden {
+            return;
+        }
         let Some(view) = crate::model::dc_view(self, inst, parent) else { return };
         let paint = view.paint.or(paint);
         for xf in &view.xfs {
@@ -374,11 +380,30 @@ impl Scene {
 
     /// The whole model as one mesh, every instance put in place (for export, and for the solid inspector).
     pub fn flatten(&self) -> Mesh {
-        let mut out = self.root.mesh.clone();
+        let mut out = self.root.mesh.without_hidden();
         for i in &self.root.instances {
             self.flatten_instance(i, &Xform::IDENTITY, &mut out);
         }
         out
+    }
+
+    /// A copy without what is hidden: the hidden faces and edges, and the hidden groups and components (and the definitions
+    /// nothing else places). What an export writes.
+    pub fn without_hidden(&self) -> Scene {
+        let mut s = self.clone();
+        for c in std::iter::once(&mut s.root).chain(s.defs.iter_mut().map(|d| &mut d.ctx)) {
+            c.mesh = c.mesh.without_hidden();
+            c.instances.retain(|i| !i.hidden);
+        }
+        s.purge();
+        s
+    }
+
+    /// Whether anything is hidden, anywhere.
+    pub fn has_hidden(&self) -> bool {
+        std::iter::once(&self.root)
+            .chain(self.defs.iter().map(|d| &d.ctx))
+            .any(|c| c.mesh.has_hidden() || c.instances.iter().any(|i| i.hidden))
     }
 
     /// While the context at `path` is open: each of its instances as placed in the model (by index), and everything
@@ -505,7 +530,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: unit, instances: vec![] },
         });
-        let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]) };
+        let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]), hidden: false };
         s.defs.push(Definition {
             name: "Box".into(),
             component: false,
@@ -515,7 +540,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: Mesh::new(), instances: vec![inner, inner] },
         });
-        s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]) });
+        s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false });
         let flat = s.flatten();
         assert_eq!(flat.faces.len(), 2);
         assert!(close(flat.positions[0], [5.0, 0.0, 1.0]));

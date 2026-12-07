@@ -59,6 +59,8 @@ pub struct Display<'a> {
     pub active_faces: usize,
     pub active_vertices: u32,
     pub owners: &'a [usize],
+    /// Hidden Geometry is shown: hidden faces can be taken too.
+    pub show_hidden: bool,
 }
 
 /// Everything the box takes, given where each point lands on screen (None: behind the eye).
@@ -74,7 +76,7 @@ pub fn pick(d: &Display, project: impl Fn([f64; 3]) -> Option<(f32, f32)>, r: Re
         let loops: Vec<Vec<Option<(f32, f32)>>> = d.mesh.loops(f).map(|lp| lp.iter().map(|&i| at(i)).collect()).collect();
         let hit = if crossing { face_touches(&loops, r) } else { loops.iter().flatten().all(|p| p.is_some_and(|p| r.contains(p))) };
         if f < d.active_faces {
-            if hit {
+            if hit && (d.show_hidden || !d.mesh.is_hidden(f)) {
                 out.faces.push(f);
             }
             continue;
@@ -169,13 +171,41 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_face_is_not_taken_unless_hidden_geometry_is_shown() {
+        let mut m = Mesh::new();
+        let a = square(&mut m, 0.0, 0.0, 1.0);
+        let b = square(&mut m, 3.0, 0.0, 1.0);
+        m.set_hidden(b, true);
+        let edges = edges_of(&m);
+        let mut d = Display {
+            mesh: &m,
+            edges: &edges,
+            active_faces: 2,
+            active_vertices: m.positions.len() as u32,
+            owners: &[],
+            show_hidden: false,
+        };
+        let r = Rect::new((-10.0, 10.0), (450.0, -110.0));
+        assert_eq!(pick(&d, top, r, false).faces, vec![a]);
+        d.show_hidden = true;
+        assert_eq!(pick(&d, top, r, false).faces, vec![a, b]);
+    }
+
+    #[test]
     fn a_window_takes_what_is_wholly_inside_and_a_crossing_box_what_it_touches() {
         // two squares, one 1 m at the origin, one 1 m at x = 3; a box round the first and half over the second
         let mut m = Mesh::new();
         let a = square(&mut m, 0.0, 0.0, 1.0);
         let b = square(&mut m, 3.0, 0.0, 1.0);
         let edges = edges_of(&m);
-        let d = Display { mesh: &m, edges: &edges, active_faces: 2, active_vertices: m.positions.len() as u32, owners: &[] };
+        let d = Display {
+            mesh: &m,
+            edges: &edges,
+            active_faces: 2,
+            active_vertices: m.positions.len() as u32,
+            owners: &[],
+            show_hidden: false,
+        };
         let r = Rect::new((-10.0, 10.0), (350.0, -110.0));
         let w = pick(&d, top, r, false);
         assert_eq!(w.faces, vec![a]);
@@ -195,7 +225,8 @@ mod tests {
         let f = square(&mut m, 0.0, 0.0, 3.0);
         let h = [[1.0, 1.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0, 0.0], [2.0, 1.0, 0.0]].map(|p| m.add_vertex(p));
         m.holes = vec![vec![h.to_vec()]];
-        let d = Display { mesh: &m, edges: &[], active_faces: 1, active_vertices: m.positions.len() as u32, owners: &[] };
+        let d =
+            Display { mesh: &m, edges: &[], active_faces: 1, active_vertices: m.positions.len() as u32, owners: &[], show_hidden: false };
         assert!(pick(&d, top, Rect::new((140.0, -140.0), (160.0, -160.0)), true).faces.is_empty());
         assert_eq!(pick(&d, top, Rect::new((40.0, -40.0), (60.0, -60.0)), true).faces, vec![f]);
     }
@@ -208,7 +239,7 @@ mod tests {
         square(&mut m, 1.5, 0.0, 1.0);
         square(&mut m, 5.0, 0.0, 1.0);
         let owners = [4, 4, 7];
-        let d = Display { mesh: &m, edges: &[], active_faces: 0, active_vertices: 0, owners: &owners };
+        let d = Display { mesh: &m, edges: &[], active_faces: 0, active_vertices: 0, owners: &owners, show_hidden: false };
         // round the first square only: a window leaves the group out, a crossing box takes it
         let r = Rect::new((-10.0, 10.0), (120.0, -110.0));
         assert!(pick(&d, top, r, false).instances.is_empty());
