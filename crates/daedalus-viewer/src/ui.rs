@@ -798,10 +798,19 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     actions.push(UiAction::Import);
                     ui.close_menu();
                 }
-                // OBJ and STL do not say which way is up; DAE does, and is turned by itself
-                ui.menu_button("Up axis for OBJ and STL", |ui| {
-                    for (label, up) in [("Z up", daedalus_io::UpAxis::Z), ("Y up (turned to Z up)", daedalus_io::UpAxis::Y)] {
-                        if ui.radio(v.import_up == up, label).clicked() {
+                // OBJ and STL do not say which way is up (DAE does, and is turned by itself); FBX does, and is read that way
+                // until a choice here overrides it
+                let (title, own) = if cfg!(feature = "fbx") {
+                    ("Up axis for OBJ, STL and FBX", Some(("The file's own (Z up if it names none)", daedalus_io::UpAxis::File)))
+                } else {
+                    ("Up axis for OBJ and STL", None)
+                };
+                ui.menu_button(title, |ui| {
+                    let choices = own.into_iter().chain([("Z up", daedalus_io::UpAxis::Z), ("Y up (turned to Z up)", daedalus_io::UpAxis::Y)]);
+                    for (label, up) in choices {
+                        // without FBX the file's own is Z up
+                        let on = v.import_up == up || (own.is_none() && up == daedalus_io::UpAxis::Z && v.import_up == daedalus_io::UpAxis::File);
+                        if ui.radio(on, label).clicked() {
                             actions.push(UiAction::ImportUp(up));
                             ui.close_menu();
                         }

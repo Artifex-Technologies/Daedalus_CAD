@@ -93,12 +93,16 @@ pub fn open_scene_units(path: &Path) -> Result<(daedalus_core::scene::Scene, Opt
     open_scene_units_up(path, UpAxis::Z)
 }
 
-/// Which way is up in a file that does not say (OBJ, STL, FBX). Daedalus is Z-up; a model made Y-up (most game and animation
-/// tools) lies on its back until it is turned.
+/// Which way is up in a file that does not say (OBJ, STL; FBX names its own). Daedalus is Z-up; a model made Y-up (most game
+/// and animation tools) lies on its back until it is turned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpAxis {
+    /// What the file says when it says (FBX), Z up otherwise: the start.
     #[default]
+    File,
+    /// Z up whatever the file says (the person's override).
     Z,
+    /// Y up, turned to Z up whatever the file says (the person's override).
     Y,
 }
 
@@ -109,7 +113,8 @@ impl UpAxis {
         matches!(extension(path).as_deref(), Some("obj" | "stl" | "fbx"))
     }
 
-    /// Turns a model drawn with this axis up into Z-up: (x, y, z) -> (x, -z, y) for Y-up, a rotation (nothing is mirrored).
+    /// Turns a model drawn with this axis up into Z-up: (x, y, z) -> (x, -z, y) for Y-up, a rotation (nothing is mirrored);
+    /// `File` and `Z` leave it.
     pub fn to_z_up(self, mesh: &mut Mesh) {
         if self == UpAxis::Y {
             for p in &mut mesh.positions {
@@ -128,10 +133,22 @@ pub fn open_scene_units_up(path: &Path, up: UpAxis) -> Result<(daedalus_core::sc
         let r = dxf::read(&std::fs::read(path)?)?;
         return Ok((r.scene, r.units));
     }
-    if up != UpAxis::Z && UpAxis::applies_to(path) {
-        let mut mesh = import_mesh(path)?;
-        up.to_z_up(&mut mesh);
-        return Ok((daedalus_core::scene::Scene::from_mesh(mesh), None));
+    if UpAxis::applies_to(path) {
+        #[cfg(feature = "fbx")]
+        if extension(path).as_deref() == Some("fbx") && up == UpAxis::File {
+            let (mut mesh, basis) = fbx::read(&std::fs::read(path)?)?;
+            if let Some(b) = basis {
+                for p in &mut mesh.positions {
+                    *p = b.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
+                }
+            }
+            return Ok((daedalus_core::scene::Scene::from_mesh(mesh), None));
+        }
+        if matches!(up, UpAxis::Y) {
+            let mut mesh = import_mesh(path)?;
+            up.to_z_up(&mut mesh);
+            return Ok((daedalus_core::scene::Scene::from_mesh(mesh), None));
+        }
     }
     Ok((open_scene_only(path)?, None))
 }
@@ -234,6 +251,7 @@ mod tests {
             s.root.mesh.positions[2]
         };
         assert_eq!(top(UpAxis::Z), [0.0, 2.0, 0.0]);
+        assert_eq!(top(UpAxis::File), [0.0, 2.0, 0.0], "an OBJ names no axis: Z up");
         assert_eq!(top(UpAxis::Y), [0.0, 0.0, 2.0]);
         assert!(UpAxis::applies_to(&obj) && UpAxis::applies_to(Path::new("A.STL")));
         assert!(!UpAxis::applies_to(Path::new("a.dae")) && !UpAxis::applies_to(Path::new("a.step")));

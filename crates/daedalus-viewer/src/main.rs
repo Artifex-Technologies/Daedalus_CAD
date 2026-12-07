@@ -336,7 +336,11 @@ impl State {
             shown_title: String::new(),
             // the Large Tool Set down the left side unless across the top was chosen
             toolbar_left: settings::load("toolbar").as_deref() != Some("top"),
-            import_up: if settings::load("import-up").as_deref() == Some("y") { daedalus_io::UpAxis::Y } else { daedalus_io::UpAxis::Z },
+            import_up: match settings::load("import-up").as_deref() {
+                Some("y") => daedalus_io::UpAxis::Y,
+                Some("z") => daedalus_io::UpAxis::Z,
+                _ => daedalus_io::UpAxis::File,
+            },
             label_edit: None,
             label_fresh: false,
             proxy,
@@ -2733,7 +2737,14 @@ impl State {
             UiAction::MergeCoplanar => self.merge_coplanar(),
             UiAction::ImportUp(up) => {
                 self.import_up = up;
-                settings::save("import-up", if up == daedalus_io::UpAxis::Y { "y" } else { "z" });
+                settings::save(
+                    "import-up",
+                    match up {
+                        daedalus_io::UpAxis::Y => "y",
+                        daedalus_io::UpAxis::Z => "z",
+                        daedalus_io::UpAxis::File => "file",
+                    },
+                );
             }
             UiAction::ToolbarLeft(left) => {
                 self.toolbar_left = left;
