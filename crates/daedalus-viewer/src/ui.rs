@@ -140,6 +140,9 @@ pub enum UiAction {
     StressClear(bool),
     StressSet(crate::stressui::Settings),
     StressRun,
+    StressCase(usize),
+    StressAddCase,
+    StressRemoveCase,
     StressShow(bool, bool),
     StressNew,
     /// The window frame (Linux): start moving the window, maximize or restore, minimize, close.

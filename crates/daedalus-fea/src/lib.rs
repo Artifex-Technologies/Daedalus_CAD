@@ -2,9 +2,10 @@
 //!
 //! A solid part (a closed triangle mesh, faces numbered) is filled with cubes (`voxel`), each cube an 8-node brick with
 //! incompatible modes (`hex8`), and K u = f is solved on the grid without storing K (`solve`). Faces of the part are held
-//! (supports) or pushed (loads: a total force spread evenly over the faces); the part's own weight can be added. The result
-//! is the displacement of every grid node, the stress of every cube, the highest von Mises stress and the safety factor
-//! against the material's yield strength.
+//! (supports) or pushed (loads: a total force spread evenly over the faces); the part's own weight can be added. A study
+//! holds one or more load cases (each its own loads and weight over the same supports and cubes), and a run gives a result
+//! for each: the displacement of every grid node, the stress of every cube, the highest von Mises stress and the safety
+//! factor against the material's yield strength.
 //!
 //! What it is: linear (small deflections, the material stays elastic), one material, static loads. What it is not: buckling,
 //! fatigue, contact, plasticity, bolts or welds. A voxel model has stair-stepped surfaces, so stresses at sharp inside corners
@@ -16,6 +17,7 @@
 
 pub mod hex8;
 pub mod material;
+pub mod shell;
 pub mod solve;
 pub mod voxel;
 
@@ -36,21 +38,39 @@ pub struct Load {
     pub force: [f64; 3],
 }
 
+/// One way the part is loaded: its own forces, and perhaps its own weight. The supports are the study's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadCase {
+    pub name: String,
+    pub loads: Vec<Load>,
+    /// Gravity (m/s², e.g. [0, 0, -9.81]) for the part's own weight, or none.
+    pub gravity: Option<[f64; 3]>,
+}
+
+impl LoadCase {
+    pub fn new(name: &str) -> LoadCase {
+        LoadCase { name: name.to_string(), loads: vec![], gravity: None }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Study {
     pub material: Material,
     /// Faces held in place (all three directions).
     pub fixed: Vec<usize>,
-    pub loads: Vec<Load>,
-    /// Gravity (m/s², e.g. [0, 0, -9.81]) for the part's own weight, or none.
-    pub gravity: Option<[f64; 3]>,
-    /// Cubes along the part's longest side (the cube size follows); 0: chosen here (`AUTO`).
+    /// The load cases, each solved on the same cubes and supports; a run gives one report for each, in this order.
+    pub cases: Vec<LoadCase>,
+    /// Cubes along the part's longest side (the cube size follows); 0: chosen here (`AUTO`). For a plate made of shell
+    /// elements: the elements along its longest side.
     pub divisions: usize,
+    /// A flat sheet or thin plate is made of shell elements (`shell`) rather than cubes.
+    pub shells: bool,
 }
 
 impl Study {
+    /// A study with one empty load case, "Case 1".
     pub fn new(material: Material) -> Study {
-        Study { material, fixed: vec![], loads: vec![], gravity: None, divisions: 60 }
+        Study { material, fixed: vec![], cases: vec![LoadCase::new("Case 1")], divisions: 60, shells: true }
     }
 }
 
@@ -67,11 +87,16 @@ pub struct SurfaceQuad {
 
 #[derive(Clone, Debug)]
 pub struct Report {
+    /// The load case this is the result of.
+    pub case: String,
+    /// The part's number of cubes, or of shell elements when it was worked out as a plate (`shells`).
     pub cubes: usize,
     /// Cubes along the longest side (as given, or as chosen).
     pub divisions: usize,
     /// Cube side, m.
     pub cube_size: f64,
+    /// Worked out as a plate of shell elements, not cubes.
+    pub shells: bool,
     /// Highest von Mises stress, Pa, and the grid point where it is.
     pub max_stress: f64,
     pub max_stress_at: [f64; 3],
@@ -232,9 +257,18 @@ pub fn nearest_face(part: &Part, p: [f64; 3]) -> Option<usize> {
         .map(|(_, f)| f)
 }
 
-/// Runs the study. `progress` gets a fraction (0..1) and what is being done.
-pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<Report, String> {
+/// Runs the study: the part is filled with cubes once, and each load case is solved on them. A report for each case, in the
+/// study's order. `progress` gets a fraction (0..1) and what is being done.
+pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<Vec<Report>, String> {
     study.material.check()?;
+    if study.cases.is_empty() {
+        return Err("the study has no load case".into());
+    }
+    for case in &study.cases {
+        if case.loads.is_empty() && case.gravity.is_none() {
+            return Err(format!("{}: nothing pushes the part: add a load or the part's own weight", case.name));
+        }
+    }
     if part.triangles.is_empty() || part.triangles.len() != part.face_of.len() {
         return Err("the part has no surface".into());
     }
@@ -253,6 +287,11 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
     let longest = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
     if longest.is_nan() || longest <= 0.0 {
         return Err("the part has no size".into());
+    }
+    if study.shells {
+        if let Some(plate) = shell::plate(part) {
+            return shell::run(&plate, part, study, progress);
+        }
     }
     let true_volume = voxel::mesh_volume(&part.triangles).abs();
     let error_of = |g: &Grid| if true_volume > 0.0 { (g.volume() - true_volume) / true_volume } else { 0.0 };
@@ -316,122 +355,138 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
     if held == 0 {
         return Err("the faces chosen as supports are too small for this cube size: raise the number of cubes".into());
     }
-    let mut f = vec![0.0; sys.unknowns()];
-    for (li, load) in study.loads.iter().enumerate() {
-        let on: Vec<&Quad> = quads.iter().filter(|q| q.face.is_some_and(|fc| load.faces.contains(&fc))).collect();
-        if on.is_empty() {
-            return Err(format!("the faces of load {} are too small for this cube size: raise the number of cubes", li + 1));
-        }
-        let share = 1.0 / (on.len() as f64 * 4.0);
-        for q in on {
-            for n in q.nodes {
-                let at = sys.index[n] as usize * 3;
-                for d in 0..3 {
-                    f[at + d] += load.force[d] * share;
-                }
-            }
-        }
-    }
     let cube_mass = study.material.density * h.powi(3);
-    if let Some(g) = study.gravity {
-        for c in 0..grid.solid.len() {
-            if grid.solid[c] {
-                for n in grid.cube_nodes(c) {
+    held_everywhere(&grid, &sys)?;
+    let unknowns = sys.unknowns();
+    let d = study.material.elasticity();
+    let element = hex8::Element::new(study.material.poissons_ratio);
+    let many = study.cases.len();
+    let mut reports = Vec::with_capacity(many);
+    for (ci, case) in study.cases.iter().enumerate() {
+        // this case's share of the progress bar: the setup took the first 8%
+        let share = 0.92 / many as f32;
+        let start = 0.08 + share * ci as f32;
+        let label = |what: &str| if many > 1 { format!("{}: {what}", case.name) } else { what.to_string() };
+        let mut f = vec![0.0; unknowns];
+        for (li, load) in case.loads.iter().enumerate() {
+            let on: Vec<&Quad> = quads.iter().filter(|q| q.face.is_some_and(|fc| load.faces.contains(&fc))).collect();
+            if on.is_empty() {
+                return Err(format!(
+                    "the faces of load {} of {} are too small for this cube size: raise the number of cubes",
+                    li + 1,
+                    case.name
+                ));
+            }
+            let each = 1.0 / (on.len() as f64 * 4.0);
+            for q in on {
+                for n in q.nodes {
                     let at = sys.index[n] as usize * 3;
                     for d in 0..3 {
-                        f[at + d] += cube_mass * g[d] / 8.0;
+                        f[at + d] += load.force[d] * each;
                     }
                 }
             }
         }
-    }
-    held_everywhere(&grid, &sys)?;
-    let unknowns = sys.unknowns();
-    progress(0.08, &format!("solving {unknowns} unknowns"));
-    let max_iter = (unknowns / 2).clamp(2000, 40_000);
-    let solved = sys.solve(&f, 1e-8, max_iter, &mut |it, r| {
-        // the residual falls roughly evenly on a log scale: from 1 to 1e-8
-        let done = (-r.max(1e-12).log10() / 8.0).clamp(0.0, 1.0) as f32;
-        progress(0.08 + 0.88 * done, &format!("solving: step {it}"));
-    });
-    let u = &solved.displacement;
-    // stresses: each cube's at its corners (bubbles included, so a bent cube shows its outer-fibre stress), averaged at each
-    // node over the cubes that share it
-    let d = study.material.elasticity();
-    let element = hex8::Element::new(study.material.poissons_ratio);
-    let mut sum = vec![[0.0f64; 6]; sys.nodes.len()];
-    let mut count = vec![0u8; sys.nodes.len()];
-    for c in 0..grid.solid.len() {
-        if !grid.solid[c] {
-            continue;
-        }
-        let strains = element.corner_strains(&sys.cube_displacements(c, u), h);
-        for (corner, n) in grid.cube_nodes(c).iter().enumerate() {
-            let at = sys.index[*n] as usize;
-            for r in 0..6 {
-                for k in 0..6 {
-                    sum[at][r] += d[r][k] * strains[corner][k];
+        if let Some(g) = case.gravity {
+            for c in 0..grid.solid.len() {
+                if grid.solid[c] {
+                    for n in grid.cube_nodes(c) {
+                        let at = sys.index[n] as usize * 3;
+                        for d in 0..3 {
+                            f[at + d] += cube_mass * g[d] / 8.0;
+                        }
+                    }
                 }
             }
-            count[at] += 1;
         }
-    }
-    let node_stress: Vec<f64> = sum.iter().zip(&count).map(|(s, c)| hex8::von_mises(&s.map(|v| v / (*c).max(1) as f64))).collect();
-    let (mut max_stress, mut max_stress_at) = (0.0f64, [0.0; 3]);
-    for (i, vm) in node_stress.iter().enumerate() {
-        if *vm > max_stress {
-            max_stress = *vm;
-            max_stress_at = grid.node_position(sys.nodes[i]);
+        progress(start, &label(&format!("solving {unknowns} unknowns")));
+        let max_iter = (unknowns / 2).clamp(2000, 40_000);
+        let solved = sys.solve(&f, 1e-8, max_iter, &mut |it, r| {
+            // the residual falls roughly evenly on a log scale: from 1 to 1e-8
+            let done = (-r.max(1e-12).log10() / 8.0).clamp(0.0, 1.0) as f32;
+            progress(start + share * 0.95 * done, &label(&format!("solving: step {it}")));
+        });
+        let u = &solved.displacement;
+        // stresses: each cube's at its corners (bubbles included, so a bent cube shows its outer-fibre stress), averaged at
+        // each node over the cubes that share it
+        let mut sum = vec![[0.0f64; 6]; sys.nodes.len()];
+        let mut count = vec![0u8; sys.nodes.len()];
+        for c in 0..grid.solid.len() {
+            if !grid.solid[c] {
+                continue;
+            }
+            let strains = element.corner_strains(&sys.cube_displacements(c, u), h);
+            for (corner, n) in grid.cube_nodes(c).iter().enumerate() {
+                let at = sys.index[*n] as usize;
+                for r in 0..6 {
+                    for k in 0..6 {
+                        sum[at][r] += d[r][k] * strains[corner][k];
+                    }
+                }
+                count[at] += 1;
+            }
         }
-    }
-    let (mut max_displacement, mut max_displacement_at) = (0.0f64, [0.0; 3]);
-    for (i, v) in u.iter().enumerate() {
-        let l = len(*v);
-        if l > max_displacement {
-            max_displacement = l;
-            max_displacement_at = grid.node_position(sys.nodes[i]);
+        let node_stress: Vec<f64> = sum.iter().zip(&count).map(|(s, c)| hex8::von_mises(&s.map(|v| v / (*c).max(1) as f64))).collect();
+        let (mut max_stress, mut max_stress_at) = (0.0f64, [0.0; 3]);
+        for (i, vm) in node_stress.iter().enumerate() {
+            if *vm > max_stress {
+                max_stress = *vm;
+                max_stress_at = grid.node_position(sys.nodes[i]);
+            }
         }
-    }
-    // reactions: K u at the supports
-    let mut ku = vec![0.0; unknowns];
-    let flat: Vec<f64> = u.iter().flatten().copied().collect();
-    sys.apply(&flat, &mut ku);
-    let mut reaction = [0.0; 3];
-    for i in 0..unknowns {
-        if sys.fixed[i] {
-            reaction[i % 3] += ku[i] - f[i];
+        let (mut max_displacement, mut max_displacement_at) = (0.0f64, [0.0; 3]);
+        for (i, v) in u.iter().enumerate() {
+            let l = len(*v);
+            if l > max_displacement {
+                max_displacement = l;
+                max_displacement_at = grid.node_position(sys.nodes[i]);
+            }
         }
+        // reactions: K u at the supports
+        let mut ku = vec![0.0; unknowns];
+        let flat: Vec<f64> = u.iter().flatten().copied().collect();
+        sys.apply(&flat, &mut ku);
+        let mut reaction = [0.0; 3];
+        for i in 0..unknowns {
+            if sys.fixed[i] {
+                reaction[i % 3] += ku[i] - f[i];
+            }
+        }
+        let mut case_notes = notes.clone();
+        if !solved.converged {
+            case_notes.push(format!("the solver stopped before it settled (after {} steps); the numbers are rough", solved.iterations));
+        }
+        let surface = quads
+            .iter()
+            .map(|q| SurfaceQuad {
+                corners: q.nodes.map(|n| grid.node_position(n)),
+                displacement: q.nodes.map(|n| u[sys.index[n] as usize]),
+                stress: q.nodes.map(|n| node_stress[sys.index[n] as usize]),
+                face: q.face,
+            })
+            .collect();
+        reports.push(Report {
+            case: case.name.clone(),
+            cubes,
+            divisions,
+            cube_size: h,
+            shells: false,
+            max_stress,
+            max_stress_at,
+            max_displacement,
+            max_displacement_at,
+            safety_factor: if max_stress > 0.0 { study.material.yield_strength / max_stress } else { f64::INFINITY },
+            mass: cube_mass * cubes as f64,
+            volume_error,
+            iterations: solved.iterations,
+            converged: solved.converged,
+            reaction,
+            surface,
+            notes: case_notes,
+        });
     }
-    if !solved.converged {
-        notes.push(format!("the solver stopped before it settled (after {} steps); the numbers are rough", solved.iterations));
-    }
-    let surface = quads
-        .iter()
-        .map(|q| SurfaceQuad {
-            corners: q.nodes.map(|n| grid.node_position(n)),
-            displacement: q.nodes.map(|n| u[sys.index[n] as usize]),
-            stress: q.nodes.map(|n| node_stress[sys.index[n] as usize]),
-            face: q.face,
-        })
-        .collect();
     progress(1.0, "done");
-    Ok(Report {
-        cubes,
-        divisions,
-        cube_size: h,
-        max_stress,
-        max_stress_at,
-        max_displacement,
-        max_displacement_at,
-        safety_factor: if max_stress > 0.0 { study.material.yield_strength / max_stress } else { f64::INFINITY },
-        mass: cube_mass * cubes as f64,
-        volume_error,
-        iterations: solved.iterations,
-        converged: solved.converged,
-        reaction,
-        surface,
-        notes,
-    })
+    Ok(reports)
 }
 
 /// Every piece of the part (cubes joined face to face) must touch a support, or it could move freely.
@@ -477,12 +532,19 @@ mod tests {
         Material::new("steel", 200.0, 0.3, 250.0, 7850.0)
     }
 
+    /// The one report of a study with one load case.
+    fn one(part: &Part, study: &Study) -> Report {
+        let mut r = run(part, study, &mut |_, _| {}).unwrap();
+        assert_eq!(r.len(), study.cases.len());
+        r.remove(0)
+    }
+
     fn bar(divisions: usize, load: [f64; 3]) -> (Part, Study) {
         // 100 mm long along x, 10 x 10 mm; held at x = 0 (face 0), pushed at x = 100 mm (face 1)
         let (triangles, face_of) = boxed([0.0, 0.0, 0.0], [0.1, 0.01, 0.01]);
         let mut s = Study::new(steel());
         s.fixed = vec![0];
-        s.loads = vec![Load { faces: vec![1], force: load }];
+        s.cases[0].loads = vec![Load { faces: vec![1], force: load }];
         s.divisions = divisions;
         (Part { triangles, face_of }, s)
     }
@@ -490,7 +552,7 @@ mod tests {
     #[test]
     fn a_bar_in_tension_has_stress_f_over_a_and_stretches_fl_over_ae() {
         let (part, study) = bar(40, [1000.0, 0.0, 0.0]);
-        let r = run(&part, &study, &mut |_, _| {}).unwrap();
+        let r = one(&part, &study);
         assert_eq!(r.cubes, 40 * 4 * 4);
         assert!(r.converged);
         // F/A = 1000 / 1e-4 = 10 MPa away from the ends; the held end adds a little (Poisson's contraction is stopped there)
@@ -517,7 +579,7 @@ mod tests {
     fn a_cantilever_bends_as_the_beam_formula_says() {
         // P = 100 N down at the free end: δ = PL³/3EI (+ shear PL/kGA), σ = M c / I at the held end
         let (part, study) = bar(40, [0.0, 0.0, -100.0]);
-        let r = run(&part, &study, &mut |_, _| {}).unwrap();
+        let r = one(&part, &study);
         let (p, l, e, b) = (100.0, 0.1, 200e9, 0.01);
         let i = b * b * b * b / 12.0;
         let g = e / (2.0 * 1.3);
@@ -552,7 +614,7 @@ mod tests {
         assert_eq!(nearest_face(&part, [0.1, 0.005, 0.004]), Some(1), "a point on the end at x = 100 mm");
         assert_eq!(nearest_face(&part, [0.05, 0.005, 0.0101]), Some(5), "just above the top");
         let inward = Part { triangles: part.triangles.iter().map(|t| [t[0], t[2], t[1]]).collect(), face_of: part.face_of.clone() };
-        let (a, b) = (run(&part, &study, &mut |_, _| {}).unwrap(), run(&inward, &study, &mut |_, _| {}).unwrap());
+        let (a, b) = (one(&part, &study), one(&inward, &study));
         assert!((a.max_displacement - b.max_displacement).abs() < 1e-15);
     }
 
@@ -562,26 +624,27 @@ mod tests {
         let (triangles, face_of) = boxed([0.0, 0.0, 0.0], [0.1, 0.06, 0.002]);
         let mut s = Study::new(steel());
         s.fixed = vec![0];
-        s.loads = vec![Load { faces: vec![5], force: [0.0, 0.0, -10.0] }];
+        s.cases[0].loads = vec![Load { faces: vec![5], force: [0.0, 0.0, -10.0] }];
         s.divisions = 0;
-        let r = run(&Part { triangles, face_of }, &s, &mut |_, _| {}).unwrap();
+        s.shells = false;
+        let r = one(&Part { triangles, face_of }, &s);
         assert!(r.volume_error.abs() < 0.03, "{}", r.volume_error);
         assert!(r.divisions >= 100, "at least two cubes across 2 mm: {} along 100 mm", r.divisions);
     }
 
     #[test]
     fn finer_cubes_agree() {
-        let coarse = run(&bar(20, [0.0, 0.0, -100.0]).0, &bar(20, [0.0, 0.0, -100.0]).1, &mut |_, _| {}).unwrap();
-        let fine = run(&bar(40, [0.0, 0.0, -100.0]).0, &bar(40, [0.0, 0.0, -100.0]).1, &mut |_, _| {}).unwrap();
+        let coarse = one(&bar(20, [0.0, 0.0, -100.0]).0, &bar(20, [0.0, 0.0, -100.0]).1);
+        let fine = one(&bar(40, [0.0, 0.0, -100.0]).0, &bar(40, [0.0, 0.0, -100.0]).1);
         assert!((coarse.max_displacement - fine.max_displacement).abs() / fine.max_displacement < 0.05);
     }
 
     #[test]
     fn own_weight_and_what_cannot_be_solved() {
         let (part, mut study) = bar(20, [0.0, 0.0, 0.0]);
-        study.loads.clear();
-        study.gravity = Some([0.0, 0.0, -9.81]);
-        let r = run(&part, &study, &mut |_, _| {}).unwrap();
+        study.cases[0].loads.clear();
+        study.cases[0].gravity = Some([0.0, 0.0, -9.81]);
+        let r = one(&part, &study);
         let weight = 7850.0 * 1e-5 * 9.81;
         assert!((r.mass - 7850.0 * 1e-5).abs() < 1e-9);
         assert!((r.reaction[2] - weight).abs() / weight < 0.01, "{:?} vs {weight}", r.reaction);
@@ -594,7 +657,78 @@ mod tests {
         faces.extend(f2.iter().map(|f| f + 6));
         let mut s = Study::new(steel());
         s.fixed = vec![0];
-        s.gravity = Some([0.0, 0.0, -9.81]);
+        s.cases[0].gravity = Some([0.0, 0.0, -9.81]);
         assert!(run(&Part { triangles: tris, face_of: faces }, &s, &mut |_, _| {}).unwrap_err().contains("not held"));
+    }
+
+    #[test]
+    fn each_load_case_has_its_own_result_on_the_same_cubes() {
+        // three cases over one bar held at x = 0: 100 N down, 200 N down, 1000 N pulling along it, and its own weight
+        let (part, mut study) = bar(40, [0.0, 0.0, -100.0]);
+        study.cases[0].name = "light".into();
+        study.cases.push(LoadCase { name: "heavy".into(), loads: vec![Load { faces: vec![1], force: [0.0, 0.0, -200.0] }], gravity: None });
+        study.cases.push(LoadCase { name: "pull".into(), loads: vec![Load { faces: vec![1], force: [1000.0, 0.0, 0.0] }], gravity: None });
+        study.cases.push(LoadCase { name: "weight".into(), loads: vec![], gravity: Some([0.0, 0.0, -9.81]) });
+        let mut seen = Vec::new();
+        let reports = run(&part, &study, &mut |f, what| seen.push((f, what.to_string()))).unwrap();
+        assert_eq!(reports.iter().map(|r| r.case.as_str()).collect::<Vec<_>>(), ["light", "heavy", "pull", "weight"]);
+        // the same cubes for all
+        assert!(reports.iter().all(|r| r.cubes == reports[0].cubes && r.cube_size == reports[0].cube_size));
+        // linear: twice the force, twice the deflection and stress; reactions balance each case's own loads
+        let (a, b) = (&reports[0], &reports[1]);
+        assert!((b.max_displacement / a.max_displacement - 2.0).abs() < 1e-6, "{} {}", a.max_displacement, b.max_displacement);
+        assert!((b.max_stress / a.max_stress - 2.0).abs() < 1e-6);
+        assert!((a.reaction[2] - 100.0).abs() < 0.5 && (b.reaction[2] - 200.0).abs() < 1.0, "{:?} {:?}", a.reaction, b.reaction);
+        // the pull stretches it FL/AE = 5 um and holds the support's x reaction, nothing bends it
+        let pull = &reports[2];
+        assert!((pull.max_displacement - 5e-6).abs() / 5e-6 < 0.03, "{}", pull.max_displacement);
+        assert!((pull.reaction[0] + 1000.0).abs() < 1.0 && pull.reaction[2].abs() < 0.5, "{:?}", pull.reaction);
+        // its own weight: the support holds it up, nothing else in the case
+        let weight = 7850.0 * 1e-5 * 9.81;
+        assert!((reports[3].reaction[2] - weight).abs() / weight < 0.01, "{:?}", reports[3].reaction);
+        // the progress runs from 0 to 1 over all the cases and names the case being solved
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0 + 1e-6), "progress never goes back");
+        assert!(seen.iter().any(|(_, w)| w.starts_with("heavy: solving")) && seen.last().unwrap().0 == 1.0);
+    }
+
+    #[test]
+    fn a_case_with_nothing_pushing_is_named() {
+        let (part, mut study) = bar(20, [0.0, 0.0, -100.0]);
+        study.cases.push(LoadCase::new("empty"));
+        let e = run(&part, &study, &mut |_, _| {}).unwrap_err();
+        assert!(e.starts_with("empty:") && e.contains("nothing pushes"), "{e}");
+        study.cases.clear();
+        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("no load case"));
+    }
+
+    #[test]
+    fn a_sheet_two_cubes_across_still_bends_right_without_shells() {
+        // the cantilever sheet of the shell tests (100 x 20 x 2 mm, 1 N down on the free end) made of 1 mm cubes, two across
+        // its thickness: the cubes' own incompatible modes carry the bending
+        let (triangles, face_of) = boxed([0.0, 0.0, 0.0], [0.1, 0.02, 0.002]);
+        let mut s = Study::new(steel());
+        s.fixed = vec![0];
+        s.cases[0].loads = vec![Load { faces: vec![1], force: [0.0, 0.0, -1.0] }];
+        s.divisions = 100;
+        s.shells = false;
+        let r = one(&Part { triangles, face_of }, &s);
+        assert!(!r.shells && r.cubes == 100 * 20 * 2, "{} cubes", r.cubes);
+        let (p, l, e, b, t) = (1.0, 0.1, 200e9, 0.02, 0.002);
+        let i = b * t * t * t / 12.0;
+        let g = e / (2.0 * 1.3);
+        let beam = p * l * l * l / (3.0 * e * i) + p * l / (5.0 / 6.0 * g * b * t);
+        assert!((r.max_displacement - beam).abs() / beam < 0.07, "tip {} mm vs {} mm", r.max_displacement * 1e3, beam * 1e3);
+    }
+
+    #[test]
+    fn a_thin_part_is_made_of_shell_elements_and_a_block_of_cubes() {
+        let (triangles, face_of) = boxed([0.0, 0.0, 0.0], [0.1, 0.02, 0.002]);
+        let mut s = Study::new(steel());
+        s.fixed = vec![0];
+        s.cases[0].loads = vec![Load { faces: vec![1], force: [0.0, 0.0, -1.0] }];
+        let plate = one(&Part { triangles, face_of }, &s);
+        assert!(plate.shells && plate.notes[0].contains("thin plate"), "{:?}", plate.notes);
+        let (part, study) = bar(20, [0.0, 0.0, -100.0]);
+        assert!(!one(&part, &study).shells, "a square bar is a solid");
     }
 }

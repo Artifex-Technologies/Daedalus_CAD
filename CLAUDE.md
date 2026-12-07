@@ -70,7 +70,10 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - `crates/daedalus-fea`: stress testing (linear static FEA). `voxel` fills a closed part with cubes, `hex8` the cube element
   (8-node brick with Wilson's incompatible modes, condensed once; corner strains with the bubbles in), `solve` K u = f by
   Jacobi-preconditioned conjugate gradients without storing K, `material` typical presets; `run` matches supports and loads to
-  model faces and reports peak von Mises, safety factor, deflection, reactions and the coloured surface. No dependencies.
+  model faces and reports peak von Mises, safety factor, deflection, reactions and the coloured surface, for each of the study's load
+  cases (one cube grid and set of supports, a solve per case). `shell`: a flat plate (thin prism, flat top and bottom) is made of
+  rectangular shell elements instead (membrane Q4 with incompatible modes + Mindlin plate with MITC4 shear, banded Cholesky, one
+  factor for all cases); bent or stepped sheets still go to the cubes. No dependencies.
 - `crates/daedalus-viewer`: wgpu 24 + winit 0.30 + egui 0.31 (pinned together on purpose; egui 0.32 needs wgpu 25).
   `tools.rs` is the GPU-free tool state machine (unit-tested); `render.rs` GPU; `ui.rs` egui chrome; `main.rs` events,
   snapping and the document (open, save, unsaved changes); `filedlg.rs` the built-in file browser (no GTK/Qt dialog);

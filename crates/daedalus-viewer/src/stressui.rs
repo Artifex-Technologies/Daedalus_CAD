@@ -6,6 +6,10 @@
 //! (the highest), bent by the load (exaggerated so the bend can be seen), with the highest stress, the safety factor against
 //! the material's yield strength and the largest deflection in the panel.
 //!
+//! A test may hold several load cases (Case 1, Case 2, ...): each has its own load faces, force, direction and weight, over
+//! the same supports and material. One Run solves them all; the case picker chooses which one the panel and the part show,
+//! and the colours and the bend are scaled to the worst case so the cases can be compared.
+//!
 //! Linear and static only: the material stays springy and deflections are small. Buckling, fatigue, bolts, welds and contact
 //! are not modelled; the panel says so.
 
@@ -13,7 +17,7 @@ use crate::ui::{panel_head, UiAction, UiView};
 use daedalus_core::halfedge::HalfEdgeMesh;
 use daedalus_core::mesh::{Mesh, Paint};
 use daedalus_core::model::Model;
-use daedalus_fea::{Load, Material, Part, Report, Study};
+use daedalus_fea::{Load, LoadCase, Material, Part, Report, Study};
 use egui::{Color32, RichText};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -25,8 +29,8 @@ pub const DIRECTIONS: [&str; 8] =
 const SUPPORT: [u8; 3] = [40, 110, 230];
 const LOAD: [u8; 3] = [240, 140, 20];
 
-/// What the panel's fields hold: the force (N), its direction (index into `DIRECTIONS`), the part's own weight, the material
-/// (index into `Material::presets`) and the cubes along the part's longest side.
+/// What the panel's fields hold: the active case's force (N), its direction (index into `DIRECTIONS`) and the part's own
+/// weight, and, for all cases, the material (index into `Material::presets`) and the cubes along the part's longest side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub force: f64,
@@ -36,21 +40,44 @@ pub struct Settings {
     pub divisions: usize,
 }
 
+/// One load case as it is set up: the faces pushed, the force and its direction, and whether the part's weight is added.
+#[derive(Clone, Debug, PartialEq)]
+struct CaseSetup {
+    name: String,
+    loads: Vec<usize>,
+    force: f64,
+    direction: usize,
+    gravity: bool,
+}
+
+impl CaseSetup {
+    fn new(n: usize) -> CaseSetup {
+        CaseSetup { name: format!("Case {n}"), loads: vec![], force: 100.0, direction: 0, gravity: false }
+    }
+}
+
 /// A result, as the panel shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResultView {
+    pub case: String,
     pub max_mpa: f64,
     pub yield_mpa: f64,
     pub safety: f64,
     pub max_mm: f64,
     pub mass_kg: f64,
+    /// Cubes, or shell elements when the part was worked out as a plate.
     pub cubes: usize,
     pub cube_mm: f64,
+    pub shells: bool,
     pub seconds: f64,
     pub converged: bool,
     pub notes: Vec<String>,
     /// The scale the bend is drawn at (1: true size).
     pub scale: f64,
+    /// The highest stress over all the cases, MPa: what the colour key ends at.
+    pub key_mpa: f64,
+    /// Every case's name, highest stress (MPa) and safety factor, when there is more than one.
+    pub cases: Vec<(String, f64, f64)>,
 }
 
 /// What the Stress Test panel shows.
@@ -61,14 +88,22 @@ pub struct StressView {
     /// Clicks add supports (true) or loads.
     pub hold: bool,
     pub supports: usize,
+    /// The load faces of the active case.
     pub loads: usize,
+    /// The load cases' names and which one is being set up (and shown).
+    pub cases: Vec<String>,
+    pub active: usize,
     pub settings: Settings,
     /// A sheet-metal part's thickness (mm), and the part's longest side (mm), for the cube size.
     pub thickness_mm: Option<f64>,
     pub longest_mm: f64,
+    /// The part is a flat plate: it is worked out with shell elements, not cubes.
+    pub plate: bool,
     /// Running: how far, and what it is doing.
     pub running: Option<(f32, String)>,
     pub result: Option<ResultView>,
+    /// How many cases the last run solved (a case made since has no result yet).
+    pub solved: usize,
     pub error: Option<String>,
     pub show: bool,
     pub exaggerate: bool,
@@ -76,9 +111,12 @@ pub struct StressView {
     pub stale: bool,
 }
 
+/// What the solver thread leaves when it is done: a report for each load case, or why not.
+type Done = Arc<Mutex<Option<Result<Vec<Report>, String>>>>;
+
 struct Job {
     progress: Arc<Mutex<(f32, String)>>,
-    done: Arc<Mutex<Option<Result<Report, String>>>>,
+    done: Done,
     started: Instant,
     state: u64,
 }
@@ -93,17 +131,22 @@ pub struct Stress {
     mesh: Mesh,
     part: Part,
     thickness_mm: Option<f64>,
+    plate: bool,
     pub hold: bool,
     supports: Vec<usize>,
-    loads: Vec<usize>,
-    pub settings: Settings,
+    cases: Vec<CaseSetup>,
+    /// The case being set up, and the one the panel and the part show.
+    active: usize,
+    material: usize,
+    divisions: usize,
     job: Option<Job>,
-    result: Option<(Report, f64, u64)>,
+    /// A report per case (as many as the cases were when it was run), the seconds it took and the model state it was run on.
+    result: Option<(Vec<Report>, f64, u64)>,
     error: Option<String>,
     pub show: bool,
     pub exaggerate: bool,
-    /// The result drawn (exaggerated or not), with its triangles.
-    drawn: Option<(bool, Mesh, crate::pieces::Tris)>,
+    /// The result drawn (exaggerated or not, which case), with its triangles.
+    drawn: Option<(bool, usize, Mesh, crate::pieces::Tris)>,
     /// The part with its supports and loads painted, with its triangles.
     painted: Option<(Mesh, crate::pieces::Tris)>,
 }
@@ -176,6 +219,7 @@ impl Stress {
     pub fn new(model: &Model, i: usize) -> Result<Stress, String> {
         let (name, mesh, part, thickness_mm) = read_part(model, i)?;
         let divisions = suggested_divisions(longest(&part), thickness_mm);
+        let plate = daedalus_fea::shell::plate(&part).is_some();
         Ok(Stress {
             instance: i,
             state: model.state(),
@@ -183,10 +227,13 @@ impl Stress {
             mesh,
             part,
             thickness_mm,
+            plate,
             hold: true,
             supports: vec![],
-            loads: vec![],
-            settings: Settings { force: 100.0, direction: 0, gravity: false, material: 0, divisions },
+            cases: vec![CaseSetup::new(1)],
+            active: 0,
+            material: 0,
+            divisions,
             job: None,
             result: None,
             error: None,
@@ -201,13 +248,67 @@ impl Stress {
         &self.name
     }
 
+    /// What the panel's fields hold now.
+    pub fn settings(&self) -> Settings {
+        let c = &self.cases[self.active];
+        Settings { force: c.force, direction: c.direction, gravity: c.gravity, material: self.material, divisions: self.divisions }
+    }
+
+    pub fn set_settings(&mut self, s: Settings) {
+        let c = &mut self.cases[self.active];
+        (c.force, c.direction, c.gravity) = (s.force, s.direction, s.gravity);
+        (self.material, self.divisions) = (s.material, s.divisions);
+    }
+
+    /// Takes over the load cases' forces and the material of a test of the same part read before an edit: its face picks may
+    /// not fit any more, so they are left behind.
+    pub fn keep_settings(&mut self, old: &Stress) {
+        self.cases = old.cases.iter().map(|c| CaseSetup { loads: vec![], ..c.clone() }).collect();
+        self.active = old.active;
+        (self.material, self.divisions) = (old.material, old.divisions);
+    }
+
+    /// Makes another load case and makes it the one being set up.
+    pub fn add_case(&mut self) {
+        let n = (1..).find(|n| !self.cases.iter().any(|c| c.name == format!("Case {n}"))).unwrap_or(self.cases.len() + 1);
+        self.cases.push(CaseSetup::new(n));
+        self.active = self.cases.len() - 1;
+        self.drawn = None;
+    }
+
+    /// Drops the active case (never the last one). The results were for the cases as they were: they are dropped with it.
+    pub fn remove_case(&mut self) {
+        if self.cases.len() > 1 {
+            self.cases.remove(self.active);
+            self.active = self.active.min(self.cases.len() - 1);
+            self.result = None;
+            self.show = false;
+            self.drawn = None;
+        }
+    }
+
+    /// The case being set up, and shown, is `i`.
+    pub fn select_case(&mut self, i: usize) {
+        if i < self.cases.len() {
+            self.active = i;
+            self.drawn = None;
+        }
+    }
+
     /// A click on the part: the face under it becomes a support or a load (or stops being one). Returns a message.
     pub fn pick(&mut self, point: [f64; 3]) -> String {
         let Some(f) = daedalus_fea::nearest_face(&self.part, point) else { return "that part has no faces".into() };
         self.show = false;
-        let (list, other, what) =
-            if self.hold { (&mut self.supports, &mut self.loads, "support") } else { (&mut self.loads, &mut self.supports, "load") };
-        other.retain(|x| *x != f);
+        // a face holds the part or is pushed, never both: a support is no load in any case
+        let (list, what) = if self.hold {
+            for c in &mut self.cases {
+                c.loads.retain(|x| *x != f);
+            }
+            (&mut self.supports, "support")
+        } else {
+            self.supports.retain(|x| *x != f);
+            (&mut self.cases[self.active].loads, "load")
+        };
         if let Some(at) = list.iter().position(|x| *x == f) {
             list.remove(at);
             format!("Stress Test: that face is no longer a {what}.")
@@ -221,14 +322,14 @@ impl Stress {
         if supports {
             self.supports.clear()
         } else {
-            self.loads.clear()
+            self.cases[self.active].loads.clear()
         }
         self.show = false;
     }
 
-    /// The load's direction: one of the axes, or into (out of) the load faces (their average normal).
-    fn direction(&self) -> [f64; 3] {
-        match self.settings.direction {
+    /// A case's load direction: one of the axes, or into (out of) its load faces (their average normal).
+    fn direction(&self, case: &CaseSetup) -> [f64; 3] {
+        match case.direction {
             0 => [0.0, 0.0, -1.0],
             1 => [0.0, 0.0, 1.0],
             2 => [1.0, 0.0, 0.0],
@@ -237,7 +338,7 @@ impl Stress {
             5 => [0.0, -1.0, 0.0],
             d => {
                 let mut n = [0.0; 3];
-                for &f in &self.loads {
+                for &f in &case.loads {
                     let fn_ = crate::render::newell(&self.mesh, &self.mesh.faces[f]);
                     for a in 0..3 {
                         n[a] += fn_[a];
@@ -261,18 +362,29 @@ impl Stress {
         if self.supports.is_empty() {
             return Err("click at least one face that holds the part (a support)".into());
         }
-        if self.loads.is_empty() && !self.settings.gravity {
-            return Err("click the faces that are pushed (a load), or tick the part's own weight".into());
+        for c in &self.cases {
+            if c.loads.is_empty() && !c.gravity {
+                return Err(format!("{}: click the faces that are pushed (a load), or tick the part's own weight", c.name));
+            }
         }
-        let material = Material::presets().get(self.settings.material).cloned().unwrap_or_else(|| Material::presets()[0].clone());
+        let material = Material::presets().get(self.material).cloned().unwrap_or_else(|| Material::presets()[0].clone());
         let mut study = Study::new(material);
         study.fixed = self.supports.clone();
-        study.divisions = self.settings.divisions;
-        if !self.loads.is_empty() && self.settings.force != 0.0 {
-            let d = self.direction();
-            study.loads = vec![Load { faces: self.loads.clone(), force: d.map(|c| c * self.settings.force) }];
-        }
-        study.gravity = self.settings.gravity.then_some([0.0, 0.0, -9.80665]);
+        study.divisions = self.divisions;
+        study.cases = self
+            .cases
+            .iter()
+            .map(|c| LoadCase {
+                name: c.name.clone(),
+                loads: if !c.loads.is_empty() && c.force != 0.0 {
+                    let d = self.direction(c);
+                    vec![Load { faces: c.loads.clone(), force: d.map(|x| x * c.force) }]
+                } else {
+                    vec![]
+                },
+                gravity: c.gravity.then_some([0.0, 0.0, -9.80665]),
+            })
+            .collect();
         let part = self.part.clone();
         let progress = Arc::new(Mutex::new((0.0f32, "starting".to_string())));
         let done = Arc::new(Mutex::new(None));
@@ -316,11 +428,14 @@ impl Stress {
         true
     }
 
-    /// How much the bend is drawn larger than it is: so the largest deflection shows as a twentieth of the part's size.
+    /// How much the bend is drawn larger than it is: so the largest deflection of any case shows as a twentieth of the part's
+    /// size (the same for every case, so they can be compared).
     fn scale(&self) -> f64 {
-        match &self.result {
-            Some((r, _, _)) if self.exaggerate && r.max_displacement > 0.0 => (longest(&self.part) / 20.0 / r.max_displacement).max(1.0),
-            _ => 1.0,
+        let biggest = self.result.as_ref().map_or(0.0, |(rs, _, _)| rs.iter().map(|r| r.max_displacement).fold(0.0, f64::max));
+        if self.exaggerate && biggest > 0.0 {
+            (longest(&self.part) / 20.0 / biggest).max(1.0)
+        } else {
+            1.0
         }
     }
 
@@ -330,10 +445,14 @@ impl Stress {
         if model_state != self.state {
             return None;
         }
-        if let (true, Some((r, _, _))) = (self.show, &self.result) {
-            if self.drawn.as_ref().is_none_or(|d| d.0 != self.exaggerate) {
+        let shown = self
+            .result
+            .as_ref()
+            .and_then(|(rs, _, _)| rs.get(self.active).map(|r| (r, rs.iter().map(|r| r.max_stress).fold(0.0, f64::max))));
+        if let (true, Some((r, worst))) = (self.show, shown) {
+            if self.drawn.as_ref().is_none_or(|d| d.0 != self.exaggerate || d.1 != self.active) {
                 let scale = self.scale();
-                let top = r.max_stress.max(1e-30);
+                let top = worst.max(1e-30);
                 let mut m = Mesh::new();
                 for q in &r.surface {
                     let base = m.positions.len() as u32;
@@ -350,19 +469,20 @@ impl Stress {
                     }
                 }
                 let t = m.face_triangles();
-                self.drawn = Some((self.exaggerate, m, t));
+                self.drawn = Some((self.exaggerate, self.active, m, t));
             }
-            let (_, m, t) = self.drawn.as_ref().unwrap();
+            let (_, _, m, t) = self.drawn.as_ref().unwrap();
             return Some((m, t));
         }
-        if self.supports.is_empty() && self.loads.is_empty() {
+        let loads = &self.cases[self.active].loads;
+        if self.supports.is_empty() && loads.is_empty() {
             return None;
         }
         let mut m = self.mesh.clone();
         for &f in &self.supports {
             m.set_color(f, Some(Paint { rgb: SUPPORT, texture: None }));
         }
-        for &f in &self.loads {
+        for &f in loads {
             m.set_color(f, Some(Paint { rgb: LOAD, texture: None }));
         }
         let t = m.face_triangles();
@@ -373,9 +493,11 @@ impl Stress {
 
     pub fn view(&self, model_state: u64) -> StressView {
         let running = self.job.as_ref().map(|j| j.progress.lock().map(|g| g.clone()).unwrap_or((0.0, String::new())));
-        let result = self.result.as_ref().map(|(r, seconds, _)| {
-            let yield_mpa = Material::presets().get(self.settings.material).map_or(0.0, |m| m.yield_strength / 1e6);
-            ResultView {
+        let result = self.result.as_ref().and_then(|(rs, seconds, _)| {
+            let r = rs.get(self.active)?;
+            let yield_mpa = Material::presets().get(self.material).map_or(0.0, |m| m.yield_strength / 1e6);
+            Some(ResultView {
+                case: r.case.clone(),
                 max_mpa: r.max_stress / 1e6,
                 yield_mpa,
                 safety: r.safety_factor,
@@ -383,22 +505,33 @@ impl Stress {
                 mass_kg: r.mass,
                 cubes: r.cubes,
                 cube_mm: r.cube_size * 1000.0,
+                shells: r.shells,
                 seconds: *seconds,
                 converged: r.converged,
                 notes: r.notes.clone(),
                 scale: self.scale(),
-            }
+                key_mpa: rs.iter().map(|r| r.max_stress).fold(0.0, f64::max) / 1e6,
+                cases: if rs.len() > 1 {
+                    rs.iter().map(|r| (r.case.clone(), r.max_stress / 1e6, r.safety_factor)).collect()
+                } else {
+                    vec![]
+                },
+            })
         });
         StressView {
             name: Some(self.name.clone()),
             hold: self.hold,
             supports: self.supports.len(),
-            loads: self.loads.len(),
-            settings: self.settings,
+            loads: self.cases[self.active].loads.len(),
+            cases: self.cases.iter().map(|c| c.name.clone()).collect(),
+            active: self.active,
+            settings: self.settings(),
             thickness_mm: self.thickness_mm,
             longest_mm: longest(&self.part) * 1000.0,
+            plate: self.plate,
             running,
             result,
+            solved: self.result.as_ref().map_or(0, |(rs, _, _)| rs.len()),
             error: self.error.clone(),
             show: self.show,
             exaggerate: self.exaggerate,
@@ -433,6 +566,21 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         ui.label(RichText::new("The model changed: the part is read again at the next click or Run.").weak().small());
     }
     ui.add_space(4.0);
+    // the load cases: one tab each, the one chosen is set up below and shown on the part
+    ui.horizontal_wrapped(|ui| {
+        for (i, name) in s.cases.iter().enumerate() {
+            if ui.selectable_label(i == s.active, name).on_hover_text("Show and set up this load case").clicked() {
+                actions.push(UiAction::StressCase(i));
+            }
+        }
+        if ui.small_button("+ Case").on_hover_text("Another way of loading the same part, over the same supports").clicked() {
+            actions.push(UiAction::StressAddCase);
+        }
+        if s.cases.len() > 1 && ui.small_button("Remove").on_hover_text("Remove the case shown (its results go too)").clicked() {
+            actions.push(UiAction::StressRemoveCase);
+        }
+    });
+    ui.add_space(2.0);
     ui.label("Clicks on the part mark");
     ui.horizontal(|ui| {
         ui.label(RichText::new("■").color(Color32::from_rgb(SUPPORT[0], SUPPORT[1], SUPPORT[2])));
@@ -441,12 +589,12 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         }
         ui.add_space(8.0);
         ui.label(RichText::new("■").color(Color32::from_rgb(LOAD[0], LOAD[1], LOAD[2])));
-        if ui.selectable_label(!s.hold, "Loads").on_hover_text("Faces the force pushes on (spread evenly over them)").clicked() {
+        if ui.selectable_label(!s.hold, "Loads").on_hover_text("Faces this case's force pushes on (spread evenly over them)").clicked() {
             actions.push(UiAction::StressPick(false));
         }
     });
     ui.horizontal(|ui| {
-        ui.label(format!("{} support face(s), {} load face(s)", s.supports, s.loads));
+        ui.label(format!("{} support face(s), {} load face(s) in this case", s.supports, s.loads));
     });
     ui.horizontal(|ui| {
         if ui.add_enabled(s.supports > 0, egui::Button::new("Clear supports").small()).clicked() {
@@ -496,20 +644,26 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     );
     let mut auto = set.divisions == 0;
     if ui
-        .checkbox(&mut auto, "Choose the cube size for me")
-        .on_hover_text("The coarsest cubes that fill the part to within 3% of its volume, so thin walls keep their thickness")
+        .checkbox(&mut auto, if s.plate { "Choose the element size for me" } else { "Choose the cube size for me" })
+        .on_hover_text(if s.plate {
+            "100 shell elements along the longest side"
+        } else {
+            "The coarsest cubes that fill the part to within 3% of its volume, so thin walls keep their thickness"
+        })
         .changed()
     {
         set.divisions = if auto { 0 } else { 60 };
     }
     if !auto {
         ui.horizontal(|ui| {
-            ui.label("Cubes along the longest side");
+            ui.label(if s.plate { "Elements along the longest side" } else { "Cubes along the longest side" });
             ui.add(egui::DragValue::new(&mut set.divisions).range(10..=400));
         });
         let cube = s.longest_mm / set.divisions.max(1) as f64;
         ui.label(
             RichText::new(match s.thickness_mm {
+                Some(t) if s.plate => format!("Elements of {cube:.2} mm on the {t} mm sheet's mid-surface"),
+                None if s.plate => format!("Elements of {cube:.2} mm on the plate's mid-surface"),
                 Some(t) if cube > t / 2.0 + 1e-9 => {
                     format!("Cubes of {cube:.2} mm: fewer than two across the {t} mm sheet; raise the number for a true result")
                 }
@@ -537,6 +691,9 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     if let Some(e) = &s.error {
         ui.label(RichText::new(e).color(Color32::from_rgb(200, 60, 40)));
     }
+    if s.result.is_none() && s.solved > 0 {
+        ui.label(RichText::new("This case has not been run yet: Run solves them all.").weak().small());
+    }
     if let Some(r) = &s.result {
         ui.add_space(6.0);
         ui.separator();
@@ -547,6 +704,9 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         } else {
             ("It holds", Color32::from_rgb(40, 150, 60))
         };
+        if s.cases.len() > 1 {
+            ui.label(RichText::new(r.case.clone()).strong());
+        }
         ui.label(RichText::new(verdict).color(color).strong());
         egui::Grid::new("stress-result").num_columns(2).show(ui, |ui| {
             ui.label("Highest stress");
@@ -561,10 +721,27 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
             ui.label("Mass");
             ui.label(format!("{:.3} kg", r.mass_kg));
             ui.end_row();
-            ui.label("Cubes");
+            ui.label(if r.shells { "Shell elements" } else { "Cubes" });
             ui.label(format!("{} of {:.2} mm, {:.1} s", r.cubes, r.cube_mm, r.seconds));
             ui.end_row();
         });
+        if r.cases.len() > 1 {
+            ui.add_space(4.0);
+            egui::Grid::new("stress-cases").num_columns(3).show(ui, |ui| {
+                ui.label(RichText::new("All cases").small());
+                ui.label(RichText::new("Highest stress").small());
+                ui.label(RichText::new("Safety").small());
+                ui.end_row();
+                let worst = r.cases.iter().map(|c| c.2).fold(f64::INFINITY, f64::min);
+                for (name, mpa, safety) in &r.cases {
+                    let bad = *safety == worst;
+                    ui.label(RichText::new(name.clone()).small().strong().color(if bad { color } else { Color32::GRAY }));
+                    ui.label(RichText::new(format!("{mpa:.1} MPa")).small());
+                    ui.label(RichText::new(if safety.is_finite() { format!("{safety:.2}") } else { "–".into() }).small());
+                    ui.end_row();
+                }
+            });
+        }
         // the colour key
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(300.0), 12.0), egui::Sense::hover());
         let steps = 40;
@@ -581,7 +758,7 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("0").small());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.1} MPa", r.max_mpa)).small());
+                ui.label(RichText::new(format!("{:.1} MPa", r.key_mpa)).small());
             });
         });
         let (mut show, mut exaggerate) = (s.show, s.exaggerate);
@@ -651,7 +828,7 @@ mod tests {
         s.hold = false;
         assert!(s.pick([hi[0], mid(1), mid(2)]).contains("1 load"));
         assert!(s.display(m.state()).is_some(), "painted while being set up");
-        s.settings.divisions = 40;
+        s.set_settings(Settings { divisions: 40, ..s.settings() });
         s.run(m.state()).unwrap();
         let t = Instant::now();
         while !s.poll() {
@@ -666,12 +843,95 @@ mod tests {
         assert!(r.safety > 3.0 && r.safety < 5.0, "60 MPa against 250: {}", r.safety);
         assert!(v.show && s.display(m.state()).is_some(), "the result is drawn");
         // into the end face pulls the bar shorter: direction against its outward normal (+x)
-        s.settings.direction = 6;
-        let d = s.direction();
+        s.set_settings(Settings { direction: 6, ..s.settings() });
+        let d = s.direction(&s.cases[0]);
         assert!((d[0] + 1.0).abs() < 1e-9, "{d:?}");
         // a click away from the part's faces never panics; a second click on a support takes it off
         s.hold = true;
         assert!(s.pick([lo[0], mid(1), mid(2)]).contains("no longer"));
+    }
+
+    #[test]
+    fn load_cases_are_run_together_and_shown_one_at_a_time() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0]).unwrap();
+        m.push_pull(0, 0.01).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        let mut s = Stress::new(&m, g).unwrap();
+        let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
+        let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
+        s.pick([lo[0], mid(1), mid(2)]);
+        s.hold = false;
+        s.pick([hi[0], mid(1), mid(2)]);
+        // a second case: 300 N on the end face; the first keeps its 100 N
+        s.add_case();
+        assert_eq!(s.view(m.state()).cases, ["Case 1", "Case 2"]);
+        assert_eq!(s.view(m.state()).active, 1);
+        assert_eq!(s.view(m.state()).loads, 0, "a new case has no loads yet");
+        assert!(s.run(m.state()).unwrap_err().starts_with("Case 2:"), "a case with nothing pushing is named");
+        s.pick([hi[0], mid(1), mid(2)]);
+        s.set_settings(Settings { force: 300.0, divisions: 40, ..s.settings() });
+        s.select_case(0);
+        assert_eq!(s.settings().force, 100.0, "each case keeps its own force");
+        s.run(m.state()).unwrap();
+        let t = Instant::now();
+        while !s.poll() {
+            assert!(t.elapsed().as_secs() < 120, "the solver finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let one = s.view(m.state()).result.unwrap();
+        assert_eq!(one.case, "Case 1");
+        assert!((one.max_mm - 0.2015).abs() < 0.01, "{}", one.max_mm);
+        assert_eq!(one.cases.len(), 2);
+        s.select_case(1);
+        let two = s.view(m.state()).result.unwrap();
+        assert_eq!(two.case, "Case 2");
+        assert!((two.max_mm / one.max_mm - 3.0).abs() < 1e-4, "three times the force: {} and {}", one.max_mm, two.max_mm);
+        assert!((two.key_mpa - two.max_mpa).abs() < 1e-9 && one.key_mpa == two.key_mpa, "the colours run to the worst case");
+        // the part shows the case chosen
+        let first = s.display(m.state()).unwrap().0.positions.clone();
+        s.select_case(0);
+        let second = s.display(m.state()).unwrap().0.positions.clone();
+        assert_ne!(first, second);
+        // a case made after the run has no result yet; removing one drops the results
+        s.add_case();
+        assert!(s.view(m.state()).result.is_none() && s.view(m.state()).solved == 2);
+        s.remove_case();
+        s.remove_case();
+        assert_eq!(s.view(m.state()).cases, ["Case 1"]);
+        assert!(s.view(m.state()).result.is_none(), "results for cases that are gone are dropped");
+        s.remove_case();
+        assert_eq!(s.view(m.state()).cases.len(), 1, "the last case stays");
+    }
+
+    #[test]
+    fn a_plate_group_is_worked_out_with_shell_elements() {
+        // a 100 x 20 x 2 mm plate as a group: held at one end, 100 N down on the other: delta = P L^3 / 3 E I + shear = 12.5 mm
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.02, 0.0]).unwrap();
+        m.push_pull(0, 0.002).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        let mut s = Stress::new(&m, g).unwrap();
+        assert!(s.view(m.state()).plate);
+        let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
+        let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
+        s.pick([lo[0], mid(1), mid(2)]);
+        s.hold = false;
+        s.pick([hi[0], mid(1), mid(2)]);
+        s.run(m.state()).unwrap();
+        let t = Instant::now();
+        while !s.poll() {
+            assert!(t.elapsed().as_secs() < 120, "the solver finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let v = s.view(m.state());
+        assert_eq!(v.error, None);
+        let r = v.result.unwrap();
+        assert!(r.shells);
+        assert!((r.max_mm - 12.5).abs() / 12.5 < 0.04, "tip {} mm", r.max_mm);
+        assert!(s.display(m.state()).is_some(), "the result is drawn on the plate");
     }
 
     #[test]
