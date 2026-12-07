@@ -85,12 +85,48 @@ pub fn open_scene(path: &Path) -> Result<daedalus_core::scene::Scene, IoError> {
 /// [`open_scene`], and the units the file says its lengths are shown in (a `.ddls` file of version 7 or later, or a DXF file's
 /// `$INSUNITS`; STEP's units come with `step::read`).
 pub fn open_scene_units(path: &Path) -> Result<(daedalus_core::scene::Scene, Option<daedalus_core::units::Units>), IoError> {
+    open_scene_units_up(path, UpAxis::Z)
+}
+
+/// Which way is up in a file that does not say (OBJ, STL). Daedalus is Z-up; a model made Y-up (most game and animation
+/// tools) lies on its back until it is turned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpAxis {
+    #[default]
+    Z,
+    Y,
+}
+
+impl UpAxis {
+    /// Whether this choice means anything for the file's ending: the formats that do not name an up axis themselves. DAE
+    /// names its own, STEP, DXF and Daedalus files are Z-up by their nature, and glTF is left as it is.
+    pub fn applies_to(path: &Path) -> bool {
+        matches!(extension(path).as_deref(), Some("obj" | "stl"))
+    }
+
+    /// Turns a model drawn with this axis up into Z-up: (x, y, z) -> (x, -z, y) for Y-up, a rotation (nothing is mirrored).
+    pub fn to_z_up(self, mesh: &mut Mesh) {
+        if self == UpAxis::Y {
+            for p in &mut mesh.positions {
+                *p = [p[0], -p[2], p[1]];
+            }
+        }
+    }
+}
+
+/// [`open_scene_units`] for a file whose ending says nothing of its up axis (see [`UpAxis::applies_to`]) drawn with `up` up.
+pub fn open_scene_units_up(path: &Path, up: UpAxis) -> Result<(daedalus_core::scene::Scene, Option<daedalus_core::units::Units>), IoError> {
     if let Some("ddls" | "daedalus") = extension(path).as_deref() {
         return native::read_scene_units(&std::fs::read(path)?);
     }
     if let Some("dxf") = extension(path).as_deref() {
         let r = dxf::read(&std::fs::read(path)?)?;
         return Ok((r.scene, r.units));
+    }
+    if up != UpAxis::Z && UpAxis::applies_to(path) {
+        let mut mesh = import_mesh(path)?;
+        up.to_z_up(&mut mesh);
+        return Ok((daedalus_core::scene::Scene::from_mesh(mesh), None));
     }
     Ok((open_scene_only(path)?, None))
 }
@@ -162,4 +198,26 @@ pub fn export_mesh(mesh: &Mesh, path: &Path) -> Result<(), IoError> {
         exporters.iter().find(|e| e.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
     std::fs::write(path, exporter.export(mesh)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn y_up_choice_turns_obj_and_stl_but_leaves_z_up_and_other_files_alone() {
+        let dir = std::env::temp_dir().join(format!("daedalus-upaxis-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = dir.join("m.obj");
+        std::fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 0 2 0\nf 1 2 3\n").unwrap();
+        let top = |up| {
+            let (s, _) = open_scene_units_up(&obj, up).unwrap();
+            s.root.mesh.positions[2]
+        };
+        assert_eq!(top(UpAxis::Z), [0.0, 2.0, 0.0]);
+        assert_eq!(top(UpAxis::Y), [0.0, 0.0, 2.0]);
+        assert!(UpAxis::applies_to(&obj) && UpAxis::applies_to(Path::new("A.STL")));
+        assert!(!UpAxis::applies_to(Path::new("a.dae")) && !UpAxis::applies_to(Path::new("a.step")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

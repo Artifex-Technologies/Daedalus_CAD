@@ -78,6 +78,7 @@ pub enum UiAction {
     Units(daedalus_core::units::Units),
     /// View > Toolbar: on the left side (true) or across the top.
     ToolbarLeft(bool),
+    ImportUp(daedalus_io::UpAxis),
     New,
     Open,
     Save,
@@ -246,6 +247,8 @@ pub struct UiView<'a> {
     pub tool: Tool,
     pub units: daedalus_core::units::Units,
     pub toolbar_left: bool,
+    /// Up axis for OBJ and STL files when they are opened.
+    pub import_up: daedalus_io::UpAxis,
     pub editable: bool,
     pub ortho: bool,
     pub can_undo: bool,
@@ -733,6 +736,15 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     actions.push(UiAction::Import);
                     ui.close_menu();
                 }
+                // OBJ and STL do not say which way is up; DAE does, and is turned by itself
+                ui.menu_button("Up axis for OBJ and STL", |ui| {
+                    for (label, up) in [("Z up", daedalus_io::UpAxis::Z), ("Y up (turned to Z up)", daedalus_io::UpAxis::Y)] {
+                        if ui.radio(v.import_up == up, label).clicked() {
+                            actions.push(UiAction::ImportUp(up));
+                            ui.close_menu();
+                        }
+                    }
+                });
                 if ui.button("Export…").clicked() {
                     actions.push(UiAction::Export);
                     ui.close_menu();

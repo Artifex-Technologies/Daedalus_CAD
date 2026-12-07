@@ -171,6 +171,8 @@ struct State {
     shown_title: String,
     /// View > Toolbar: down the left side instead of across the top (remembered in settings.conf).
     toolbar_left: bool,
+    /// Which way is up in an OBJ or STL file being opened (they do not say); kept between sessions.
+    import_up: daedalus_io::UpAxis,
     /// Sends events to the window (the file chooser's answer comes back this way).
     proxy: EventLoopProxy<AppEvent>,
     /// The desktop's file chooser is open; and the name and place it was asked with (for the built-in one, should there be no
@@ -318,6 +320,7 @@ impl State {
             shown_title: String::new(),
             // the Large Tool Set down the left side unless across the top was chosen
             toolbar_left: settings::load("toolbar").as_deref() != Some("top"),
+            import_up: if settings::load("import-up").as_deref() == Some("y") { daedalus_io::UpAxis::Y } else { daedalus_io::UpAxis::Z },
             label_edit: None,
             label_fresh: false,
             proxy,
@@ -527,7 +530,7 @@ impl State {
             }
             return;
         }
-        match daedalus_io::open_scene_units(path) {
+        match daedalus_io::open_scene_units_up(path, self.import_up) {
             Ok((m, units)) => {
                 // a .ddls file says the units it was saved in (version 7); an older one keeps the units shown
                 if let Some(u) = units {
@@ -2425,6 +2428,10 @@ impl State {
             UiAction::Inspect => self.inspect(),
             UiAction::Repair => self.repair(),
             UiAction::MergeCoplanar => self.merge_coplanar(),
+            UiAction::ImportUp(up) => {
+                self.import_up = up;
+                settings::save("import-up", if up == daedalus_io::UpAxis::Y { "y" } else { "z" });
+            }
             UiAction::ToolbarLeft(left) => {
                 self.toolbar_left = left;
                 settings::save("toolbar", if left { "left" } else { "top" });
@@ -2786,6 +2793,7 @@ impl State {
             tool: self.tools.tool,
             units: self.tools.units,
             toolbar_left: self.toolbar_left,
+            import_up: self.import_up,
             editable: self.readonly.is_none(),
             ortho: self.camera.ortho,
             can_undo: self.model.can_undo(),
