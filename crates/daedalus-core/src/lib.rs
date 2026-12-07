@@ -19,6 +19,7 @@ pub mod scene;
 pub mod section;
 pub mod sheetmetal;
 pub mod sketch;
+pub mod split;
 pub mod triangulate;
 pub mod trim;
 pub mod units;

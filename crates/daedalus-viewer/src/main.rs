@@ -138,9 +138,10 @@ struct State {
     /// are split again).
     parts: Option<((u64, u64), pieces::Parts)>,
     piece_cache: pieces::PieceCache,
-    /// The geometry being edited split into triangles, and its edges, as of the document, revision and read-only import they
-    /// were worked out for (none while a preview runs).
-    active: Option<Active>,
+    /// The geometry being edited split into triangles and edges, kept between edits (only the faces an edit changed are split
+    /// again), and the document, revision, read-only import and Hidden Geometry setting it was last split for.
+    open_split: daedalus_core::split::SplitCache,
+    split_key: Option<(u64, u64, bool, bool)>,
     /// `display`'s faces as triangles, and its edges to draw and snap to: worked out in refresh, not on every mouse move.
     tris: Tris,
     edges: Vec<(u32, u32)>,
@@ -306,7 +307,8 @@ impl State {
             faded_vertex: 0,
             parts: None,
             piece_cache: pieces::PieceCache::default(),
-            active: None,
+            open_split: daedalus_core::split::SplitCache::default(),
+            split_key: None,
             tris: Vec::new(),
             edges: Vec::new(),
             tools,
@@ -401,7 +403,8 @@ impl State {
         // the old document's pieces are of no more use (keeping them would be harmless, only memory)
         self.parts = None;
         self.piece_cache = pieces::PieceCache::default();
-        self.active = None;
+        self.open_split = daedalus_core::split::SplitCache::default();
+        self.split_key = None;
         self.readonly = readonly;
         self.doc += 1;
         self.path = path;
@@ -792,15 +795,17 @@ impl State {
         };
         self.active_faces = self.display.faces.len();
         self.active_vertices = self.display.positions.len() as u32;
-        // its triangles and edges: kept while the model is unchanged (a highlight or a hover does not split every face again)
-        let key = (self.doc, self.model.revision(), self.readonly.is_some());
-        (self.tris, self.edges) = match (&preview, &self.active) {
-            (None, Some((k, t, e))) if *k == key => (t.clone(), e.clone()),
-            _ => {
-                let (t, e) = (self.display.face_triangles_with(self.show_hidden), self.display.edges_to_draw(self.show_hidden));
-                self.active = if preview.is_none() { Some((key, t.clone(), e.clone())) } else { None };
-                (t, e)
+        // its triangles and edges: kept while the model is unchanged (a highlight or a hover does not split any face again), and
+        // after an edit only the faces it changed are split again
+        let key = (self.doc, self.model.revision(), self.readonly.is_some(), self.show_hidden);
+        (self.tris, self.edges) = if preview.is_some() {
+            (self.display.face_triangles_with(self.show_hidden), self.display.edges_to_draw(self.show_hidden))
+        } else {
+            if self.split_key != Some(key) {
+                self.open_split.update(&self.display, self.show_hidden);
+                self.split_key = Some(key);
             }
+            (self.open_split.tris().to_vec(), self.open_split.edges().to_vec())
         };
         self.owners.clear();
         let mut highlight = if preview.is_some() { Vec::new() } else { self.tools.highlight() };
@@ -2636,7 +2641,6 @@ impl State {
             }
             UiAction::HiddenGeometry => {
                 self.show_hidden = !self.show_hidden;
-                self.active = None;
                 self.refresh();
             }
             UiAction::FromContours => {
@@ -3608,9 +3612,6 @@ type Converting = (usize, Option<[f64; 3]>, Vec<[f64; 3]>);
 
 /// An Outliner row: depth, name, component, path of instance numbers from the top.
 type OutlineRow = (usize, String, bool, Vec<usize>);
-
-/// The geometry being edited: (document, revision, read-only import) it was worked out for, its triangles and its edges.
-type Active = ((u64, u64, bool), Tris, Vec<(u32, u32)>);
 
 /// A file's name for a message (the whole path would run into the Measurements box).
 /// Volume and surface area of a group or component placed with `xf`, as Entity Info shows them: only when its own faces are
