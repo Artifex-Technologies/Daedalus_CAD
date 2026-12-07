@@ -1,13 +1,18 @@
 use crate::{IoError, MeshExporter};
 use daedalus_core::Mesh;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
-/// glTF 2.0 in its binary form (`.glb`), write only: the faces as triangles with flat normals, one primitive per paint
-/// colour (as the material's `baseColorFactor`), the loose lines as a line primitive. glTF is Y-up and in metres; the model is
-/// Z-up, so every point and normal is turned a quarter about X on the way out (`x, y, z` becomes `x, z, -y`), which keeps
-/// the faces facing the same way. Textures are not written.
+/// glTF 2.0 in its binary form (`.glb`), write only: the faces as triangles, one primitive per paint colour (as the
+/// material's `baseColorFactor`), the loose lines as a line primitive. Normals are the face's own (flat), except along soft
+/// edges: at a vertex, faces joined by soft edges share one normal, the average of their face normals, so a soft-edged
+/// curve shades smooth while a hard edge stays sharp. glTF is Y-up and in metres; the model is Z-up, so every point and
+/// normal is turned a quarter about X on the way out (`x, y, z` becomes `x, z, -y`), which keeps the faces facing the
+/// same way. Textures are not written.
 pub struct Gltf;
+
+/// The same file as glTF's JSON form (`.gltf`): the binary buffer is embedded as a base64 data URI, nothing else is.
+pub struct GltfText;
 
 /// What a primitive holds: triangle corners with their normals, or line ends. Keyed by the paint colour (None: unpainted).
 #[derive(Default)]
@@ -59,28 +64,131 @@ fn pad(v: &mut Vec<u8>, with: u8) {
     }
 }
 
+/// Standard base64 with padding (a data URI's payload).
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            out.push(if k <= c.len() { A[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+fn cross(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+}
+
+fn unit(n: [f64; 3]) -> Option<[f64; 3]> {
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    (len > 0.0 && len.is_finite()).then(|| [n[0] / len, n[1] / len, n[2] / len])
+}
+
+fn find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+/// Normals by (face, vertex).
+type CornerNormals = HashMap<(usize, u32), [f64; 3]>;
+
+/// The normal each face corner is written with: its face's own, unless soft edges join the face to others at that vertex;
+/// then the average of the unit face normals of every face reached from it through soft edges at that vertex (not
+/// across a hard edge). Keyed by (face, vertex); faces with no area have no normal.
+fn corner_normals(mesh: &Mesh) -> (Vec<Option<[f64; 3]>>, CornerNormals) {
+    let face_normal: Vec<Option<[f64; 3]>> = (0..mesh.faces.len())
+        .map(|f| {
+            let mut sum = [0.0; 3];
+            for [a, b, c] in mesh.triangulate_face(f) {
+                let (p, q, r) = (mesh.positions[a as usize], mesh.positions[b as usize], mesh.positions[c as usize]);
+                let n = cross([q[0] - p[0], q[1] - p[1], q[2] - p[2]], [r[0] - p[0], r[1] - p[1], r[2] - p[2]]);
+                (0..3).for_each(|k| sum[k] += n[k]);
+            }
+            unit(sum)
+        })
+        .collect();
+    let soft: HashSet<(u32, u32)> = mesh.seams.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
+    // every (face, vertex) corner gets a node; the two faces on a soft edge are joined at both of its ends
+    let mut node: HashMap<(usize, u32), usize> = HashMap::new();
+    for (f, a, _) in mesh.face_edges() {
+        let k = node.len();
+        node.entry((f, a)).or_insert(k);
+    }
+    let mut parent: Vec<usize> = (0..node.len()).collect();
+    let mut on_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (f, a, b) in mesh.face_edges() {
+        let key = (a.min(b), a.max(b));
+        if soft.contains(&key) && a != b {
+            on_edge.entry(key).or_default().push(f);
+        }
+    }
+    for (&(a, b), faces) in &on_edge {
+        for pair in faces.windows(2) {
+            for v in [a, b] {
+                let (x, y) = (find(&mut parent, node[&(pair[0], v)]), find(&mut parent, node[&(pair[1], v)]));
+                parent[x] = y;
+            }
+        }
+    }
+    let mut sums: HashMap<usize, [f64; 3]> = HashMap::new();
+    for (&(f, _), &i) in &node {
+        if let Some(n) = face_normal[f] {
+            let root = find(&mut parent, i);
+            let s = sums.entry(root).or_default();
+            (0..3).for_each(|k| s[k] += n[k]);
+        }
+    }
+    let mut out = HashMap::new();
+    for (&(f, v), &i) in &node {
+        let root = find(&mut parent, i);
+        if let Some(n) = sums.get(&root).copied().and_then(unit).or(face_normal[f]) {
+            out.insert((f, v), n);
+        }
+    }
+    (face_normal, out)
+}
+
 impl MeshExporter for Gltf {
     fn extensions(&self) -> &'static [&'static str] {
         &["glb"]
     }
 
     fn export(&self, mesh: &Mesh) -> Result<Vec<u8>, IoError> {
+        build(mesh, false)
+    }
+}
+
+impl MeshExporter for GltfText {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["gltf"]
+    }
+
+    fn export(&self, mesh: &Mesh) -> Result<Vec<u8>, IoError> {
+        build(mesh, true)
+    }
+}
+
+/// The file: binary (`.glb`) or, with `text`, the JSON form with the buffer as a data URI.
+fn build(mesh: &Mesh, text: bool) -> Result<Vec<u8>, IoError> {
+    {
         let at = |i: u32| mesh.positions[i as usize];
         let mut tris: BTreeMap<Option<[u8; 3]>, Prim> = BTreeMap::new();
-        for f in 0..mesh.faces.len() {
+        let (face_normal, corner) = corner_normals(mesh);
+        for (f, own) in face_normal.iter().enumerate() {
+            let Some(own) = *own else {
+                continue; // no area: nothing to draw, no direction to give
+            };
             let prim = tris.entry(mesh.color_of(f).map(|p| p.rgb)).or_default();
-            for [a, b, c] in mesh.triangulate_face(f) {
-                let (p, q, r) = (at(a), at(b), at(c));
-                let (u, v) = ([q[0] - p[0], q[1] - p[1], q[2] - p[2]], [r[0] - p[0], r[1] - p[1], r[2] - p[2]]);
-                let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-                if !(len > 0.0 && len.is_finite()) {
-                    continue; // no area: nothing to draw, no direction to give
-                }
-                let n = y_up([n[0] / len, n[1] / len, n[2] / len]).map(|c| c as f32);
-                for corner in [p, q, r] {
-                    prim.pos.push(y_up(corner).map(|c| c as f32));
-                    prim.nrm.push(n);
+            for tri in mesh.triangulate_face(f) {
+                for v in tri {
+                    let n = corner.get(&(f, v)).copied().unwrap_or(own);
+                    prim.pos.push(y_up(at(v)).map(|c| c as f32));
+                    prim.nrm.push(y_up(n).map(|c| c as f32));
                 }
             }
         }
@@ -140,13 +248,17 @@ impl MeshExporter for Gltf {
         if !materials.is_empty() {
             let _ = write!(json, "\"materials\":[{}],", materials.join(","));
         }
+        let uri = if text { format!(",\"uri\":\"data:application/octet-stream;base64,{}\"", base64(&bin)) } else { String::new() };
         let _ = write!(
             json,
-            "\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
+            "\"buffers\":[{{\"byteLength\":{}{uri}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
             bin.len(),
             views.join(","),
             accessors.join(",")
         );
+        if text {
+            return Ok(json.into_bytes());
+        }
 
         let mut json = json.into_bytes();
         pad(&mut json, b' ');
@@ -171,6 +283,7 @@ impl MeshExporter for Gltf {
 mod tests {
     use super::*;
     use daedalus_core::Paint;
+    use std::path::Path;
 
     /// A tiny reader for what this writer makes: the chunks, and the numbers after a key in the JSON.
     struct Glb {
@@ -296,6 +409,92 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(left_out.unwrap().is_empty(), "a triangle loses nothing");
         read(&bytes.unwrap());
+    }
+
+    /// Two faces meeting at a right angle along the edge (1,0,0)-(1,1,0), sharing those two vertices, and a third on A's
+    /// edge (0,0,0)-(1,0,0), joined to A by a hard edge: A faces +Z, B +X, C -Y.
+    fn corner_model(soft: bool) -> Mesh {
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2, 3]);
+        m.add_face(vec![1, 2, 4, 5]);
+        m.add_face(vec![0, 1, 5, 6]);
+        if soft {
+            m.seams.push([1, 2]);
+        }
+        m
+    }
+
+    #[test]
+    fn soft_edges_smooth_the_normals_along_them_and_hard_edges_stay_sharp() {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let g = read(&Gltf.export(&corner_model(true)).unwrap());
+        // up is +Y here: A faces (0,1,0), B (1,0,0), C (0,0,1) in the file's axes
+        let (a, b, c) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let close = |x: [f32; 3], y: [f32; 3]| (0..3).all(|k| (x[k] - y[k]).abs() < 1e-5);
+        let (pos, nrm) = (g.vec3s(0), g.vec3s(1));
+        let mut smooth = 0;
+        for (p, n) in pos.iter().zip(&nrm) {
+            let on_soft_edge = *p == [1.0, 0.0, 0.0] || *p == [1.0, 0.0, -1.0];
+            if on_soft_edge && (close(*n, [h, h, 0.0])) {
+                smooth += 1;
+            }
+            // nothing is ever a blend with the hard-joined face C unless it is C's own
+            assert!(close(*n, a) || close(*n, b) || close(*n, c) || close(*n, [h, h, 0.0]), "{p:?} has {n:?}");
+        }
+        // A and B each have two corners on the soft edge (a quad is two triangles; the shared corners repeat)
+        assert!(smooth >= 4, "the soft edge's corners share the average normal, got {smooth}");
+        // the corner A shares only with C by a hard edge is flat: (0,0,0) is A's and C's, never blended
+        let at_origin: Vec<_> = (0..pos.len()).filter(|&i| pos[i] == [0.0; 3]).map(|i| nrm[i]).collect();
+        assert!(at_origin.iter().all(|n| close(*n, a) || close(*n, c)));
+        // a unit-length normal everywhere
+        assert!(nrm.iter().all(|n| (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] - 1.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn without_soft_edges_every_normal_is_the_face_s_own() {
+        let g = read(&Gltf.export(&corner_model(false)).unwrap());
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(g.vec3s(1).iter().all(|n| [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]].contains(n) && *n != [h, h, 0.0]));
+    }
+
+    #[test]
+    fn base64_matches_the_standard_vectors() {
+        for (raw, enc) in
+            [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
+        {
+            assert_eq!(base64(raw.as_bytes()), enc);
+        }
+    }
+
+    #[test]
+    fn the_text_form_holds_the_same_json_with_the_buffer_as_a_data_uri() {
+        let mut m = corner_model(true);
+        m.set_color(0, Some(Paint::from([255, 128, 0])));
+        let (a, b) = (m.add_vertex([5.0, 5.0, 5.0]), m.add_vertex([6.0, 5.0, 5.0]));
+        m.lines.push([a, b]);
+        let glb = read(&Gltf.export(&m).unwrap());
+        let text = String::from_utf8(GltfText.export(&m).unwrap()).unwrap();
+        let uri = format!("\"uri\":\"data:application/octet-stream;base64,{}\"", base64(&glb.bin));
+        assert!(text.contains(&uri), "the buffer is embedded");
+        assert_eq!(text.replace(&format!(",{uri}"), ""), glb.json, "nothing else differs");
+        assert_eq!(text.matches("\"buffers\"").count(), 1);
+        assert!(!text.contains("images") && !text.contains("textures"), "embeds nothing else");
+        assert!(text.is_ascii() && text.starts_with('{'));
+    }
+
+    #[test]
+    fn save_writes_a_gltf_by_its_ending() {
+        let m = corner_model(true);
+        let path = std::env::temp_dir().join(format!("daedalus-gltf-test-{}.gltf", std::process::id()));
+        let left_out = crate::save_scene_with(&daedalus_core::scene::Scene::from_mesh(m), &path, &crate::SaveOptions::default());
+        let bytes = std::fs::read(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(left_out.unwrap().iter().all(|l| !l.contains("soft edge")), "soft edges are kept as smooth shading");
+        assert!(String::from_utf8(bytes.unwrap()).unwrap().contains("base64,"));
+        assert_eq!(crate::formats::Format::of(Path::new("a.GLTF")), Some(crate::formats::Format::Gltf));
     }
 
     #[test]
