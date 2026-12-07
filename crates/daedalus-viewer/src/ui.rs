@@ -1046,7 +1046,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
             ui.menu_button("Tools", |ui| {
                 tool_items(ui, v, &[Tool::Select, Tool::Eraser], &mut actions);
                 ui.separator();
-                tool_items(ui, v, &[Tool::Move, Tool::Rotate, Tool::Scale, Tool::PushPull, Tool::Offset, Tool::FollowMe], &mut actions);
+                tool_items(ui, v, &[Tool::Move, Tool::Rotate, Tool::Scale, Tool::PushPull, Tool::Offset, Tool::FollowMe, Tool::Chamfer, Tool::Fillet], &mut actions);
                 ui.separator();
                 tool_items(ui, v, &[Tool::TapeMeasure, Tool::Protractor, Tool::Dimensions, Tool::Text, Tool::Axes, Tool::Text3D], &mut actions);
                 ui.menu_button("Sandbox", |ui| {
@@ -1407,6 +1407,8 @@ fn toolbar_groups() -> [Vec<Slot>; 4] {
             t(Tool::FollowMe),
             t(Tool::Scale),
             t(Tool::Offset),
+            t(Tool::Chamfer),
+            t(Tool::Fillet),
             t(Tool::TapeMeasure),
             t(Tool::Dimensions),
             t(Tool::Protractor),

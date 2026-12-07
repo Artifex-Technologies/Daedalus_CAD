@@ -75,10 +75,13 @@ pub enum Tool {
     /// Stress Test: click a solid group or component, then the faces that hold it and the faces that are pushed (the Stress
     /// Test panel says which a click marks).
     Stress,
+    /// Chamfer and Fillet: click the edges of a solid (a click again lets one go), then type the distance or radius.
+    Chamfer,
+    Fillet,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 50] = [
+    pub const ALL: [Tool; 52] = [
         Tool::Select,
         Tool::Line,
         Tool::Rectangle,
@@ -129,6 +132,8 @@ impl Tool {
         Tool::Fold,
         Tool::Hole,
         Tool::Stress,
+        Tool::Chamfer,
+        Tool::Fillet,
     ];
 
     pub fn label(self) -> &'static str {
@@ -183,6 +188,8 @@ impl Tool {
             Tool::Fold => "Fold or Jog",
             Tool::Hole => "Hole or Cut-out",
             Tool::Stress => "Stress Test",
+            Tool::Chamfer => "Chamfer",
+            Tool::Fillet => "Fillet",
         }
     }
 
@@ -238,7 +245,9 @@ impl Tool {
             | Tool::SheetConvert
             | Tool::Fold
             | Tool::Hole
-            | Tool::Stress => None,
+            | Tool::Stress
+            | Tool::Chamfer
+            | Tool::Fillet => None,
         }
     }
 
@@ -553,6 +562,8 @@ pub struct Tools {
     /// Sandbox: From Scratch's grid spacing and Smoove's radius (metres; typed before the first click).
     pub grid_spacing: f64,
     pub smoove_radius: f64,
+    /// Fillet: segments in the rounded strip's arc (type a number followed by s).
+    pub fillet_segments: usize,
     /// Text just placed (its number in the notes): the viewer opens it for typing.
     pub edit_label: Option<usize>,
     op: Op,
@@ -582,6 +593,7 @@ impl Default for Tools {
             solid_first: None,
             grid_spacing: 1.0,
             smoove_radius: 3.0,
+            fillet_segments: daedalus_core::fillet::FILLET_SEGMENTS,
             op: Op::Idle,
             last_push: None,
         }
@@ -1435,6 +1447,25 @@ impl Tools {
                 // typed: in or out as the mouse is
                 self.offset(model, face, &ring, normal, d.abs() * if shown < 0.0 { -1.0 } else { 1.0 })?
             }
+            // Fillet: a number followed by s sets the arc's segments
+            (Entry::Sides(n), Op::Idle) if self.tool == Tool::Fillet => {
+                if n as usize > daedalus_core::fillet::MAX_SEGMENTS {
+                    return Err(format!("a fillet takes at most {} segments", daedalus_core::fillet::MAX_SEGMENTS));
+                }
+                self.fillet_segments = n as usize;
+            }
+            // Chamfer and Fillet: the distance or radius, applied to the selected edges
+            (Entry::Value(d), Op::Idle) if matches!(self.tool, Tool::Chamfer | Tool::Fillet) => {
+                if self.edges.is_empty() {
+                    return Err("click the edges to round first".into());
+                }
+                let edges = self.edges.clone();
+                match self.tool {
+                    Tool::Chamfer => model.chamfer(&edges, d),
+                    _ => model.fillet(&edges, d, self.fillet_segments),
+                }?;
+                self.model_changed();
+            }
             // Sandbox: typed before the first click, From Scratch's grid spacing and Smoove's radius; during Smoove, its height
             (Entry::Value(d), Op::Idle) if self.tool == Tool::SandboxScratch => {
                 if d <= 0.0 {
@@ -1841,6 +1872,8 @@ impl Tools {
             (Tool::SheetConvert, _) => "Click a face of a solid group (it stays put), then each edge that becomes a bend; then Convert in the Sheet Metal panel.",
             (Tool::Hole, _) => "Click a flat face of a sheet-metal part, bent or not: a hole or cut-out centred there (shape and size: Sheet Metal panel, 3D tab).",
             (Tool::Fold, _) => "Click two points on a face of a sheet-metal part: the line to fold along (the side away from the larger part moves). Fold or jog, angle and step: Sheet Metal panel, 3D tab.",
+            (Tool::Chamfer, _) => "Click the edges of a solid to cut (click one again to let it go; Select picks edges too), then type the distance across the faces and press Enter. Edges that share a corner: one at a time.",
+            (Tool::Fillet, _) => "Click the edges of a solid to round (click one again to let it go), then type the radius and press Enter. A number followed by s sets the arc's segments. Edges that share a corner: one at a time.",
             (Tool::Stress, _) => "Click a solid group or component to test, then the faces that hold it (supports) and the faces that are pushed (loads); then Run in the Stress Test panel.",
             (t, _) if t.solid().is_some() && self.solid_first.is_none() => match t {
                 Tool::SolidSubtract => "Click the solid to take away (it goes), then the solid to take it from.",
@@ -1921,6 +1954,8 @@ impl Tools {
                 Tool::Polygon => ("Sides", self.polygon_sides.to_string()),
                 Tool::Pie | Tool::Arc | Tool::TwoPointArc | Tool::ThreePointArc => ("Segments", self.arc_segments.to_string()),
                 Tool::PushPull => ("Distance", self.last_push.map(|(_, d)| fmt(d, self.units)).unwrap_or_default()),
+                Tool::Chamfer => ("Distance", String::new()),
+                Tool::Fillet => ("Radius", String::new()),
                 _ => ("Measurements", String::new()),
             },
         }
@@ -3122,5 +3157,40 @@ mod tests {
         assert_eq!(lock.map(|l| l.1), Some(0));
         m.undo();
         assert!(m.notes().axes.is_default(), "placing the axes is undone like an edit");
+    }
+
+    #[test]
+    fn typing_a_distance_chamfers_or_fillets_the_picked_edges() {
+        let mut m = Model::new();
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(f, 1.0).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let at = |p: [f64; 3]| mesh.positions.iter().position(|&q| q == p).unwrap() as u32;
+        let edge = [at([1.0, 0.0, 0.0]), at([1.0, 0.0, 1.0])];
+        let mut t = Tools::default();
+        t.set_tool(Tool::Chamfer);
+        assert!(t.type_entry(&mut m, "0.2").unwrap_err().contains("click the edges"));
+        t.select_edge(edge, true, true);
+        t.type_entry(&mut m, "0.2").unwrap();
+        assert!((m.mesh().signed_volume() - 0.98).abs() < 1e-12);
+        assert!(t.edges.is_empty(), "the selection goes with the change");
+        assert!(m.undo());
+        t.set_tool(Tool::Fillet);
+        t.type_entry(&mut m, "12s").unwrap();
+        assert_eq!(t.fillet_segments, 12);
+        assert!(t.type_entry(&mut m, "99s").is_err());
+        t.select_edge(edge, true, true);
+        t.type_entry(&mut m, "0.2").unwrap();
+        assert_eq!(m.mesh().face_count(), 6 + 12);
+        // too large: refused by name, the model and the picked edges stay as they were
+        assert!(m.undo());
+        t.select_edge(edge, true, true);
+        let err = t.type_entry(&mut m, "3").unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert_eq!(t.edges.len(), 1);
+        assert_eq!(m.mesh().face_count(), 6);
+        // the same edge clicked again lets go
+        t.select_edge(edge, true, true);
+        assert!(t.edges.is_empty());
     }
 }

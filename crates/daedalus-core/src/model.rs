@@ -1756,6 +1756,32 @@ impl Model {
         Ok(made)
     }
 
+    /// Chamfer: the `edges` (vertex pairs of the open context) cut flat, `distance` in from the edge across each face, as one
+    /// undo step. Fails, changing nothing, with the reason when an edge cannot be cut (see [`crate::fillet::round_edges`]).
+    pub fn chamfer(&mut self, edges: &[[u32; 2]], distance: f64) -> Result<(), String> {
+        self.round_edges(edges, distance, crate::fillet::Round::Chamfer)
+    }
+
+    /// Fillet: the `edges` rounded with `radius`, the arc in `segments` segments (see [`crate::fillet::FILLET_SEGMENTS`]), the
+    /// edges across the strip soft; one undo step. Fails, changing nothing, with the reason when an edge cannot be rounded.
+    pub fn fillet(&mut self, edges: &[[u32; 2]], radius: f64, segments: usize) -> Result<(), String> {
+        self.round_edges(edges, radius, crate::fillet::Round::Fillet { segments })
+    }
+
+    fn round_edges(&mut self, edges: &[[u32; 2]], size: f64, kind: crate::fillet::Round) -> Result<(), String> {
+        let before = self.mesh.to_mesh();
+        let after = crate::fillet::round_edges(&before, edges, size, kind)?;
+        let tol = before.tolerance();
+        if crate::inspect::inspect(&before, tol).is_solid() && !crate::inspect::inspect(&after, tol).is_solid() {
+            return Err("That would not leave a valid solid (the cut runs into other faces).".into());
+        }
+        self.edit(|m| {
+            *m = HalfEdgeMesh::from_mesh(&after)?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
     /// Offset outward: a ring face round face `face`, its outline `outline` (the face's outline moved outward, same way
     /// round) and its hole the face's own outline, so the two share those edges. One undo step; returns the ring's index.
     /// Fails when the face's edges already border other faces (the ring would make them shared three ways).
@@ -3422,5 +3448,29 @@ mod tests {
         assert_eq!(m.pages()[0].name, "One", "and the rename");
         assert!(m.undo());
         assert_eq!(m.pages()[0].camera, view(0.0), "and the update");
+    }
+
+    #[test]
+    fn chamfer_and_fillet_are_one_undo_step_and_a_refusal_changes_nothing() {
+        let mut m = Model::new();
+        let f = m.add_rectangle([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(f, 1.0).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let at = |p: [f64; 3]| mesh.positions.iter().position(|&q| q == p).unwrap() as u32;
+        let e = [at([1.0, 0.0, 0.0]), at([1.0, 0.0, 1.0])];
+        let (faces, revision) = (m.mesh().face_count(), m.revision());
+        let err = m.chamfer(&[e], 2.0).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert_eq!((m.mesh().face_count(), m.revision()), (faces, revision));
+        m.chamfer(&[e], 0.2).unwrap();
+        assert!((m.mesh().signed_volume() - 0.98).abs() < 1e-12);
+        assert!(m.undo());
+        assert_eq!(m.mesh().face_count(), faces);
+        assert!((m.mesh().signed_volume() - 1.0).abs() < 1e-12);
+        m.fillet(&[e], 0.2, 8).unwrap();
+        assert_eq!(m.mesh().face_count(), faces + 8);
+        assert!(m.mesh().is_closed());
+        assert!(m.undo());
+        assert_eq!(m.mesh().face_count(), faces);
     }
 }

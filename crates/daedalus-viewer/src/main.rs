@@ -1807,6 +1807,21 @@ impl State {
                 return;
             }
         }
+        // Chamfer and Fillet: the edge under the mouse goes into the selection (or out again); the distance is typed
+        if matches!(self.tools.tool, Tool::Chamfer | Tool::Fillet) {
+            if self.readonly.is_some() {
+                return;
+            }
+            match self.edge_at() {
+                Some(e) => {
+                    self.tools.select_edge(e, true, true);
+                    self.message = None;
+                }
+                None => self.message = Some(format!("{}: click an edge of a solid.", self.tools.tool.label())),
+            }
+            self.refresh();
+            return;
+        }
         // Flip Edge: the edge under the mouse turned the other way
         if self.tools.tool == Tool::FlipEdge {
             if self.readonly.is_some() {
