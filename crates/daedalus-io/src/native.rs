@@ -14,6 +14,8 @@
 //! c 2 200 80 40    face 2 painted red, green, blue (version 2)
 //! i 0 1 0 0 2  0 1 0 0  0 0 1 0     an instance of definition 0: three rows of its transform (version 3); "hidden" after the
 //!                                   twelve numbers when it is hidden (version 8)
+//! fid 2 4071                        face 2's identity, which stays with the face through edits (version 12; a file without
+//!                                   them gets new ones on opening)
 //! hf 2                              face 2 is hidden (version 8)
 //! he 0 1                            the edge or loose line between vertices 0 and 1 is hidden (version 8)
 //! layer "Walls" [off]               the top of the file: a layer after Layer0, and "off" when it is switched off (version 11);
@@ -56,8 +58,8 @@ use daedalus_core::{Mesh, Paint};
 
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
 /// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`); 11 layers and saved
-/// scenes (`layer`, `lf`, `le`, `page`).
-pub const VERSION: u32 = 11;
+/// scenes (`layer`, `lf`, `le`, `page`); 12 the faces' identities (`fid`).
+pub const VERSION: u32 = 12;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -237,6 +239,15 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                     return Err(IoError::Parse(format!("line {n}: face {f} is not defined above")));
                 }
                 mesh.set_hidden(f as usize, true);
+            }
+            "fid" if version >= 12 => {
+                let bad = || IoError::Parse(format!("line {n}: a face's identity is a face number and a number"));
+                let [f, id] = rest else { return Err(bad()) };
+                let (f, id): (usize, u64) = (f.parse().map_err(|_| bad())?, id.parse().map_err(|_| bad())?);
+                if f >= mesh.faces.len() || id == 0 {
+                    return Err(IoError::Parse(format!("line {n}: face {f} is not defined above, or its identity is 0")));
+                }
+                mesh.set_face_id(f, id);
             }
             "he" if version >= 8 => {
                 let idx = indices(rest, "a hidden edge lists two vertex numbers", n)?;
@@ -452,6 +463,19 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
             d.ctx.mesh.join_seamed_faces();
         }
     }
+    // an identity used twice in one mesh (a file edited by hand) stays with the first face; the later faces get new ones
+    for c in std::iter::once(&mut scene.root).chain(scene.defs.iter_mut().map(|d| &mut d.ctx)) {
+        let mut seen = std::collections::HashSet::new();
+        for id in c.mesh.face_ids.iter_mut().filter(|id| **id != 0) {
+            if !seen.insert(*id) {
+                *id = 0;
+            }
+        }
+        while c.mesh.face_ids.last() == Some(&0) {
+            c.mesh.face_ids.pop();
+        }
+        daedalus_core::mesh::reserve_face_ids(seen.into_iter().max().unwrap_or(0));
+    }
     // every layer named is there
     let layers = scene.layers.len();
     let on = |l: u16| (l as usize) < layers;
@@ -509,6 +533,9 @@ fn write_mesh(s: &mut String, mesh: &Mesh, layers: usize) {
             }
             s.push('\n');
         }
+    }
+    for (f, &id) in mesh.face_ids.iter().enumerate().filter(|(_, &id)| id != 0) {
+        s.push_str(&format!("fid {f} {id}\n"));
     }
     for [a, b] in &mesh.lines {
         s.push_str(&format!("l {a} {b}\n"));
@@ -576,7 +603,11 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     let hidden = std::iter::once(&scene.root)
         .chain(scene.defs.iter().map(|d| &d.ctx))
         .any(|c| c.mesh.has_hide_flags() || c.instances.iter().any(|i| i.hidden));
-    let version = if scene.has_layers() || !scene.pages.is_empty() {
+    let identities =
+        std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| c.mesh.face_ids.iter().any(|&id| id != 0));
+    let version = if identities {
+        12
+    } else if scene.has_layers() || !scene.pages.is_empty() {
         11
     } else if !scene.notes.screen_texts.is_empty() {
         10
@@ -798,9 +829,72 @@ mod tests {
     }
 
     #[test]
+    fn face_identities_are_saved_as_version_12_and_come_back() {
+        let mut s = Scene::default();
+        let m = &mut s.root.mesh;
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2, 3]);
+        m.add_face(vec![3, 2, 1, 0]);
+        m.set_face_id(0, 4_000_000_001);
+        m.set_face_id(1, 7);
+        let bytes = write_scene(&s);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with("daedalus 12\n"), "{text}");
+        assert!(text.contains("fid 0 4000000001\n") && text.contains("fid 1 7\n"));
+        let back = read_scene(&bytes).unwrap();
+        assert_eq!(back.root.mesh.face_ids, vec![4_000_000_001, 7]);
+        // and a model opened from it never gives a new face one of those numbers
+        let h = daedalus_core::HalfEdgeMesh::from_mesh(&back.root.mesh).unwrap();
+        let fresh = daedalus_core::HalfEdgeMesh::from_mesh(&Mesh {
+            positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            faces: vec![vec![0, 1, 2]],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(h.face_ids(), &[4_000_000_001, 7]);
+        assert!(fresh.face_id(0) > 4_000_000_001);
+        // the definitions keep theirs too
+        let mut g = Scene::default();
+        g.defs.push(Definition {
+            name: "Group#1".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: s.root.mesh.clone(), instances: Vec::new() },
+        });
+        g.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        let again = read_scene(&write_scene(&g)).unwrap();
+        assert_eq!(again.defs[0].ctx.mesh.face_ids, vec![4_000_000_001, 7]);
+    }
+
+    #[test]
+    fn a_file_without_identities_is_written_as_before_and_opens_with_new_ones() {
+        let old = "daedalus 4\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n";
+        let s = read_scene(old.as_bytes()).unwrap();
+        assert!(s.root.mesh.face_ids.is_empty());
+        assert!(String::from_utf8(write_scene(&s)).unwrap().starts_with("daedalus 1\n"), "nothing to keep: the oldest version");
+        let h = daedalus_core::HalfEdgeMesh::from_mesh(&s.root.mesh).unwrap();
+        assert_ne!(h.face_id(0), 0, "a face has one once it is being edited");
+    }
+
+    #[test]
+    fn an_identity_used_twice_stays_with_the_first_face_and_a_bad_one_is_refused() {
+        let twice = "daedalus 12\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nf 2 1 0\nfid 0 9\nfid 1 9\n";
+        assert_eq!(read_scene(twice.as_bytes()).unwrap().root.mesh.face_ids, vec![9]);
+        let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
+        assert!(e("daedalus 12\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nfid 1 9\n").contains("face 1 is not defined"));
+        assert!(e("daedalus 12\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nfid 0 0\n").contains("identity is 0"));
+        assert!(e("daedalus 11\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nfid 0 5\n").contains("unknown entry"), "identities need version 12");
+    }
+
+    #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 12\n").contains("newer Daedalus"), "{}", e("daedalus 12\n"));
+        assert!(e("daedalus 13\n").contains("newer Daedalus"), "{}", e("daedalus 13\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));

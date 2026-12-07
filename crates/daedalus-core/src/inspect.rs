@@ -356,12 +356,15 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     };
     let mut faces: Vec<Vec<u32>> = Vec::new();
     let mut holes: Vec<Vec<Vec<u32>>> = Vec::new();
+    // the identity of each face kept (faces repair adds have none yet)
+    let mut ids: Vec<crate::FaceId> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         let ring = weld(f);
         if ring.len() < 3 || area(&mesh.positions, &ring) < tol * tol {
             s.removed_degenerate_faces += 1;
         } else {
             faces.push(ring);
+            ids.push(mesh.face_id(fi));
             holes.push(mesh.holes_of(fi).iter().map(weld).filter(|h| h.len() >= 3).collect());
         }
     }
@@ -381,9 +384,11 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     faces.retain(|_| *keep.next().expect("one each"));
     let mut keep = fresh.iter();
     holes.retain(|_| *keep.next().expect("one each"));
+    let mut keep = fresh.iter();
+    ids.retain(|_| *keep.next().expect("one each"));
 
     // 3b. Faces that make an edge non-manifold go, the likeliest strays first.
-    s.removed_non_manifold_faces = drop_non_manifold(&mut faces, &mut holes);
+    s.removed_non_manifold_faces = drop_non_manifold(&mut faces, &mut holes, &mut ids);
 
     // 3c. Lines that are not an edge of any face go (a line along a face edge stays).
     let drawn: HashSet<(u32, u32)> =
@@ -421,7 +426,8 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
         }
     }
 
-    // repair renumbers and drops faces, so colours are not carried (it is for imported meshes, which have none)
+    // repair renumbers and drops faces, so colours are not carried (it is for imported meshes, which have none); the faces
+    // that stay keep their identities
     let mut out = Mesh {
         positions,
         faces,
@@ -434,7 +440,11 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
         edge_layers: Vec::new(),
         layers_off: Vec::new(),
         holes: Vec::new(),
+        face_ids: ids,
     };
+    while out.face_ids.last() == Some(&0) {
+        out.face_ids.pop();
+    }
     for (i, h) in holes.into_iter().enumerate() {
         out.set_holes(i, h);
     }
@@ -489,7 +499,7 @@ fn make_consistent(faces: &mut [Vec<u32>]) -> usize {
 
 /// Takes out faces until no edge has more than two. A face is taken by how many non-manifold edges it has, then how many open
 /// edges (a fin hangs by one edge and is open elsewhere), then the later it was added.
-fn drop_non_manifold(faces: &mut Vec<Vec<u32>>, holes: &mut Vec<Vec<Vec<u32>>>) -> usize {
+fn drop_non_manifold(faces: &mut Vec<Vec<u32>>, holes: &mut Vec<Vec<Vec<u32>>>, ids: &mut Vec<crate::FaceId>) -> usize {
     let adj = edge_faces(faces);
     let mut count: HashMap<(u32, u32), usize> = adj.iter().map(|(&e, f)| (e, f.len())).collect();
     let mut bad: BTreeSet<(u32, u32)> = count.iter().filter(|&(_, &n)| n > 2).map(|(&e, _)| e).collect();
@@ -518,6 +528,8 @@ fn drop_non_manifold(faces: &mut Vec<Vec<u32>>, holes: &mut Vec<Vec<Vec<u32>>>) 
     faces.retain(|_| *keep.next().expect("one each"));
     let mut keep = alive.iter();
     holes.retain(|_| *keep.next().expect("one each"));
+    let mut keep = alive.iter();
+    ids.retain(|_| *keep.next().expect("one each"));
     removed
 }
 

@@ -166,7 +166,9 @@ fn read_part(model: &Model, i: usize) -> Result<(String, Mesh, Part, Option<f64>
     let inst = *model.instances().get(i).ok_or("that is not a group or component here")?;
     let def = model.definition(inst.def).ok_or("that group has no definition")?;
     let (inside, _) = model.parts();
-    let mesh = inside.into_iter().find(|(j, _)| *j == i).map(|(_, m)| m).ok_or("that group is not here")?;
+    let mut mesh = inside.into_iter().find(|(j, _)| *j == i).map(|(_, m)| m).ok_or("that group is not here")?;
+    // the faces' identities, so picks can follow their faces through an edit
+    mesh.face_ids = model.part_face_ids(i);
     let closed = HalfEdgeMesh::from_mesh(&mesh).map(|h| h.is_closed()).unwrap_or(false);
     if !closed || mesh.faces.is_empty() {
         return Err(format!(
@@ -274,10 +276,14 @@ impl Stress {
         (self.material, self.divisions) = (s.material, s.divisions);
     }
 
-    /// Takes over the load cases' forces and the material of a test of the same part read before an edit: its face picks may
-    /// not fit any more, so they are left behind.
+    /// Takes over the load cases' forces and the material of a test of the same part read before an edit, and its face picks:
+    /// a face that is still in the part (by its identity, wherever its number went) stays a support or a load.
     pub fn keep_settings(&mut self, old: &Stress) {
-        self.cases = old.cases.iter().map(|c| CaseSetup { loads: vec![], ..c.clone() }).collect();
+        let at: std::collections::HashMap<daedalus_core::FaceId, usize> =
+            self.mesh.face_ids.iter().enumerate().filter(|(_, &id)| id != 0).map(|(i, &id)| (id, i)).collect();
+        let carry = |picks: &[usize]| -> Vec<usize> { picks.iter().filter_map(|&f| at.get(&old.mesh.face_id(f)).copied()).collect() };
+        self.supports = carry(&old.supports);
+        self.cases = old.cases.iter().map(|c| CaseSetup { loads: carry(&c.loads), ..c.clone() }).collect();
         self.active = old.active;
         (self.material, self.divisions) = (old.material, old.divisions);
     }
@@ -1029,6 +1035,31 @@ mod tests {
         }
         // the saved text is the same again when it is written again
         assert_eq!(back.to_text(), s.to_text());
+    }
+
+    #[test]
+    fn a_part_read_again_after_an_edit_keeps_the_picks_of_the_faces_that_are_still_there() {
+        let (mut m, g) = bar(0.1);
+        let mut s = Stress::new(&m, g).unwrap();
+        let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
+        let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
+        s.pick([lo[0], mid(1), mid(2)]);
+        s.hold = false;
+        s.pick([hi[0], mid(1), mid(2)]);
+        let (fixed, pushed) = (s.supports[0], s.cases[0].loads[0]);
+        let ids = (s.mesh.face_id(fixed), s.mesh.face_id(pushed));
+        assert!(ids.0 != 0 && ids.1 != 0 && ids.0 != ids.1, "the part's faces have identities");
+        // the group is opened, the load end pulled out by 1 cm (every other face keeps its number or moves), and closed again
+        m.open(g).unwrap();
+        let end = (0..m.mesh().face_count()).find(|&f| m.mesh().face_id(f) == ids.1).expect("the end face");
+        m.push_pull(end, 0.01).unwrap();
+        m.close();
+        let mut again = Stress::new(&m, g).unwrap();
+        assert_eq!(again.supports.len() + again.cases[0].loads.len(), 0);
+        again.keep_settings(&s);
+        assert_eq!((again.supports.len(), again.cases[0].loads.len()), (1, 1));
+        assert_eq!(again.mesh.face_id(again.supports[0]), ids.0, "the face that holds the part is the same face");
+        assert_eq!(again.mesh.face_id(again.cases[0].loads[0]), ids.1, "and so is the one that is pushed");
     }
 
     #[test]

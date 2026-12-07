@@ -97,7 +97,8 @@ pub(crate) fn coplanar(mesh: &Mesh, a: usize, b: usize, tol: f64) -> bool {
     dot(na, nb) > 1.0 - 1e-6 && in_plane
 }
 
-/// Merges coplanar neighbours. `tol` is the distance (model units) within which two planes count as one. Returns the merged mesh
+/// Merges coplanar neighbours. A merged face keeps the identity ([`crate::FaceId`]) of the first face joined into it (the one
+/// with the lowest index). `tol` is the distance (model units) within which two planes count as one. Returns the merged mesh
 /// and, for every face of `mesh`, the index of the face it became part of.
 pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
     let planes: Vec<Option<(V3, f64)>> = mesh.faces.iter().map(|f| plane(mesh, f)).collect();
@@ -133,6 +134,7 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
     let mut colors: Vec<Option<crate::Paint>> = vec![];
     let mut hidden: Vec<bool> = vec![];
     let mut layers: Vec<u16> = vec![];
+    let mut ids: Vec<crate::FaceId> = vec![];
     let mut map = vec![0usize; mesh.faces.len()];
     for members in groups.values() {
         // faces of different colours, or of which one is hidden and one not, stay apart
@@ -154,6 +156,8 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
                 colors.push(mesh.color_of(members[0]));
                 hidden.push(mesh.hide_flag(members[0]));
                 layers.push(mesh.layer_of(members[0]));
+                // the joined face is the first of the faces joined (the lowest index), and keeps its identity
+                ids.push(mesh.face_id(members[0]));
             }
             None => {
                 for &i in members {
@@ -163,6 +167,7 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
                     colors.push(mesh.color_of(i));
                     hidden.push(mesh.hide_flag(i));
                     layers.push(mesh.layer_of(i));
+                    ids.push(mesh.face_id(i));
                 }
             }
         }
@@ -229,6 +234,10 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
     out.face_layers = layers;
     while out.face_layers.last() == Some(&0) {
         out.face_layers.pop();
+    }
+    out.face_ids = ids;
+    while out.face_ids.last() == Some(&0) {
+        out.face_ids.pop();
     }
     out.layers_off = mesh.layers_off.clone();
     out.edge_layers = mesh
@@ -323,5 +332,43 @@ mod tests {
         fold.add_face(vec![0, 1, 2, 3]);
         fold.add_face(vec![3, 2, 4, 5]);
         assert_eq!(merge_coplanar(&fold, 1e-5).0.faces.len(), 2);
+    }
+
+    #[test]
+    fn a_merged_face_keeps_the_identity_of_the_first_face_joined() {
+        let mut h = HalfEdgeMesh::default();
+        h.add_polygon(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]).unwrap();
+        h.add_polygon(&[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [1.0, 1.0, 0.0]]).unwrap();
+        h.add_polygon(&[[5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [6.0, 1.0, 0.0], [5.0, 1.0, 0.0]]).unwrap();
+        let (a, b, c) = (h.face_id(0), h.face_id(1), h.face_id(2));
+        let (m, map) = merge_coplanar(&h.to_mesh(), 1e-9);
+        // the two touching squares were separate faces with their own corners: weld them first
+        assert_eq!(m.faces.len(), 3, "unwelded squares do not merge");
+        assert_eq!(m.face_ids, vec![a, b, c], "and each keeps its own identity");
+        assert_eq!(map.len(), 3);
+        // a welded pair
+        let mut w = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [2.0, 1.0, 0.0]] {
+            w.add_vertex(p);
+        }
+        w.add_face(vec![0, 1, 4, 3]);
+        w.add_face(vec![1, 2, 5, 4]);
+        w.set_face_id(0, 70);
+        w.set_face_id(1, 71);
+        let (m, map) = merge_coplanar(&w, 1e-9);
+        assert_eq!(m.faces.len(), 1);
+        assert_eq!(m.face_ids, vec![70], "the first one's");
+        assert_eq!(map, vec![0, 0]);
+        // the same with the order the other way round: the lower index still wins
+        w.set_face_id(0, 71);
+        w.set_face_id(1, 70);
+        assert_eq!(merge_coplanar(&w, 1e-9).0.face_ids, vec![71]);
+        // faces after a merged pair keep theirs
+        w.add_vertex([5.0, 0.0, 1.0]);
+        w.add_vertex([6.0, 0.0, 1.0]);
+        w.add_vertex([5.0, 1.0, 1.0]);
+        w.add_face(vec![6, 7, 8]);
+        w.set_face_id(2, 99);
+        assert_eq!(merge_coplanar(&w, 1e-9).0.face_ids, vec![71, 99]);
     }
 }

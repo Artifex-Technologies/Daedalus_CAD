@@ -15,6 +15,23 @@ impl From<[u8; 3]> for Paint {
     }
 }
 
+/// A face's identity: it stays the same through every edit that keeps the face (Push/Pull, merging coplanar neighbours,
+/// repair, collapse, fillet, erasing other faces), while its index moves. 0 means none yet; [`HalfEdgeMesh::from_mesh`]
+/// gives such faces new ones. Numbers are never given out twice in a session, so a new face never takes a gone face's.
+pub type FaceId = u64;
+
+static NEXT_FACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A new face identity, one nobody has had.
+pub fn fresh_face_id() -> FaceId {
+    NEXT_FACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the counter that identities up to `max` are in use (a model that was just read), so none is given out twice.
+pub fn reserve_face_ids(max: FaceId) {
+    NEXT_FACE_ID.fetch_max(max.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Indexed polygon mesh. Faces may have any number of vertices (>= 3).
 ///
 /// This is the interchange representation used by importers/exporters.
@@ -45,6 +62,9 @@ pub struct Mesh {
     /// The openings in each face (a wall's window): loops of vertices wound the other way round from the face's outline, in
     /// the face's plane and inside it. May be shorter than `faces`: the rest have none.
     pub holes: Vec<Vec<Vec<u32>>>,
+    /// The identity of each face (see [`FaceId`]); the operations that remove or reorder faces keep it in step. May be shorter
+    /// than `faces`: the rest have none yet (0).
+    pub face_ids: Vec<FaceId>,
 }
 
 impl Mesh {
@@ -60,6 +80,25 @@ impl Mesh {
     pub fn add_face(&mut self, indices: Vec<u32>) {
         debug_assert!(indices.len() >= 3);
         self.faces.push(indices);
+    }
+
+    /// The identity of face `f` (0: none yet).
+    pub fn face_id(&self, f: usize) -> FaceId {
+        self.face_ids.get(f).copied().unwrap_or(0)
+    }
+
+    /// Gives face `f` the identity `id`.
+    pub fn set_face_id(&mut self, f: usize, id: FaceId) {
+        if self.face_ids.len() <= f {
+            if id == 0 {
+                return;
+            }
+            self.face_ids.resize(f + 1, 0);
+        }
+        self.face_ids[f] = id;
+        while self.face_ids.last() == Some(&0) {
+            self.face_ids.pop();
+        }
     }
 
     /// The colour face `f` is painted, if any.
@@ -242,6 +281,9 @@ impl Mesh {
         if f < self.colors.len() {
             self.colors.remove(f);
         }
+        if f < self.face_ids.len() {
+            self.face_ids.remove(f);
+        }
         if f < self.hidden.len() {
             self.hidden.remove(f);
         }
@@ -404,7 +446,7 @@ impl Mesh {
         m
     }
 
-    /// Adds `other`'s vertices, faces, lines, seams and colours after this mesh's own (nothing is joined).
+    /// Adds `other`'s vertices, faces, lines, seams and colours after this mesh's own (nothing is joined). The faces added have no identity yet.
     pub fn append(&mut self, other: &Mesh) {
         let base = self.positions.len() as u32;
         let faces_before = self.faces.len();
@@ -611,6 +653,7 @@ impl Mesh {
             side.set_color(n, self.color_of(i));
             side.set_hidden(n, self.hide_flag(i));
             side.set_layer(n, self.layer_of(i));
+            side.set_face_id(n, self.face_id(i));
             side.set_holes(n, self.holes_of(i).to_vec());
         }
         for m in [&mut rest, &mut part] {

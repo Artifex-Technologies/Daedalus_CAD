@@ -562,6 +562,20 @@ impl Scene {
         (inside.iter().map(|(i, pieces)| (*i, joined(pieces))).collect(), joined(&outside))
     }
 
+    /// The identity of each face of a part made of `pieces`, in the order [`Scene::parts`] puts the faces in (0 for a face
+    /// that has none, or that a copy of its component already placed: an identity is only given once).
+    pub fn part_face_ids(pieces: &[Piece]) -> Vec<crate::FaceId> {
+        let mut seen = std::collections::HashSet::new();
+        pieces
+            .iter()
+            .flat_map(|p| {
+                let placed = p.placed();
+                (0..placed.faces.len()).map(|f| placed.face_id(f)).collect::<Vec<_>>()
+            })
+            .map(|id| if id != 0 && seen.insert(id) { id } else { 0 })
+            .collect()
+    }
+
     /// [`Scene::parts`] piece by piece: each part is its pieces' [`Piece::placed`] meshes one after the other, in this order.
     /// A drawing kept piece by piece only has to redo the pieces whose geometry or place changed.
     pub fn part_pieces(&self, path: &[usize]) -> (Vec<(usize, Vec<Piece<'_>>)>, Vec<Piece<'_>>) {

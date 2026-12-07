@@ -86,7 +86,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - Every kernel or format feature gets a unit test. Solids are verified with **signed volume and Euler
   characteristic**; flat patterns are cross-checked against bend deduction by hand-computed numbers.
 - Edits are atomic undo steps; a failed edit must leave the model unchanged (`Model::edit`).
-- Face indices are **not stable** across push/pull or repair (a known limitation).
+- Face indices are not stable (every edit that removes or adds faces renumbers them); a face's identity is (`FaceId`, `HalfEdgeMesh::face_id`). It stays with the face through Push/Pull (the pushed face keeps it on its far side; new walls and the base left behind get new ones), merging coplanar faces (the merged face keeps the first joined face's), repair, collapse, fillet and erasing other faces; a split gives the new half a new one. `face_index` and `face_indices` find a face again by identity: use them where a face is tracked across an edit (the selection, Stress Test picks, `Model::settle_layers`). Numbers are never given out twice in a session (a global counter, kept ahead of what a file holds).
 - Importers/exporters stay behind the traits. Formats with licence or SDK constraints (DWG, SKP, FBX) go in
   optional, feature-gated modules.
 - Keep K-factor, bend radius and other fabricator values as inputs, never constants.
@@ -96,7 +96,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   dialog (`formats::save_target`); new models default to STEP. `.skp`/`.dskp`, and STEP files read only in part, are saved
   beside themselves as STEP. A lossy save names what was left out and offers a full `.ddls` copy.
 - `.ddls` is versioned: a model with soft edges must be written as version 4 or later (versions 2 and 3 join faces across
-  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); a file
+  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); a file
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
