@@ -2,7 +2,7 @@
 //! code lives here: the viewer resolves the mouse into a [`Cursor`] (ray plus
 //! snapped hit) and the tools turn clicks and typed values into model edits.
 
-use daedalus_core::scene::{Axes, Dimension, Label, Section, Xform};
+use daedalus_core::scene::{Axes, Dimension, Label, ScreenText, Section, Xform};
 use daedalus_core::sketch::{self, Plane, DEFAULT_ARC_SEGMENTS, DEFAULT_CIRCLE_SEGMENTS};
 use daedalus_core::units::{self, Units};
 use daedalus_core::{HalfEdgeMesh, Model};
@@ -576,6 +576,8 @@ pub struct Tools {
     pub fillet_segments: usize,
     /// Text just placed (its number in the notes): the viewer opens it for typing.
     pub edit_label: Option<usize>,
+    /// Screen text just placed (its number in the notes): the viewer opens it for typing.
+    pub edit_screen_text: Option<usize>,
     op: Op,
     /// Last push/pull (original face, distance), so a value typed right after
     /// it re-does it at that distance, as in SketchUp.
@@ -600,6 +602,7 @@ impl Default for Tools {
             hover_instance: None,
             axes: Axes::default(),
             edit_label: None,
+            edit_screen_text: None,
             solid_first: None,
             grid_spacing: 1.0,
             smoove_radius: 3.0,
@@ -1086,6 +1089,21 @@ impl Tools {
     }
 
     /// Left click. Returns a status message for errors the user should see.
+    /// Whether a click here would make screen text: the Text tool, at its first click, in empty space (nothing of the model
+    /// under the mouse, only the ground or the sky), as SketchUp's Text tool does.
+    pub fn makes_screen_text(&self, c: &Cursor) -> bool {
+        self.tool == Tool::Text
+            && matches!(self.op, Op::Idle)
+            && c.hit.is_none_or(|h| h.face.is_none() && h.instance.is_none() && h.line.is_none() && h.snap == Snap::Ground)
+    }
+
+    /// Screen text at (`x`, `y`), fractions of the view's width and height from the top left: it goes into the notes and the
+    /// viewer opens it for typing.
+    pub fn add_screen_text(&mut self, model: &mut Model, x: f64, y: f64) {
+        model.edit_notes(|n| n.screen_texts.push(ScreenText { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0), text: "Enter text".into() }));
+        self.edit_screen_text = Some(model.notes().screen_texts.len() - 1);
+    }
+
     pub fn click(&mut self, model: &mut Model, c: &Cursor) -> Result<(), String> {
         self.hover(c);
         let marker = self.marker(c);
@@ -1861,7 +1879,9 @@ impl Tools {
             (Tool::Protractor, Op::Protract { start: None, .. }) => "Pick a point to measure the angle from.",
             (Tool::Protractor, _) => "Turn to the angle and click, or type degrees. Leaves a guide line.",
             (Tool::ZoomWindow, _) => "Drag a rectangle around what to zoom in on.",
-            (Tool::Text, Op::Idle) => "Click what the text points at (a face shows its area, a corner its position), or empty space.",
+            (Tool::Text, Op::Idle) => {
+                "Click what the text points at (a face shows its area, a corner its position), or empty space for text fixed to the view."
+            }
             (Tool::Text, _) => "Click where the text goes. Then type the words and press Enter.",
             (Tool::Axes, Op::Idle) => "Pick the new origin of the drawing axes. Tools > Reset Axes puts them back.",
             (Tool::Axes, Op::Axes { red: None, .. }) => "Pick the direction of the red axis.",
@@ -3112,6 +3132,30 @@ mod tests {
         t.click(&mut m, &ground_hit([2.0, 0.0, 0.0], Snap::Endpoint)).unwrap();
         t.click(&mut m, &ground_hit([3.0, 0.0, 0.0], Snap::Ground)).unwrap();
         assert_eq!(m.notes().labels[1].text, "(2 m, 0 m, 0 m)");
+    }
+
+    #[test]
+    fn text_in_empty_space_is_screen_text_tied_to_nothing_in_the_model() {
+        let (mut m, top) = box_model();
+        let (mut t, _) = with(Tool::Text);
+        let sky = Cursor { origin: [0.0; 3], dir: [0.0, 0.0, 1.0], hit: None };
+        let ground = ground_hit([4.0, 4.0, 0.0], Snap::Ground);
+        assert!(t.makes_screen_text(&sky) && t.makes_screen_text(&ground), "the sky and the bare ground are empty space");
+        assert!(!t.makes_screen_text(&top), "a face is something to point at");
+        assert!(!t.makes_screen_text(&ground_hit([2.0, 0.0, 0.0], Snap::Endpoint)), "so is a corner");
+        let before = m.flatten();
+        t.add_screen_text(&mut m, 0.25, 1.5);
+        let n = m.notes();
+        assert!(n.labels.is_empty(), "no leader text, no model point");
+        assert_eq!((n.screen_texts[0].x, n.screen_texts[0].y, n.screen_texts[0].text.as_str()), (0.25, 1.0, "Enter text"));
+        assert_eq!(t.edit_screen_text, Some(0), "the viewer opens it for typing");
+        assert_eq!(m.flatten(), before, "it is no geometry");
+        // another tool's click in empty space makes none
+        let (other, _) = with(Tool::Line);
+        assert!(!other.makes_screen_text(&sky));
+        // and a Text click already under way (the second, placing the words) does not
+        t.click(&mut m, &top).unwrap();
+        assert!(!t.makes_screen_text(&sky));
     }
 
     #[test]

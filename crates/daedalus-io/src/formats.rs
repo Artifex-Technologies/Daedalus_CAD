@@ -131,6 +131,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
         (n.guides.len(), "guide", "guides"),
         (n.dims.len(), "dimension", "dimensions"),
         (n.labels.len(), "text note", "text notes"),
+        (n.screen_texts.len(), "screen text", "screen texts"),
         (n.sections.len(), "section plane", "section planes"),
     ] {
         if k > 0 {
@@ -304,6 +305,12 @@ mod tests {
         );
         assert!(left_out(Format::Obj, &s).iter().all(|l| !l.contains("triangles")), "OBJ keeps a square a square");
         assert_eq!(left_out(Format::Step, &s), vec!["1 guide".to_string()], "STEP keeps the rest");
+        // screen text is a note of a .ddls: no other format holds it
+        s.notes.screen_texts.push(daedalus_core::scene::ScreenText { x: 0.5, y: 0.5, text: "T".into() });
+        assert!(left_out(Format::Obj, &s).contains(&"1 screen text".to_string()));
+        assert!(left_out(Format::Step, &s).contains(&"1 screen text".to_string()));
+        assert!(left_out(Format::Native, &s).is_empty());
+        s.notes.screen_texts.clear();
         // a Stress Test study lives in a .ddls only
         s.notes.stress = Some("stress 1".into());
         let study = "the Stress Test study and its results".to_string();
