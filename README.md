@@ -62,6 +62,10 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   segments, 8 to start), recognised as an arc on the end faces, with soft edges across it so it shades smooth. Convex edges lose
   material, concave edges gain it. Edges that share a corner are done one at a time; a size too large for the faces is
   refused with the reason.
+- Trim and Extend (Tools menu and toolbar), on loose lines: Trim takes the stretch of a line between the crossings either side
+  of your click away (back to the line's end where nothing crosses that side); Extend lengthens the end of a line nearest your
+  click to the first line or edge it would meet, and closes the face that completes. A line drawn in two goes counts as one;
+  both are one undo step, and say why when there is nothing to trim back to or nothing ahead.
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type. 3D Text: type the words, height and depth, then click a face

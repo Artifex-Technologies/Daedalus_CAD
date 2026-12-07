@@ -263,6 +263,20 @@ impl Draw {
                 self.line(&[(0.9, 0.45), (0.9, 0.9), (0.1, 0.9)]);
                 self.line_with(&self.arc(0.55, 0.45, 0.35, 90.0, 0.0), Stroke::new(1.5_f32, self.accent));
             }
+            Icon::Tool(Tool::Trim) => {
+                // a line crossed by another, the stretch past the crossing dashed away, a pair of scissor-like cut marks in orange
+                self.line(&[(0.1, 0.7), (0.5, 0.7)]);
+                self.dashed((0.5, 0.7), (0.9, 0.7));
+                self.line(&[(0.5, 0.15), (0.5, 0.9)]);
+                self.line_with(&[(0.7, 0.55), (0.82, 0.85)], Stroke::new(1.5_f32, self.accent));
+            }
+            Icon::Tool(Tool::Extend) => {
+                // a short line running on (arrow, orange) to a wall
+                self.line(&[(0.1, 0.5), (0.45, 0.5)]);
+                self.line_with(&[(0.5, 0.5), (0.74, 0.5)], Stroke::new(1.5_f32, self.accent));
+                self.head(0.74, 0.5, 1.0, 0.0, 0.12, self.accent);
+                self.line(&[(0.9, 0.15), (0.9, 0.85)]);
+            }
             Icon::Tool(Tool::PaintBucket) => {
                 self.closed(&[(0.16, 0.42), (0.56, 0.22), (0.78, 0.66), (0.38, 0.86)]);
                 self.line(&self.arc(0.36, 0.32, 0.2, 60.0, 200.0));
