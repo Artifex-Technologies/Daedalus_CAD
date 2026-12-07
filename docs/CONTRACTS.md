@@ -14,7 +14,7 @@ Used by: Labyrinth OS's `daedalus-cad-git` recipe (and through it Agora's catalo
 
 ### The native file (`.ddls`)
 
-Plain text, versioned (version 6 holds sheet-metal parts), keeps everything; `.daedalus`, its earlier name, still opens.
+Plain text, versioned (version 6 holds sheet-metal parts, version 9 a Stress Test study with its results), keeps everything; `.daedalus`, its earlier name, still opens.
 A newer Daedalus reads every older version. Written and read by `crates/daedalus-io/src/native.rs`.
 Used by: Daedalus itself; nothing else reads it yet.
 
