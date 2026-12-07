@@ -191,6 +191,12 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
             std::fs::write(path, written.text)?;
             Ok(written.left_out)
         }
+        Some(Format::Dxf) => {
+            let lost = formats::left_out(Format::Dxf, scene);
+            let names: Vec<String> = scene.layers.iter().map(|l| l.name.clone()).collect();
+            std::fs::write(path, dxf::write(&scene.flatten(), &names))?;
+            Ok(lost)
+        }
         Some(f) => {
             let lost = formats::left_out(f, scene);
             export_mesh(&scene.flatten(), path)?;

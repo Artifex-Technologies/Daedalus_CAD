@@ -1,6 +1,6 @@
 use crate::weld::Welder;
 use crate::{IoError, MeshExporter, MeshImporter};
-use daedalus_core::scene::{Context, Definition, Instance, Scene, Xform};
+use daedalus_core::scene::{Context, Definition, Instance, Layer, Scene, Xform};
 use daedalus_core::units::Units;
 use daedalus_core::Mesh;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -9,7 +9,8 @@ use std::fmt::Write;
 /// DXF, ASCII or binary. Reads `3DFACE`, polyface meshes, `LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (2D and 3D,
 /// with bulges), and `BLOCK`s placed by `INSERT` (with scale and rotation) as components; the `$INSUNITS` header gives the
 /// units. Arcs and circles are drawn as straight segments, which `daedalus_core::curve` takes for one arc or circle again.
-/// Every other entity is named in [`Read::skipped`]. Writes `3DFACE` entities.
+/// Every entity goes on the layer it names (the scene's layers; `0` is Layer0), and an `INSERT` too. Every other entity is
+/// named in [`Read::skipped`]. Writes `3DFACE` entities, each on its face's layer (see [`write`]).
 pub struct Dxf;
 
 /// What [`read`] makes of a DXF file.
@@ -19,7 +20,7 @@ pub struct Read {
     pub units: Option<Units>,
     /// What is in the file but was not read, with how many ("3 SPLINE"); empty when all was.
     pub skipped: Vec<String>,
-    /// What was passed over on the way ("layers": Daedalus has none yet).
+    /// What was noted on the way; none now (layers are kept as layers).
     pub notes: Vec<String>,
 }
 
@@ -293,12 +294,27 @@ struct Builder<'a> {
     built: HashMap<String, Option<usize>>,
     defs: Vec<Definition>,
     skipped: BTreeMap<String, usize>,
-    layers: BTreeSet<String>,
+    /// The layers met besides "0", in the order met: layer `i + 1` of the scene.
+    layers: Vec<String>,
 }
 
 impl<'a> Builder<'a> {
     fn skip(&mut self, what: String) {
         *self.skipped.entry(what).or_default() += 1;
+    }
+
+    /// The scene's layer for the layer an entity names (group code 8): "0" (or none) is Layer0, any other name a layer of its
+    /// own, made when first met. DXF takes the case of layer names as no difference.
+    fn layer_of(&mut self, e: &Ent) -> u16 {
+        let Some(name) = e.s(8).map(str::trim).filter(|n| !n.is_empty() && *n != "0") else { return 0 };
+        if let Some(i) = self.layers.iter().position(|l| l.eq_ignore_ascii_case(name)) {
+            return (i + 1) as u16;
+        }
+        if self.layers.len() >= u16::MAX as usize - 1 {
+            return 0;
+        }
+        self.layers.push(name.to_string());
+        self.layers.len() as u16
     }
 
     fn context(&mut self, ents: &[Ent]) -> Context {
@@ -326,9 +342,8 @@ impl<'a> Builder<'a> {
                 self.skip(format!("{} in paper space", e.name));
                 continue;
             }
-            if let Some(l) = e.s(8).filter(|l| *l != "0") {
-                self.layers.insert(l.to_string());
-            }
+            let layer = self.layer_of(e);
+            let (faces_before, lines_before) = (mesh.faces.len(), mesh.lines.len());
             match e.name.as_str() {
                 "3DFACE" => face(&mut mesh, &mut w, e),
                 "LINE" => {
@@ -401,11 +416,12 @@ impl<'a> Builder<'a> {
                 }
                 "INSERT" => {
                     if let Some(inst) = self.insert(e) {
-                        instances.push(inst);
+                        instances.push(Instance { layer, ..inst });
                     }
                 }
                 other => self.skip(other.to_string()),
             }
+            put_on_layer(&mut mesh, faces_before, lines_before, layer);
         }
         Context { mesh, instances }
     }
@@ -458,6 +474,28 @@ impl<'a> Builder<'a> {
             ocs.world([r[0] + ins[0], r[1] + ins[1], r[2] + ins[2]])
         });
         Some(Instance { def, xf: to, hidden: false, layer: 0 })
+    }
+}
+
+/// Puts what an entity just added (the faces after `faces`, the lines after `lines`) on `layer`, with the edges of those faces
+/// that no earlier entity put on a layer.
+fn put_on_layer(mesh: &mut Mesh, faces: usize, lines: usize, layer: u16) {
+    if layer == 0 {
+        return;
+    }
+    for f in faces..mesh.faces.len() {
+        mesh.set_layer(f, layer);
+        let ring = mesh.faces[f].clone();
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            if mesh.edge_layer(a, b) == 0 {
+                mesh.set_edge_layer(a, b, layer);
+            }
+        }
+    }
+    for i in lines..mesh.lines.len() {
+        let [a, b] = mesh.lines[i];
+        mesh.set_edge_layer(a, b, layer);
     }
 }
 
@@ -544,10 +582,10 @@ fn scale_context(c: &mut Context, k: f64) {
 pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     let pairs = if bytes.starts_with(BINARY_SENTINEL) { binary_pairs(bytes)? } else { ascii_pairs(bytes) };
     let file = sections(pairs);
-    let mut b =
-        Builder { blocks: &file.blocks, built: HashMap::new(), defs: Vec::new(), skipped: BTreeMap::new(), layers: BTreeSet::new() };
+    let mut b = Builder { blocks: &file.blocks, built: HashMap::new(), defs: Vec::new(), skipped: BTreeMap::new(), layers: Vec::new() };
     let root = b.context(&file.model);
     let mut scene = Scene { root, defs: b.defs, ..Scene::default() };
+    scene.layers.extend(b.layers.iter().map(|name| Layer { name: name.clone(), visible: true }));
     let skipped: Vec<String> = b.skipped.iter().map(|(n, k)| format!("{k} {n}")).collect();
     let empty = scene.root.mesh.faces.is_empty() && scene.root.mesh.lines.is_empty() && scene.root.instances.is_empty();
     if empty {
@@ -561,12 +599,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
             scale_context(&mut d.ctx, k);
         }
     }
-    let mut notes = Vec::new();
-    if !b.layers.is_empty() {
-        let names: Vec<&str> = b.layers.iter().map(String::as_str).collect();
-        notes.push(format!("layers ({}): Daedalus has none yet, so everything is drawn together", names.join(", ")));
-    }
-    Ok(Read { scene, units: shown_units(file.insunits), skipped, notes })
+    Ok(Read { scene, units: shown_units(file.insunits), skipped, notes: Vec::new() })
 }
 
 impl MeshImporter for Dxf {
@@ -585,18 +618,56 @@ impl MeshExporter for Dxf {
     }
 
     fn export(&self, mesh: &Mesh) -> Result<Vec<u8>, IoError> {
-        let mut s = String::from("0\nSECTION\n2\nENTITIES\n");
-        for t in mesh.triangles() {
+        Ok(write(mesh, &[]).into_bytes())
+    }
+}
+
+/// A layer's name as a DXF file can hold it: not empty, and none of the characters DXF forbids in one.
+fn layer_name(name: &str) -> String {
+    let clean: String = name.chars().map(|c| if c.is_control() || "<>/\\\":;?*|=`".contains(c) { '_' } else { c }).collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        "_".into()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Writes `mesh` as `3DFACE`s, each on its face's layer. `names` are the scene's layers by number (`Scene::layers`): layer 0 is
+/// always "0", and a layer without a name here is written as `Layer<number>`. A layer table is written when a layer besides
+/// "0" is used, so other programs know its name.
+pub fn write(mesh: &Mesh, names: &[String]) -> String {
+    let name_of = |l: u16| match (l, names.get(l as usize)) {
+        (0, _) => "0".to_string(),
+        (_, Some(n)) => layer_name(n),
+        (_, None) => format!("Layer{l}"),
+    };
+    let mut s = String::new();
+    let used: BTreeSet<u16> = (0..mesh.faces.len()).map(|f| mesh.layer_of(f)).collect();
+    if used.iter().any(|&l| l != 0) {
+        let mut table: Vec<String> = std::iter::once("0".to_string()).chain(used.iter().map(|&l| name_of(l))).collect();
+        table.sort_by_key(|n| n.to_lowercase());
+        table.dedup_by_key(|n| n.to_lowercase());
+        let _ = write!(s, "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n{}\n", table.len());
+        for n in &table {
+            let _ = write!(s, "0\nLAYER\n2\n{n}\n70\n0\n62\n7\n6\nCONTINUOUS\n");
+        }
+        s.push_str("0\nENDTAB\n0\nENDSEC\n");
+    }
+    s.push_str("0\nSECTION\n2\nENTITIES\n");
+    for f in 0..mesh.faces.len() {
+        let layer = name_of(mesh.layer_of(f));
+        for t in mesh.triangulate_face(f) {
             let p: Vec<[f64; 3]> = t.iter().map(|&i| mesh.positions[i as usize]).collect();
-            s.push_str("0\n3DFACE\n8\n0\n");
+            let _ = write!(s, "0\n3DFACE\n8\n{layer}\n");
             // The fourth corner repeats the third, which DXF uses to mean a triangle.
             for (k, pt) in [p[0], p[1], p[2], p[2]].iter().enumerate() {
                 let _ = write!(s, "{}\n{}\n{}\n{}\n{}\n{}\n", 10 + k, pt[0], 20 + k, pt[1], 30 + k, pt[2]);
             }
         }
-        s.push_str("0\nENDSEC\n0\nEOF\n");
-        Ok(s.into_bytes())
     }
+    s.push_str("0\nENDSEC\n0\nEOF\n");
+    s
 }
 
 #[cfg(test)]
@@ -745,13 +816,87 @@ mod tests {
         assert_eq!((end(&none), none.units), (10.0, None));
     }
 
+    /// DAE-22: each entity stays on the layer it names, as a layer of the model, and a DXF written from the model names them.
+    #[test]
+    fn each_entity_is_kept_on_its_own_layer() {
+        let tri = |layer: &str, x: i32| {
+            format!(
+                "0\n3DFACE\n8\n{layer}\n10\n{x}\n20\n0\n30\n0\n11\n{}\n21\n0\n31\n0\n12\n{x}\n22\n1\n32\n0\n13\n{x}\n23\n1\n33\n0\n",
+                x + 1
+            )
+        };
+        let line = |layer: &str, y: i32| format!("0\nLINE\n8\n{layer}\n10\n0\n20\n{y}\n30\n5\n11\n3\n21\n{y}\n31\n5\n");
+        let blk = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n0\nLINE\n8\nInner\n11\n1\n0\nENDBLK\n0\nENDSEC\n";
+        let ents = format!(
+            "{}{}{}{}{}0\nINSERT\n8\nFurniture\n2\nB\n10\n50\n",
+            tri("0", 0),
+            tri("Walls", 10),
+            tri("walls", 20), // the same layer: DXF takes case as no difference
+            line("Doors", 7),
+            line("0", 9)
+        );
+        let r = read(format!("{}{}", blk, entities(&ents)).as_bytes()).unwrap();
+        let names: Vec<&str> = r.scene.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Layer0", "Walls", "Doors", "Furniture", "Inner"],
+            "Layer0, then layers in the order met (the block's own last)"
+        );
+        assert!(r.scene.layers.iter().all(|l| l.visible));
+        let m = &r.scene.root.mesh;
+        assert_eq!((0..3).map(|f| m.layer_of(f)).collect::<Vec<_>>(), [0, 1, 1]);
+        // a face's edges go with it; a loose line carries its layer, and Layer0's line none
+        let on = |l: u16| m.edge_layers.iter().filter(|(_, e)| *e == l).count();
+        assert_eq!(on(1), 6, "two triangles: three edges each");
+        let doors = m.lines.iter().find(|&&[a, _]| m.positions[a as usize][1] == 7.0).unwrap();
+        assert_eq!(m.edge_layer(doors[0], doors[1]), 2);
+        let plain = m.lines.iter().find(|&&[a, _]| m.positions[a as usize][1] == 9.0).unwrap();
+        assert_eq!(m.edge_layer(plain[0], plain[1]), 0);
+        // an INSERT is on its own layer, and the block's contents on theirs
+        assert_eq!(r.scene.root.instances[0].layer, 3);
+        let inner = &r.scene.defs[0].ctx.mesh;
+        assert_eq!(inner.edge_layer(inner.lines[0][0], inner.lines[0][1]), 4);
+        // the layer being off hides what is on it, the way Hide does
+        let mut s = r.scene.clone();
+        s.layers[1].visible = false;
+        s.sync_layers();
+        assert_eq!(s.flatten().faces.len(), 1, "only the face on Layer0 is left");
+        // writing it back: each 3DFACE on its layer, with a layer table (and the layers a mesh alone lacks the names of)
+        let text = write(&r.scene.flatten(), &names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert!(text.contains("2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n2\n0\nLAYER\n2\n0\n") && text.contains("\nLAYER\n2\nWalls\n"), "{text}");
+        let again = read(text.as_bytes()).unwrap();
+        let (back, flat) = (&again.scene.root.mesh, r.scene.flatten());
+        assert_eq!(again.scene.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "Walls"]);
+        assert_eq!(back.faces.len(), 3);
+        assert_eq!(
+            (0..3).map(|f| back.layer_of(f)).collect::<Vec<_>>(),
+            (0..3).map(|f| u16::from(flat.layer_of(f) != 0)).collect::<Vec<_>>()
+        );
+        let nameless = write(&flat, &[]);
+        assert!(nameless.contains("\n8\nLayer1\n"), "a layer with no name is written as its number");
+        // a model with only Layer0 is written as before: no layer table
+        assert!(!write(&square(), &[]).contains("TABLES"));
+        // names DXF cannot hold
+        assert_eq!(layer_name("Roof: \"north\"/2"), "Roof_ _north__2");
+        assert_eq!(layer_name("  "), "_");
+    }
+
+    fn square() -> Mesh {
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2, 3]);
+        m
+    }
+
     #[test]
     fn unsupported_entities_are_named_with_counts() {
         let src = entities("0\nLINE\n11\n1\n0\nSPLINE\n0\nTEXT\n0\nSPLINE\n0\nLINE\n8\nWALLS\n11\n2\n0\nLINE\n11\n3\n67\n1\n");
         let r = read(src.as_bytes()).unwrap();
         assert_eq!(r.skipped, vec!["1 LINE in paper space", "2 SPLINE", "1 TEXT"]);
-        assert_eq!(r.notes.len(), 1);
-        assert!(r.notes[0].contains("WALLS"));
+        assert!(r.notes.is_empty(), "layers are kept now");
+        assert_eq!(r.scene.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "WALLS"]);
         // only unsupported entities: refused, saying what
         let e = read(entities("0\nHATCH\n").as_bytes()).err().unwrap().to_string();
         assert!(e.contains("1 HATCH"), "{e}");
