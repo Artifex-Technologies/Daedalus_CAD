@@ -1416,7 +1416,7 @@ impl State {
                     // a part read again after an edit keeps its settings (its face picks may not fit any more)
                     if let Some(old) = &self.stress {
                         if old.instance == i {
-                            s.settings = old.settings;
+                            s.keep_settings(old);
                         }
                     }
                     self.message = Some(format!(
@@ -2606,8 +2606,28 @@ impl State {
             }
             UiAction::StressSet(set) => {
                 if let Some(s) = &mut self.stress {
-                    s.settings = set;
+                    s.set_settings(set);
                 }
+            }
+            UiAction::StressCase(i) => {
+                if let Some(s) = &mut self.stress {
+                    s.select_case(i);
+                }
+                self.refresh();
+            }
+            UiAction::StressAddCase => {
+                if let Some(s) = &mut self.stress {
+                    s.add_case();
+                    self.message = Some("Stress Test: a new load case; click its load faces, give the force, and Run.".into());
+                    s.hold = false;
+                }
+                self.refresh();
+            }
+            UiAction::StressRemoveCase => {
+                if let Some(s) = &mut self.stress {
+                    s.remove_case();
+                }
+                self.refresh();
             }
             UiAction::StressRun => {
                 let state = self.model.state();
