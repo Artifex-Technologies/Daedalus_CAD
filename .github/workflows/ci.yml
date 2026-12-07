@@ -32,10 +32,15 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # the optional FBX import, which the default build leaves out
+      - name: Lint with FBX
+        run: cargo clippy -p daedalus-io -p daedalus-viewer --all-targets --features daedalus-io/fbx,daedalus-viewer/fbx --locked -- -D warnings
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked
+      - name: Test FBX
+        run: cargo test -p daedalus-io --features fbx --locked
 
   windows:
     name: Windows

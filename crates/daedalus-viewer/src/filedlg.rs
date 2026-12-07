@@ -54,7 +54,10 @@ impl Purpose {
             Purpose::SaveAs(Format::Dxf) => &["dxf", "step", "stp", "ddls", "obj", "stl", "dae", "glb", "daedalus"],
             Purpose::SaveAs(Format::Gltf) => &["glb", "step", "stp", "ddls", "obj", "stl", "dae", "dxf", "daedalus"],
             Purpose::Copy => &["ddls"],
+            #[cfg(not(feature = "fbx"))]
             Purpose::Import => &["step", "stp", "stl", "obj", "dxf", "dae", "skp", "dskp"],
+            #[cfg(feature = "fbx")]
+            Purpose::Import => &["step", "stp", "stl", "obj", "dxf", "dae", "fbx", "skp", "dskp"],
             Purpose::Export => &["stl", "obj", "dxf", "dae", "glb"],
             Purpose::Texture => &["jpg", "jpeg", "png", "bmp"],
             Purpose::Step | Purpose::PartStep => &["step", "stp"],

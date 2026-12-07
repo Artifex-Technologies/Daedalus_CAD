@@ -44,6 +44,8 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
         ],
         Purpose::Import => vec![
             ("STEP, STL, OBJ, DXF, COLLADA", vec!["*.step", "*.stp", "*.stl", "*.obj", "*.dxf", "*.dae"]),
+            #[cfg(feature = "fbx")]
+            ("FBX meshes (.fbx)", vec!["*.fbx"]),
             ("SketchUp models (.skp)", vec!["*.skp", "*.dskp"]),
             ("All files", vec!["*"]),
         ],
