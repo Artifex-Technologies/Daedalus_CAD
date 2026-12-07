@@ -116,10 +116,10 @@ Known limitations: no hide, layers or scenes; no sheet layouts with vector PDF/D
 ## Format status
 | Format | Status | Notes |
 |---|---|---|
-| STL, OBJ | import + export | hand-written parsers; STL's corners closer than a millionth of the model's size are welded into one vertex on import (a triangle that collapses is left out) |
+| STL, OBJ | import + export | hand-written parsers; neither says which way is up, so File > Up axis for OBJ and STL turns a Y-up file to Z-up on opening (Z up is the default); STL's corners closer than a millionth of the model's size are welded into one vertex on import (a triangle that collapses is left out) |
 | DXF | import + export | ASCII and binary. Reads `3DFACE`, polyface meshes, `LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (bulges too; arcs and circles as segments that are one arc or circle again), and `BLOCK`s placed by `INSERT` (scale, rotation, extrusion direction) as components; `$INSUNITS` sets the scale and the units shown. Layers are not kept (Daedalus has none yet). Every other entity (text, splines, hatches, dimensions...) is named in a message on opening, with how many. Writes `3DFACE` |
 | GLB (glTF 2.0 binary) | export | triangles with flat normals, one primitive per paint colour (`baseColorFactor`), loose lines as lines; Y-up and metres, as glTF is (the model is turned from Z-up on the way out); textures are not written |
-| DAE | import + export | triangles, polylist, polygons; no materials or transforms |
+| DAE | import + export | triangles, polylist, polygons; nodes place each geometry (`matrix`, `translate`, `rotate`, `scale`, nested nodes, `instance_node`); a face takes its material's diffuse colour; `<unit meter>` scales to metres and `<up_axis>` (Y_UP, the COLLADA default, or X_UP) is turned to Z-up; textures are not read |
 | JPEG/PNG/TIFF/BMP/DIB | load | `image` crate |
 | PSD | load | flattened composite only (`psd` crate) |
 | PDF | not supported | `pdfium-render` needs the pdfium library at runtime |
