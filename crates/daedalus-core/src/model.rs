@@ -1782,6 +1782,26 @@ impl Model {
         .map_err(|e| e.to_string())
     }
 
+    /// Trim: the loose line `a`-`b` of the open context (the click `t` along it, 0 at `a`) cut back to the nearest crossings
+    /// either side of the click, as one undo step (see [`crate::trim::trim_line`]). Fails with the reason, changing nothing.
+    pub fn trim_line(&mut self, a: u32, b: u32, t: f64) -> Result<(), String> {
+        let mut mesh = self.mesh.to_mesh();
+        crate::trim::trim_line(&mut mesh, a, b, t)?;
+        self.edit(|m| {
+            *m = HalfEdgeMesh::from_mesh(&mesh)?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Extend: the loose line `a`-`b` of the open context lengthened at its end nearest the click (`t` along it, 0 at `a`) to
+    /// the first line or edge it meets, as one undo step; it joins what it meets and closes the face it completes. Fails with
+    /// the reason, changing nothing.
+    pub fn extend_line(&mut self, a: u32, b: u32, t: f64) -> Result<(), String> {
+        let (from, to) = crate::trim::extend_target(&self.mesh.to_mesh(), a, b, t)?;
+        self.add_line(from, to).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// Offset outward: a ring face round face `face`, its outline `outline` (the face's outline moved outward, same way
     /// round) and its hole the face's own outline, so the two share those edges. One undo step; returns the ring's index.
     /// Fails when the face's edges already border other faces (the ring would make them shared three ways).

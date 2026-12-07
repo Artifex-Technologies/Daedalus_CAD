@@ -379,6 +379,16 @@ impl State {
         }
     }
 
+    /// [`App::document`] with the Stress Test study and its results, for the formats that keep them (a `.ddls`) and for the
+    /// note of what the others leave out.
+    fn document_with_stress(&self) -> Scene {
+        let mut scene = self.document();
+        if self.readonly.is_none() {
+            scene.notes.stress = self.stress.as_ref().and_then(|s| s.to_text());
+        }
+        scene
+    }
+
     /// Replaces the document (a new one, an opened file, or an import).
     fn replace(&mut self, scene: &Scene, path: Option<PathBuf>) {
         let (model, readonly) = load(scene);
@@ -400,6 +410,17 @@ impl State {
         self.tools.units = units;
         self.flagged.clear();
         self.typed.clear();
+        // the Stress Test the file was saved with comes back, its result drawn (marked old when the part has changed)
+        self.stress = None;
+        if let (Some(text), None) = (&scene.notes.stress, &self.readonly) {
+            match stressui::Stress::from_text(&self.model, text) {
+                Ok(s) => {
+                    self.stress_open = true;
+                    self.stress = Some(s);
+                }
+                Err(e) => eprintln!("note: {e}"),
+            }
+        }
         self.camera = match mesh.bounds() {
             Some((lo, hi)) => Camera::fit(DVec3::from(lo), DVec3::from(hi)),
             None => Camera::fit(DVec3::new(-1.0, -1.0, 0.0), DVec3::new(6.0, 6.0, 2.0)),
@@ -462,7 +483,7 @@ impl State {
     /// format could not hold is shown in a notice, with a button to keep everything in a `.ddls` copy too.
     fn save_to(&mut self, path: &Path) -> bool {
         let opts = daedalus_io::SaveOptions { units: self.tools.units };
-        match daedalus_io::save_scene_with(&self.document(), path, &opts) {
+        match daedalus_io::save_scene_with(&self.document_with_stress(), path, &opts) {
             Ok(left_out) => {
                 self.path = Some(path.to_path_buf());
                 self.partial = false;
@@ -490,7 +511,7 @@ impl State {
 
     /// Writes the whole document to a `.ddls` file; the document's own file and its saved state stay as they are.
     fn save_copy(&mut self, path: &Path) {
-        match std::fs::write(path, daedalus_io::native::write_scene(&self.document())) {
+        match std::fs::write(path, daedalus_io::native::write_scene(&self.document_with_stress())) {
             Ok(()) => {
                 self.message = Some(format!("Saved a full copy as {}.", short(path)));
                 self.notice = None;
@@ -1017,6 +1038,20 @@ impl State {
 
     /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
     /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
+    /// How far along the edge `a`-`b` (0 at `a`, 1 at `b`) the mouse is: where the pick ray passes nearest to it.
+    fn edge_click_param(&self, a: u32, b: u32) -> f64 {
+        let (w, h) = self.size();
+        let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
+        let (pa, pb) = (DVec3::from(self.display.positions[a as usize]), DVec3::from(self.display.positions[b as usize]));
+        let (e, r) = (pb - pa, pa - origin);
+        let (ee, de, dr, er) = (e.dot(e), dir.dot(e), dir.dot(r), e.dot(r));
+        let denom = ee * dir.dot(dir) - de * de;
+        if denom.abs() < 1e-18 {
+            return 0.5;
+        }
+        ((de * dr - dir.dot(dir) * er) / denom).clamp(0.0, 1.0)
+    }
+
     fn edge_at(&self) -> Option<[u32; 2]> {
         let (w, h) = self.size();
         let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
@@ -1820,6 +1855,27 @@ impl State {
                 None => self.message = Some(format!("{}: click an edge of a solid.", self.tools.tool.label())),
             }
             self.refresh();
+            return;
+        }
+        // Trim and Extend: the line under the mouse, and how far along it the click is
+        if matches!(self.tools.tool, Tool::Trim | Tool::Extend) {
+            if self.readonly.is_some() {
+                return;
+            }
+            let result = match self.edge_at() {
+                Some([a, b]) => {
+                    let t = self.edge_click_param(a, b);
+                    if self.tools.tool == Tool::Trim {
+                        self.model.trim_line(a, b, t)
+                    } else {
+                        self.model.extend_line(a, b, t)
+                    }
+                }
+                None => Err(format!("{}: click a line.", self.tools.tool.label())),
+            };
+            self.message = result.err();
+            self.tools.model_changed();
+            self.after_edit();
             return;
         }
         // Flip Edge: the edge under the mouse turned the other way

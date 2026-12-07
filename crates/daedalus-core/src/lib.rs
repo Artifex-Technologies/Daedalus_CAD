@@ -20,6 +20,7 @@ pub mod section;
 pub mod sheetmetal;
 pub mod sketch;
 pub mod triangulate;
+pub mod trim;
 pub mod units;
 
 pub use halfedge::{HalfEdgeMesh, TopologyError};

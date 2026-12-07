@@ -78,10 +78,14 @@ pub enum Tool {
     /// Chamfer and Fillet: click the edges of a solid (a click again lets one go), then type the distance or radius.
     Chamfer,
     Fillet,
+    /// Trim and Extend: click a loose line; Trim takes it away back to the nearest crossings, Extend lengthens its nearer end
+    /// to the first line or edge it meets.
+    Trim,
+    Extend,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 52] = [
+    pub const ALL: [Tool; 54] = [
         Tool::Select,
         Tool::Line,
         Tool::Rectangle,
@@ -134,6 +138,8 @@ impl Tool {
         Tool::Stress,
         Tool::Chamfer,
         Tool::Fillet,
+        Tool::Trim,
+        Tool::Extend,
     ];
 
     pub fn label(self) -> &'static str {
@@ -190,6 +196,8 @@ impl Tool {
             Tool::Stress => "Stress Test",
             Tool::Chamfer => "Chamfer",
             Tool::Fillet => "Fillet",
+            Tool::Trim => "Trim",
+            Tool::Extend => "Extend",
         }
     }
 
@@ -247,7 +255,9 @@ impl Tool {
             | Tool::Hole
             | Tool::Stress
             | Tool::Chamfer
-            | Tool::Fillet => None,
+            | Tool::Fillet
+            | Tool::Trim
+            | Tool::Extend => None,
         }
     }
 
@@ -1874,6 +1884,8 @@ impl Tools {
             (Tool::Fold, _) => "Click two points on a face of a sheet-metal part: the line to fold along (the side away from the larger part moves). Fold or jog, angle and step: Sheet Metal panel, 3D tab.",
             (Tool::Chamfer, _) => "Click the edges of a solid to cut (click one again to let it go; Select picks edges too), then type the distance across the faces and press Enter. Edges that share a corner: one at a time.",
             (Tool::Fillet, _) => "Click the edges of a solid to round (click one again to let it go), then type the radius and press Enter. A number followed by s sets the arc's segments. Edges that share a corner: one at a time.",
+            (Tool::Trim, _) => "Click a line where it is to go: the stretch between the crossings either side of the click is taken away (to the end of the line where nothing crosses that side).",
+            (Tool::Extend, _) => "Click a line near the end to lengthen: it runs to the first line or edge it would meet, and closes the face that completes.",
             (Tool::Stress, _) => "Click a solid group or component to test, then the faces that hold it (supports) and the faces that are pushed (loads); then Run in the Stress Test panel.",
             (t, _) if t.solid().is_some() && self.solid_first.is_none() => match t {
                 Tool::SolidSubtract => "Click the solid to take away (it goes), then the solid to take it from.",

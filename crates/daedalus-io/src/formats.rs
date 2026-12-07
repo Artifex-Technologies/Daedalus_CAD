@@ -140,6 +140,9 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if !n.axes.is_default() {
         out.push("the drawing axes".into());
     }
+    if n.stress.is_some() {
+        out.push("the Stress Test study and its results".into());
+    }
     if format != Format::Gltf && flat.colors.iter().any(|c| c.is_some()) {
         out.push("colours".into());
     }
@@ -301,6 +304,11 @@ mod tests {
         );
         assert!(left_out(Format::Obj, &s).iter().all(|l| !l.contains("triangles")), "OBJ keeps a square a square");
         assert_eq!(left_out(Format::Step, &s), vec!["1 guide".to_string()], "STEP keeps the rest");
+        // a Stress Test study lives in a .ddls only
+        s.notes.stress = Some("stress 1".into());
+        let study = "the Stress Test study and its results".to_string();
+        assert!(left_out(Format::Stl, &s).contains(&study) && left_out(Format::Step, &s).contains(&study));
+        assert!(left_out(Format::Native, &s).is_empty());
     }
 
     #[test]
