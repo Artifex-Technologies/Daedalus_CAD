@@ -247,14 +247,25 @@ impl<'a, 'b> Scene<'a, 'b> {
                 g
             }
         };
-        // material symbol -> its paint
-        let mut bound: HashMap<&str, Option<Paint>> = HashMap::new();
+        let bound = self.bindings(instance);
+        self.add(&geo, &bound, m);
+        Ok(())
+    }
+
+    /// Material symbol -> its paint, from the `instance_material` bindings under `instance` (an `instance_geometry`).
+    fn bindings(&self, instance: Node<'a, 'b>) -> HashMap<&'a str, Option<Paint>> {
+        let mut bound = HashMap::new();
         for im in instance.descendants().filter(|n| n.is_element() && n.tag_name().name() == "instance_material") {
             if let (Some(sym), Some(target)) = (im.attribute("symbol"), im.attribute("target")) {
                 let paint = self.ids.get(strip_hash(target)).and_then(|mat| material_paint(*mat, &self.ids));
                 bound.insert(sym, paint);
             }
         }
+        bound
+    }
+
+    /// Appends `geo` through `m`, each face painted by what its material symbol is bound to.
+    fn add(&mut self, geo: &Geo, bound: &HashMap<&str, Option<Paint>>, m: &M4) {
         let base = self.out.positions.len() as u32;
         for p in &geo.positions {
             self.out.add_vertex(apply(m, *p));
@@ -276,7 +287,6 @@ impl<'a, 'b> Scene<'a, 'b> {
                 self.out.set_color(at, paint);
             }
         }
-        Ok(())
     }
 
     fn visit(&mut self, node: Node<'a, 'b>, parent: &M4, depth: usize) -> Result<(), IoError> {
@@ -334,17 +344,23 @@ impl MeshImporter for Dae {
             }
         }
         if scene.out.faces.is_empty() {
-            // no scene (or one with nothing in it): every geometry as it is
+            // no scene (or one with nothing in it): every geometry as it is, painted by the first place in the file that
+            // instances it with materials bound
             for geometry in elements().filter(|n| n.tag_name().name() == "geometry") {
                 if let Some(mesh) = children(geometry, "mesh").next() {
                     let geo = parse_geometry(mesh)?;
-                    let at = scene.out.positions.len() as u32;
-                    for p in &geo.positions {
-                        scene.out.add_vertex(apply(&base, *p));
-                    }
-                    for f in geo.faces {
-                        scene.out.add_face(f.iter().map(|i| at + i).collect());
-                    }
+                    let bound = geometry
+                        .attribute("id")
+                        .and_then(|id| {
+                            elements().find(|n| {
+                                n.tag_name().name() == "instance_geometry"
+                                    && n.attribute("url").map(strip_hash) == Some(id)
+                                    && !scene.bindings(*n).is_empty()
+                            })
+                        })
+                        .map(|i| scene.bindings(i))
+                        .unwrap_or_default();
+                    scene.add(&geo, &bound, &base);
                 }
             }
         }
@@ -528,6 +544,26 @@ mod tests {
         assert_eq!(Dae.import(textured.as_bytes()).unwrap().color_of(0), None);
         let unbound = file(Z_UP, &materials("<color>1 0 0 1</color>"), r##"<node><instance_geometry url="#g"/></node>"##);
         assert_eq!(Dae.import(unbound.as_bytes()).unwrap().color_of(0), None);
+    }
+
+    #[test]
+    fn a_file_with_no_scene_still_paints_the_faces_by_their_bindings() {
+        // the visual scene is empty; the binding sits in a library node that nothing places
+        let libs = format!(
+            "{}<library_nodes>{}</library_nodes>",
+            materials("<color>1 0 0.5 1</color>"),
+            BOUND.replace("<node>", "<node id=\"n\">")
+        );
+        let m = Dae.import(file(Z_UP, &libs, "").as_bytes()).unwrap();
+        assert_eq!(m.faces.len(), 1);
+        assert_eq!(m.color_of(0), Some(Paint::from([255, 0, 128])));
+        // no binding anywhere: the symbol that is a material's own id still paints, otherwise the face stays bare
+        let bare = Dae.import(file(Z_UP, &materials("<color>1 0 0 1</color>"), "").as_bytes()).unwrap();
+        assert_eq!(bare.color_of(0), None);
+        let own = file(Z_UP, &materials("<color>0 1 0 1</color>"), "")
+            .replace("symbol", "sym")
+            .replace(r#"material="mat""#, r#"material="red-mat""#);
+        assert_eq!(Dae.import(own.as_bytes()).unwrap().color_of(0), Some(Paint::from([0, 255, 0])));
     }
 
     #[test]

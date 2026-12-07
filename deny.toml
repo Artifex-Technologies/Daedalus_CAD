@@ -1,0 +1,26 @@
+# cargo-deny: the licences of every crate in the lock file, with the optional FBX import's (fbxcel and its dependencies) in.
+# Run by CI (job "licences"); the advisories are checked separately by cargo-audit.
+
+[graph]
+all-features = true
+
+[licenses]
+# Every licence a dependency is offered under that the workspace (MPL-2.0) can be built with. A crate offered under
+# several (OR) needs just one of them here.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
