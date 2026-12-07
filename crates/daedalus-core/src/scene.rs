@@ -27,6 +27,21 @@ impl Xform {
         Xform([[1.0, 0.0, 0.0, d[0]], [0.0, 1.0, 0.0, d[1]], [0.0, 0.0, 1.0, d[2]]])
     }
 
+    /// The reflection across the plane through `point` with the (any length) `normal`: each point goes to the same distance on
+    /// the other side. Its determinant is -1, so what it carries is turned inside out unless its faces are turned round (as
+    /// [`Mesh::transformed`] does). None for a zero normal.
+    pub fn reflection(point: [f64; 3], normal: [f64; 3]) -> Option<Xform> {
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if !len.is_finite() || len < 1e-12 {
+            return None;
+        }
+        let n = normal.map(|c| c / len);
+        Some(Xform::from_fn(|p| {
+            let d = (p[0] - point[0]) * n[0] + (p[1] - point[1]) * n[1] + (p[2] - point[2]) * n[2];
+            [p[0] - 2.0 * d * n[0], p[1] - 2.0 * d * n[1], p[2] - 2.0 * d * n[2]]
+        }))
+    }
+
     /// The transform that sends points where `f` does; `f` must be affine (a move, a turn, a scale or a mix of them).
     pub fn from_fn(f: impl Fn([f64; 3]) -> [f64; 3]) -> Xform {
         let o = f([0.0; 3]);
@@ -488,6 +503,19 @@ mod tests {
 
     fn close(a: [f64; 3], b: [f64; 3]) -> bool {
         (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5)
+    }
+
+    #[test]
+    fn a_reflection_sends_points_to_the_other_side_of_its_plane() {
+        let x0 = Xform::reflection([0.0; 3], [5.0, 0.0, 0.0]).unwrap();
+        assert!(close(x0.apply([1.0, 2.0, 3.0]), [-1.0, 2.0, 3.0]));
+        let z1 = Xform::reflection([7.0, 7.0, 1.0], [0.0, 0.0, 1.0]).unwrap();
+        assert!(close(z1.apply([1.0, 2.0, 3.0]), [1.0, 2.0, -1.0]));
+        let slant = Xform::reflection([0.0; 3], [1.0, -1.0, 0.0]).unwrap();
+        assert!(close(slant.apply([2.0, 0.5, 1.0]), [0.5, 2.0, 1.0]));
+        assert!((slant.det() + 1.0).abs() < 1e-12);
+        assert!(close(slant.after(&slant).apply([2.0, 0.5, 1.0]), [2.0, 0.5, 1.0]), "twice is the identity");
+        assert!(Xform::reflection([0.0; 3], [0.0; 3]).is_none());
     }
 
     #[test]

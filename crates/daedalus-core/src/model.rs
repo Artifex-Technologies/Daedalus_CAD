@@ -999,6 +999,93 @@ impl Model {
         })
     }
 
+    /// The middle of the box round `faces` and `instances` of the open context, in the model (where Flip Along puts its plane).
+    pub fn selection_centre(&self, faces: &[usize], instances: &[usize]) -> Option<[f64; 3]> {
+        let mut pts: Vec<[f64; 3]> = faces
+            .iter()
+            .filter(|&&f| f < self.mesh.face_count())
+            .flat_map(|&f| self.mesh.face_vertices(f))
+            .map(|v| self.mesh.positions[v as usize])
+            .collect();
+        let w = self.scene.world(&self.open);
+        for &i in instances {
+            let mut m = Mesh::new();
+            self.scene.flatten_instance(&Instance { hidden: false, ..*self.instances().get(i)? }, &w, &mut m);
+            pts.extend(m.positions);
+        }
+        let first = *pts.first()?;
+        let (lo, hi) = pts
+            .iter()
+            .fold((first, first), |(lo, hi), p| (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k]))));
+        Some(std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0))
+    }
+
+    /// Mirror: the faces of the open context (`faces`) and its groups and components (`instances`) flipped across the plane
+    /// through `point` with the given `normal`, as one undo step. The faces' winding is reversed with the flip, so a mirrored
+    /// solid is still a closed solid facing outward. A group or component is flipped by its transform (it stays one piece, and
+    /// a component's copies elsewhere do not change). With `copy` the originals stay and the flipped ones are added (a group's
+    /// copy gets its own definition; a component's shares it), as Move's Ctrl copy does; what of the copy touches the originals is welded to them
+    /// when that stays a valid surface. Returns the number of things flipped.
+    pub fn mirror(
+        &mut self,
+        faces: &[usize],
+        instances: &[usize],
+        point: [f64; 3],
+        normal: [f64; 3],
+        copy: bool,
+    ) -> Result<usize, TopologyError> {
+        let t = Xform::reflection(point, normal).ok_or(TopologyError::DegenerateNormal)?;
+        if faces.is_empty() && instances.is_empty() {
+            return Err(nothing());
+        }
+        self.edit_scene(|m, s, open| {
+            if !faces.is_empty() {
+                let mesh = m.to_mesh();
+                if let Some(&bad) = faces.iter().find(|&&f| f >= mesh.faces.len()) {
+                    return Err(TopologyError::FaceOutOfRange(bad));
+                }
+                let (rest, part) = mesh.extract(faces);
+                let flipped = part.transformed(&t);
+                let base = if copy { mesh.clone() } else { rest };
+                let mut joined = base.clone();
+                let tol = joined.tolerance().max(flipped.tolerance());
+                joined.append_welded(&flipped, tol);
+                // welded where it touches, when that stays a valid surface (a copy that shares a whole face with the original
+                // does not: it is kept beside it, unjoined)
+                *m = match HalfEdgeMesh::from_mesh(&joined) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let mut apart = base;
+                        apart.append(&flipped);
+                        HalfEdgeMesh::from_mesh(&apart)?
+                    }
+                };
+            }
+            let w = s.world(open);
+            let back = w.inverse().ok_or(TopologyError::DegenerateNormal)?;
+            let local = back.after(&t.after(&w));
+            for &i in instances {
+                let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
+                let inst = *ctx.instances.get(i).ok_or_else(nothing)?;
+                if !copy {
+                    ctx.instances[i].xf = local.after(&inst.xf);
+                    continue;
+                }
+                let def = if s.defs[inst.def].component {
+                    inst.def
+                } else {
+                    let mut d = s.defs[inst.def].clone();
+                    d.name = s.new_name(false);
+                    s.defs.push(d);
+                    s.defs.len() - 1
+                };
+                let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
+                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden });
+            }
+            Ok(faces.len() + instances.len())
+        })
+    }
+
     /// Move with Ctrl on loose geometry: a copy of `faces`, `t` applied, added beside them (welded where it touches).
     pub fn copy_faces(&mut self, faces: &[usize], t: &Xform) -> Result<(), TopologyError> {
         self.edit(|m| {
@@ -2689,5 +2776,152 @@ mod tests {
         m.unhide(&[top], &[], &[]).unwrap();
         assert!(!m.mesh().to_mesh().is_hidden(top));
         assert!(m.mesh().to_mesh().edge_hidden(a, b));
+    }
+
+    /// `mesh` is one valid, closed solid facing outward, of volume `v`.
+    fn assert_solid(mesh: &Mesh, v: f64) {
+        let report = crate::inspect::inspect(mesh, mesh.tolerance());
+        assert!(report.is_solid(), "{}", report.summary());
+        assert!(HalfEdgeMesh::from_mesh(mesh).unwrap().is_closed());
+        let got = crate::inspect::signed_volume(mesh);
+        assert!(got > 0.0 && (got - v).abs() < 1e-9, "volume {got}, want {v}");
+    }
+
+    /// The model's bounds, rounded to a nanometre (a mirror across a slanted plane is exact only to rounding).
+    fn bounds_of(m: &Model) -> ([f64; 3], [f64; 3]) {
+        let (lo, hi) = m.flatten().bounds().unwrap();
+        let r = |p: [f64; 3]| p.map(|c| (c * 1e9).round() / 1e9 + 0.0);
+        (r(lo), r(hi))
+    }
+
+    #[test]
+    fn mirroring_loose_faces_flips_a_solid_and_keeps_it_a_solid() {
+        let mut m = Model::new();
+        let faces = box_at(&mut m, 0.0); // 2 x 1 x 1, volume 2
+        let steps = m.undo.len();
+        // across the plane x = 0: the box lands at x from -2 to 0
+        assert_eq!(m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap(), 6);
+        assert_eq!(m.undo.len(), steps + 1, "one undo step");
+        assert_eq!(m.mesh().face_count(), 6);
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]));
+        assert_solid(&m.flatten(), 2.0);
+        // across a slanted plane (x = y, any length of normal): 2 x 1 becomes 1 x 2
+        let faces: Vec<usize> = (0..6).collect();
+        m.mirror(&faces, &[], [0.0; 3], [3.0, -3.0, 0.0], false).unwrap();
+        assert_eq!(bounds_of(&m), ([0.0, -2.0, 0.0], [1.0, 0.0, 1.0]));
+        assert_solid(&m.flatten(), 2.0);
+        // a mirror image of a mirror image is the original
+        let faces: Vec<usize> = (0..6).collect();
+        m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&(0..6).collect::<Vec<_>>(), &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(bounds_of(&m), ([0.0, -2.0, 0.0], [1.0, 0.0, 1.0]));
+        assert!(m.undo() && m.undo() && m.undo());
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]), "undone to the first mirror");
+    }
+
+    #[test]
+    fn a_mirrored_solid_with_an_uneven_shape_keeps_its_volume_and_turns_outward() {
+        // an L, drawn from six corners and pulled up 1 m: 3 m2 x 1 m, volume 3
+        let mut model = Model::new();
+        let ring: [[f64; 2]; 6] = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0]];
+        model.add_polygon(&ring.map(|p| [p[0], p[1], 0.0])).unwrap();
+        model.push_pull(0, 1.0).unwrap();
+        assert_solid(&model.flatten(), 3.0);
+        let n = model.mesh().face_count();
+        model.mirror(&(0..n).collect::<Vec<_>>(), &[], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], false).unwrap();
+        // across z = 0.5 it is still where it was (1 m thick), now mirrored in itself; across x = 3 it goes right of the origin
+        assert_solid(&model.flatten(), 3.0);
+        let n = model.mesh().face_count();
+        model.mirror(&(0..n).collect::<Vec<_>>(), &[], [3.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(bounds_of(&model), ([4.0, 0.0, 0.0], [6.0, 2.0, 1.0]));
+        assert_solid(&model.flatten(), 3.0);
+        // the L's long arm was along y at x from 0 to 1, now at x from 5 to 6
+        let flat = model.flatten();
+        assert!(flat.positions.iter().any(|p| p[0] == 4.0 && p[1] == 1.0) && flat.positions.iter().any(|p| p[0] == 5.0 && p[1] == 2.0));
+    }
+
+    #[test]
+    fn a_mirror_copy_leaves_the_original() {
+        let mut m = Model::new();
+        let faces = box_at(&mut m, 0.0);
+        // across x = -1 the copy lands at x from -4 to -2, apart from the box
+        m.mirror(&faces, &[], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
+        assert_eq!(m.mesh().face_count(), 12);
+        assert_eq!(bounds_of(&m), ([-4.0, 0.0, 0.0], [2.0, 1.0, 1.0]));
+        let flat = m.flatten();
+        assert!((crate::inspect::signed_volume(&flat) - 4.0).abs() < 1e-9, "two solids of 2");
+        assert!(crate::inspect::inspect(&flat, flat.tolerance()).is_solid());
+        // across the box's own face the copy shares that whole face: kept beside it, both still closed solids
+        let mut m = Model::new();
+        let faces = box_at(&mut m, 0.0);
+        m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
+        assert_eq!(m.mesh().face_count(), 12);
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [2.0, 1.0, 1.0]));
+        assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
+        assert!(HalfEdgeMesh::from_mesh(&m.flatten()).is_ok());
+    }
+
+    #[test]
+    fn mirroring_a_group_or_component_flips_its_transform_and_not_its_faces() {
+        let (mut m, ids) = box_groups(&[([0.0; 3], [2.0, 1.0, 1.0])]);
+        let g = ids[0];
+        m.mirror(&[], &[g], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert!(m.instances()[g].xf.det() < 0.0, "a flip");
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]));
+        assert_solid(&m.flatten(), 2.0);
+        // a group copy has a definition of its own, and is flipped on its own
+        m.mirror(&[], &[g], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
+        assert_eq!((m.instances().len(), m.scene.defs.len()), (2, 2));
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [4.0, 1.0, 1.0]));
+        assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
+        // a component's copy shares its definition
+        let (mut m, _) = box_groups(&[([0.0; 3], [2.0, 1.0, 1.0])]);
+        let c = m.make_group(&[], &[0], true).unwrap();
+        let defs = m.scene.defs.len();
+        m.mirror(&[], &[c], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true).unwrap();
+        assert_eq!((m.instances().len(), m.scene.defs.len()), (2, defs));
+        assert_eq!(bounds_of(&m), ([0.0, -1.0, 0.0], [2.0, 1.0, 1.0]));
+        assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
+        // exploding a flipped group gives loose faces that still face outward
+        m.explode(0).unwrap();
+        assert_solid(&m.flatten().extract(&(0..6).collect::<Vec<_>>()).1, 2.0);
+    }
+
+    #[test]
+    fn a_mirror_inside_an_open_group_works_in_model_directions() {
+        let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 1.0, 1.0])]);
+        m.open(ids[0]).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        // the plane is given in the model: x = 11 is the group's middle
+        m.mirror(&all, &[], [11.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(bounds_of(&m), ([10.0, 0.0, 0.0], [12.0, 1.0, 1.0]));
+        m.mirror(&(0..6).collect::<Vec<_>>(), &[], [12.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(bounds_of(&m), ([12.0, 0.0, 0.0], [14.0, 1.0, 1.0]));
+        m.close_all();
+        assert_solid(&m.flatten(), 2.0);
+    }
+
+    #[test]
+    fn the_selection_centre_is_the_middle_of_its_box() {
+        let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 4.0, 6.0])]);
+        assert_eq!(m.selection_centre(&[], &[ids[0]]), Some([11.0, 2.0, 3.0]));
+        assert_eq!(m.selection_centre(&[], &[]), None);
+        assert_eq!(m.selection_centre(&[], &[7]), None, "no such group");
+        let f = m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        assert_eq!(m.selection_centre(&[f], &[]), Some([1.0, 0.5, 0.0]));
+        assert_eq!(m.selection_centre(&[f], &[ids[0]]), Some([6.0, 2.0, 3.0]), "the box round both: x 0 to 12");
+    }
+
+    #[test]
+    fn a_bad_mirror_changes_nothing() {
+        let mut m = Model::new();
+        let faces = box_at(&mut m, 0.0);
+        let steps = m.undo.len();
+        assert!(m.mirror(&faces, &[], [0.0; 3], [0.0; 3], false).is_err(), "no plane");
+        assert!(m.mirror(&[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "nothing selected");
+        assert!(m.mirror(&[99], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such face");
+        assert!(m.mirror(&[], &[3], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such group");
+        assert_eq!(m.undo.len(), steps);
+        assert_eq!(bounds_of(&m), ([0.0; 3], [2.0, 1.0, 1.0]));
     }
 }

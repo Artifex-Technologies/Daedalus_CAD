@@ -52,6 +52,10 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 - Hide: right-click a selection, Hide (or Edit > Hide). Hidden faces, edges, groups and components are not drawn, picked,
   snapped to, exported (a `.ddls` keeps them) or counted by the Solid Tools. View > Hidden Geometry shows them faded and lets
   you pick them (right-click, Unhide); Edit > Unhide > All shows everything hidden in what is open again.
+- Mirror: select faces, groups or components, then Edit > Mirror: Flip, or Copy, across the red, green or blue plane through
+  the middle of the selection, or across a face you click next (Ctrl on the click copies too). The faces' winding is turned
+  round with the flip, so a mirrored solid is still a closed solid facing outward; a group or component is flipped by its
+  transform, so its copies elsewhere do not change.
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type. 3D Text: type the words, height and depth, then click a face
