@@ -29,6 +29,11 @@ pub struct Mesh {
     pub seams: Vec<[u32; 2]>,
     /// Paint Bucket colours, one per face (None: the default material). May be shorter than `faces`: the rest are unpainted.
     pub colors: Vec<Option<Paint>>,
+    /// Hide: the faces that are hidden, one flag per face. May be shorter than `faces`: the rest are shown. A hidden face is not
+    /// drawn, picked, exported or counted by the solid tools (see [`Mesh::without_hidden`]).
+    pub hidden: Vec<bool>,
+    /// Hide: the edges (face edges and loose lines) that are hidden, as vertex pairs. Only edges that are still there count.
+    pub hidden_edges: Vec<[u32; 2]>,
     /// The openings in each face (a wall's window): loops of vertices wound the other way round from the face's outline, in
     /// the face's plane and inside it. May be shorter than `faces`: the rest have none.
     pub holes: Vec<Vec<Vec<u32>>>,
@@ -63,6 +68,72 @@ impl Mesh {
             self.colors.resize(f + 1, None);
         }
         self.colors[f] = c;
+    }
+
+    /// Whether face `f` is hidden.
+    pub fn is_hidden(&self, f: usize) -> bool {
+        self.hidden.get(f).copied().unwrap_or(false)
+    }
+
+    /// Hides or shows face `f`.
+    pub fn set_hidden(&mut self, f: usize, hidden: bool) {
+        if self.hidden.len() <= f {
+            if !hidden {
+                return;
+            }
+            self.hidden.resize(f + 1, false);
+        }
+        self.hidden[f] = hidden;
+        while self.hidden.last() == Some(&false) {
+            self.hidden.pop();
+        }
+    }
+
+    /// Whether the edge between vertices `a` and `b` is hidden.
+    pub fn edge_hidden(&self, a: u32, b: u32) -> bool {
+        self.hidden_edges.iter().any(|&[x, y]| (x == a && y == b) || (x == b && y == a))
+    }
+
+    /// Hides or shows the edge between `a` and `b` (a face edge or a loose line).
+    pub fn set_edge_hidden(&mut self, a: u32, b: u32, hidden: bool) {
+        self.hidden_edges.retain(|&[x, y]| !((x == a && y == b) || (x == b && y == a)));
+        if hidden {
+            self.hidden_edges.push([a.min(b), a.max(b)]);
+        }
+    }
+
+    /// Whether anything in this mesh is hidden.
+    pub fn has_hidden(&self) -> bool {
+        self.hidden.iter().any(|&h| h) || !self.hidden_edges.is_empty()
+    }
+
+    /// Everything shown again (Unhide All). Returns whether anything was hidden.
+    pub fn show_all(&mut self) -> bool {
+        let was = self.has_hidden();
+        self.hidden.clear();
+        self.hidden_edges.clear();
+        was
+    }
+
+    /// This mesh without what is hidden: the hidden faces and the hidden loose lines go (a hidden face edge stays while a
+    /// shown face has it, hidden still), and the vertices nothing uses any more. What is exported, drawn and counted is this.
+    pub fn without_hidden(&self) -> Mesh {
+        if !self.has_hidden() {
+            return self.clone();
+        }
+        let mut m = self.clone();
+        for f in (0..m.faces.len()).rev() {
+            if self.is_hidden(f) {
+                m.remove_face(f);
+            }
+        }
+        m.lines.retain(|&[a, b]| !self.edge_hidden(a, b));
+        let edges: std::collections::HashSet<(u32, u32)> = m.edges().into_iter().collect();
+        m.seams.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
+        // a hidden edge of a shown face stays hidden
+        m.hidden_edges.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
+        m.compact();
+        m
     }
 
     /// The openings in face `f` (none for most faces).
@@ -101,6 +172,9 @@ impl Mesh {
     pub fn remove_face_loops(&mut self, f: usize) -> (Vec<u32>, Vec<Vec<u32>>) {
         if f < self.colors.len() {
             self.colors.remove(f);
+        }
+        if f < self.hidden.len() {
+            self.hidden.remove(f);
         }
         let holes = if f < self.holes.len() { self.holes.remove(f) } else { Vec::new() };
         (self.faces.remove(f), holes)
@@ -147,9 +221,18 @@ impl Mesh {
         sorted_pairs(self.face_edges().map(|(_, a, b)| [a, b]).chain(self.lines.iter().copied()))
     }
 
-    /// The edges to draw and snap to: [`Mesh::all_edges`] without the hidden seams.
+    /// The edges to draw and snap to: [`Mesh::all_edges`] without the hidden seams and the hidden edges.
     pub fn visible_edges(&self) -> Vec<(u32, u32)> {
-        let hidden = sorted_pairs(self.seams.iter().copied());
+        self.edges_to_draw(false)
+    }
+
+    /// [`Mesh::visible_edges`]; with `show_hidden` the hidden edges are in it too (View > Hidden Geometry).
+    pub fn edges_to_draw(&self, show_hidden: bool) -> Vec<(u32, u32)> {
+        let hidden = if show_hidden {
+            sorted_pairs(self.seams.iter().copied())
+        } else {
+            sorted_pairs(self.seams.iter().chain(&self.hidden_edges).copied())
+        };
         // both sorted, so walked side by side (an imported model has tens of thousands of seams)
         let mut seam = hidden.iter().peekable();
         self.all_edges()
@@ -166,7 +249,7 @@ impl Mesh {
     /// non-manifold imports that cannot become a half-edge mesh.
     pub fn pick_face(&self, origin: [f64; 3], dir: [f64; 3]) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
-        for f in 0..self.faces.len() {
+        for f in (0..self.faces.len()).filter(|&f| !self.is_hidden(f)) {
             for tri in self.triangulate_face(f) {
                 if let Some(t) = ray_triangle(origin, dir, tri.map(|v| self.positions[v as usize])) {
                     if best.is_none_or(|(_, bt)| t < bt) {
@@ -179,8 +262,14 @@ impl Mesh {
     }
 
     /// Each face's triangles (ear clipping), in face order: worked out once and kept by a caller that picks or draws often.
+    /// A hidden face has none (it is not drawn, and so not picked).
     pub fn face_triangles(&self) -> Vec<Vec<[u32; 3]>> {
-        (0..self.faces.len()).map(|f| self.triangulate_face(f)).collect()
+        self.face_triangles_with(false)
+    }
+
+    /// [`Mesh::face_triangles`]; with `show_hidden` the hidden faces have theirs too (View > Hidden Geometry).
+    pub fn face_triangles_with(&self, show_hidden: bool) -> Vec<Vec<[u32; 3]>> {
+        (0..self.faces.len()).map(|f| if !show_hidden && self.is_hidden(f) { Vec::new() } else { self.triangulate_face(f) }).collect()
     }
 
     /// [`Mesh::pick_face`] with the triangles already worked out ([`Mesh::face_triangles`] of this mesh): no ear clipping
@@ -246,9 +335,15 @@ impl Mesh {
         self.faces.extend(other.faces.iter().map(|f| f.iter().map(|v| v + base).collect()));
         self.lines.extend(other.lines.iter().map(|l| l.map(|v| v + base)));
         self.seams.extend(other.seams.iter().map(|l| l.map(|v| v + base)));
+        self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| v + base)));
         for (i, c) in other.colors.iter().enumerate() {
             if c.is_some() {
                 self.set_color(faces_before + i, *c);
+            }
+        }
+        for (i, &h) in other.hidden.iter().enumerate() {
+            if h {
+                self.set_hidden(faces_before + i, true);
             }
         }
         for (i, h) in other.holes.iter().enumerate() {
@@ -280,9 +375,15 @@ impl Mesh {
         self.faces.extend(other.faces.iter().map(|f| f.iter().map(|&v| map[v as usize]).collect()));
         self.lines.extend(other.lines.iter().map(|l| l.map(|v| map[v as usize])));
         self.seams.extend(other.seams.iter().map(|l| l.map(|v| map[v as usize])));
+        self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| map[v as usize])));
         for (i, c) in other.colors.iter().enumerate() {
             if c.is_some() {
                 self.set_color(faces_before + i, *c);
+            }
+        }
+        for (i, &h) in other.hidden.iter().enumerate() {
+            if h {
+                self.set_hidden(faces_before + i, true);
             }
         }
         for (i, h) in other.holes.iter().enumerate() {
@@ -401,19 +502,32 @@ impl Mesh {
     /// Both come back without unused vertices.
     pub fn extract(&self, faces: &[usize]) -> (Mesh, Mesh) {
         let take: std::collections::HashSet<usize> = faces.iter().copied().collect();
-        let mut rest =
-            Mesh { positions: self.positions.clone(), lines: self.lines.clone(), seams: self.seams.clone(), ..Default::default() };
-        let mut part = Mesh { positions: self.positions.clone(), seams: self.seams.clone(), ..Default::default() };
+        let mut rest = Mesh {
+            positions: self.positions.clone(),
+            lines: self.lines.clone(),
+            seams: self.seams.clone(),
+            hidden_edges: self.hidden_edges.clone(),
+            ..Default::default()
+        };
+        let mut part = Mesh {
+            positions: self.positions.clone(),
+            seams: self.seams.clone(),
+            hidden_edges: self.hidden_edges.clone(),
+            ..Default::default()
+        };
         for (i, f) in self.faces.iter().enumerate() {
             let side = if take.contains(&i) { &mut part } else { &mut rest };
             side.faces.push(f.clone());
             let n = side.faces.len() - 1;
             side.set_color(n, self.color_of(i));
+            side.set_hidden(n, self.is_hidden(i));
             side.set_holes(n, self.holes_of(i).to_vec());
         }
         for m in [&mut rest, &mut part] {
             let edges: std::collections::HashSet<(u32, u32)> = m.edges().into_iter().collect();
             m.seams.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
+            let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
+            m.hidden_edges.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
             m.compact();
         }
         (rest, part)
@@ -429,6 +543,7 @@ impl Mesh {
             .chain(self.holes.iter().flatten().flatten())
             .chain(self.lines.iter().flatten())
             .chain(self.seams.iter().flatten())
+            .chain(self.hidden_edges.iter().flatten())
         {
             used[*v as usize] = true;
         }
@@ -446,7 +561,7 @@ impl Mesh {
                 *v = map[*v as usize];
             }
         }
-        for l in self.lines.iter_mut().chain(self.seams.iter_mut()) {
+        for l in self.lines.iter_mut().chain(self.seams.iter_mut()).chain(self.hidden_edges.iter_mut()) {
             *l = l.map(|v| map[v as usize]);
         }
     }

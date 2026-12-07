@@ -22,6 +22,14 @@ pub struct StepReport {
 
 /// The model as STEP. Fails only when there is nothing to write or the writer fails.
 pub fn scene_step(scene: &Scene) -> Result<StepReport> {
+    // what is hidden is not exported
+    let shown;
+    let scene = if scene.has_hidden() {
+        shown = scene.without_hidden();
+        &shown
+    } else {
+        scene
+    };
     let mut bodies = Vec::new();
     let mut report = StepReport::default();
     if !scene.root.mesh.faces.is_empty() {
@@ -158,10 +166,10 @@ mod tests {
         open.add_face(vec![0, 1, 2]);
         scene.defs.push(def("Open", None, open));
         scene.root.instances = vec![
-            Instance { def: 0, xf: place },
-            Instance { def: 1, xf: Xform::translation([1.0, 0.0, 0.0]) },
-            Instance { def: 1, xf: Xform::translation([2.0, 0.0, 0.0]) },
-            Instance { def: 2, xf: Xform::IDENTITY },
+            Instance { def: 0, xf: place, hidden: false },
+            Instance { def: 1, xf: Xform::translation([1.0, 0.0, 0.0]), hidden: false },
+            Instance { def: 1, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false },
+            Instance { def: 2, xf: Xform::IDENTITY, hidden: false },
         ];
         let r = scene_step(&scene).unwrap();
         assert_eq!((r.parts, r.solids), (1, 2));
@@ -171,7 +179,7 @@ mod tests {
         // nothing solid: an error that says so
         let mut empty = Scene::default();
         empty.defs.push(def("Open", None, scene.defs[2].ctx.mesh.clone()));
-        empty.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY }];
+        empty.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false }];
         assert!(scene_step(&empty).unwrap_err().to_string().contains("no closed solid or sheet-metal part"));
     }
 }

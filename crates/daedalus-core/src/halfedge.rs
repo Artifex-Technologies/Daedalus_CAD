@@ -70,6 +70,9 @@ pub struct HalfEdgeMesh {
     pub seams: Vec<[u32; 2]>,
     /// Face colours (see `Mesh::colors`).
     pub colors: Vec<Option<crate::Paint>>,
+    /// Hidden faces and edges (see `Mesh::hidden`, `Mesh::hidden_edges`).
+    pub hidden: Vec<bool>,
+    pub hidden_edges: Vec<[u32; 2]>,
 }
 
 impl HalfEdgeMesh {
@@ -83,6 +86,13 @@ impl HalfEdgeMesh {
         while he.colors.last() == Some(&None) {
             he.colors.pop();
         }
+        he.hidden = mesh.hidden.iter().copied().take(mesh.faces.len()).collect();
+        while he.hidden.last() == Some(&false) {
+            he.hidden.pop();
+        }
+        // a hidden edge is kept only while it is still an edge or a line
+        let still: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
+        he.hidden_edges = mesh.hidden_edges.iter().copied().filter(|&[a, b]| still.contains(&(a.min(b), a.max(b)))).collect();
         // a seam is kept only while it is still some face's edge
         let face_edges: std::collections::HashSet<(u32, u32)> = mesh.edges().into_iter().collect();
         he.seams = mesh.seams.iter().copied().filter(|&[a, b]| face_edges.contains(&(a.min(b), a.max(b)))).collect();
@@ -131,6 +141,8 @@ impl HalfEdgeMesh {
             lines: self.lines.clone(),
             seams: self.seams.clone(),
             colors: self.colors.clone(),
+            hidden: self.hidden.clone(),
+            hidden_edges: self.hidden_edges.clone(),
             holes: Vec::new(),
         };
         for f in 0..self.faces.len() {
@@ -261,6 +273,37 @@ impl HalfEdgeMesh {
             return Err(TopologyError::DegenerateNormal);
         }
         Ok(face)
+    }
+
+    /// Whether face `face` is hidden.
+    pub fn is_hidden(&self, face: usize) -> bool {
+        self.hidden.get(face).copied().unwrap_or(false)
+    }
+
+    /// Whether the edge between `a` and `b` is hidden.
+    pub fn edge_hidden(&self, a: u32, b: u32) -> bool {
+        self.hidden_edges.iter().any(|&[x, y]| (x == a && y == b) || (x == b && y == a))
+    }
+
+    /// Hides (`hide`) or shows the given faces and edges (face edges or loose lines, as vertex pairs).
+    pub fn set_hidden(&mut self, faces: &[usize], edges: &[[u32; 2]], hide: bool) -> Result<(), TopologyError> {
+        if let Some(&f) = faces.iter().find(|&&f| f >= self.faces.len()) {
+            return Err(TopologyError::FaceOutOfRange(f));
+        }
+        let mut m = self.to_mesh();
+        let there: std::collections::HashSet<(u32, u32)> = m.all_edges().into_iter().collect();
+        if let Some(&[a, b]) = edges.iter().find(|&&[a, b]| !there.contains(&(a.min(b), a.max(b)))) {
+            return Err(TopologyError::NonManifoldEdge { from: a, to: b });
+        }
+        for &f in faces {
+            m.set_hidden(f, hide);
+        }
+        for &[a, b] in edges {
+            m.set_edge_hidden(a, b, hide);
+        }
+        self.hidden = m.hidden;
+        self.hidden_edges = m.hidden_edges;
+        Ok(())
     }
 
     /// Removes a face (SketchUp's Eraser on a face). Its edges stay: as a
@@ -714,6 +757,10 @@ impl HalfEdgeMesh {
         if let Some(&c @ Some(_)) = self.colors.get(face) {
             self.colors.resize(new_face as usize + 1, None);
             self.colors[new_face as usize] = c;
+        }
+        if self.hidden.get(face) == Some(&true) {
+            self.hidden.resize(new_face as usize + 1, false);
+            self.hidden[new_face as usize] = true;
         }
         Ok(new_face as usize)
     }

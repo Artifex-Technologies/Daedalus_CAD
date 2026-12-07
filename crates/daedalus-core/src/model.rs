@@ -521,8 +521,10 @@ impl Model {
             let xf = Xform::translation(corner);
             let to_def = w.after(&xf).inverse().ok_or(TopologyError::DegenerateNormal)?;
             let un = xf.inverse().ok_or(TopologyError::DegenerateNormal)?;
-            let inner: Vec<Instance> =
-                taken.iter().map(|&i| Instance { def: ctx.instances[i].def, xf: un.after(&ctx.instances[i].xf) }).collect();
+            let inner: Vec<Instance> = taken
+                .iter()
+                .map(|&i| Instance { def: ctx.instances[i].def, xf: un.after(&ctx.instances[i].xf), hidden: ctx.instances[i].hidden })
+                .collect();
             let name = s.new_name(component);
             s.defs.push(Definition {
                 name,
@@ -538,7 +540,7 @@ impl Model {
             for &i in taken.iter().rev() {
                 ctx.instances.remove(i);
             }
-            ctx.instances.push(Instance { def, xf });
+            ctx.instances.push(Instance { def, xf, hidden: false });
             let n = ctx.instances.len() - 1;
             *m = HalfEdgeMesh::from_mesh(&rest)?;
             Ok(n)
@@ -570,7 +572,7 @@ impl Model {
             });
             let def = s.defs.len() - 1;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-            ctx.instances.push(Instance { def, xf });
+            ctx.instances.push(Instance { def, xf, hidden: false });
             Ok(ctx.instances.len() - 1)
         })
     }
@@ -613,7 +615,7 @@ impl Model {
             });
             let def = s.defs.len() - 1;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-            ctx.instances.push(Instance { def, xf: back.after(place) });
+            ctx.instances.push(Instance { def, xf: back.after(place), hidden: false });
             Ok(ctx.instances.len() - 1)
         })
     }
@@ -644,6 +646,9 @@ impl Model {
         for &i in members {
             let inst = *self.instances().get(i).ok_or("that is not a group or component here")?;
             let name = self.scene.defs.get(inst.def).map(|d| d.name.clone()).unwrap_or_default();
+            if inst.hidden {
+                return Err(format!("{name} is hidden (unhide it first)"));
+            }
             let mut m = Mesh::new();
             self.scene.flatten_instance(&inst, &w, &mut m);
             let closed = HalfEdgeMesh::from_mesh(&m).map(|h| h.is_closed()).unwrap_or(false);
@@ -738,7 +743,7 @@ impl Model {
                 });
                 let def = s.defs.len() - 1;
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf });
+                ctx.instances.push(Instance { def, xf, hidden: false });
                 made.push(ctx.instances.len() - 1);
             }
             s.purge();
@@ -947,7 +952,7 @@ impl Model {
             };
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
             ctx.instances.remove(i);
-            ctx.instances.extend(def.instances.iter().map(|n| Instance { def: n.def, xf: inst.xf.after(&n.xf) }));
+            ctx.instances.extend(def.instances.iter().map(|n| Instance { def: n.def, xf: inst.xf.after(&n.xf), hidden: n.hidden }));
             s.purge();
             Ok(())
         })
@@ -987,7 +992,7 @@ impl Model {
                     s.defs.len() - 1
                 };
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf: local.after(&inst.xf) });
+                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden });
                 made.push(ctx.instances.len() - 1);
             }
             Ok(made)
@@ -1134,7 +1139,7 @@ impl Model {
                         s.defs.push(d);
                         s.defs.len() - 1
                     };
-                    let copy = Instance { def, xf: local.after(&inst.xf) };
+                    let copy = Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden };
                     // a copy of a component that cuts an opening cuts its own
                     let mut mesh = m.to_mesh();
                     if let Some(o) = crate::opening::footprint(s, open, &copy, &mesh) {
@@ -1174,6 +1179,70 @@ impl Model {
             s.purge();
             Ok(kept)
         })
+    }
+
+    /// Hide on a selection of the open context: `faces`, `edges` (vertex pairs) and `instances` (groups and components) are
+    /// hidden, as one undo step. Hidden things are not drawn, picked, snapped to, exported or counted by the solid tools; they
+    /// are saved. Returns how many things were hidden.
+    pub fn hide(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Result<usize, TopologyError> {
+        self.set_hidden(faces, edges, instances, true)
+    }
+
+    /// Unhide on a selection of the open context (what View > Hidden Geometry lets you select), as one undo step.
+    pub fn unhide(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Result<usize, TopologyError> {
+        self.set_hidden(faces, edges, instances, false)
+    }
+
+    fn set_hidden(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize], hide: bool) -> Result<usize, TopologyError> {
+        self.edit_scene(|m, s, open| {
+            m.set_hidden(faces, edges, hide)?;
+            let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
+            for &i in instances {
+                ctx.instances.get_mut(i).ok_or_else(nothing)?.hidden = hide;
+            }
+            Ok(faces.len() + edges.len() + instances.len())
+        })
+    }
+
+    /// Edit > Unhide > All: everything hidden in the open context (its faces, edges, groups and components) is shown again, as
+    /// one undo step. What is hidden inside its groups stays hidden (open the group). Returns whether anything was hidden;
+    /// nothing is recorded when nothing was.
+    pub fn unhide_all(&mut self) -> bool {
+        if !self.has_hidden() {
+            return false;
+        }
+        self.edit_scene(|m, s, open| {
+            m.hidden.clear();
+            m.hidden_edges.clear();
+            let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
+            ctx.instances.iter_mut().for_each(|i| i.hidden = false);
+            Ok(())
+        })
+        .is_ok()
+    }
+
+    /// Whether anything in the open context is hidden (its faces, edges, groups and components).
+    pub fn has_hidden(&self) -> bool {
+        self.mesh.hidden.iter().any(|&h| h)
+            || !self.mesh.hidden_edges.is_empty()
+            || self.scene.ctx(&self.open).is_some_and(|c| c.instances.iter().any(|i| i.hidden))
+    }
+
+    /// The hidden groups and components of the open context, placed in the model as one mesh (View > Hidden Geometry draws
+    /// them faded).
+    pub fn hidden_parts(&self) -> Mesh {
+        let w = self.scene.world(&self.open);
+        let mut out = Mesh::new();
+        for i in self.hidden_instances() {
+            let shown = Instance { hidden: false, ..self.instances()[i] };
+            self.scene.flatten_instance(&shown, &w, &mut out);
+        }
+        out
+    }
+
+    /// The hidden groups and components of the open context (their numbers), for showing them with View > Hidden Geometry.
+    pub fn hidden_instances(&self) -> Vec<usize> {
+        self.scene.ctx(&self.open).map(|c| (0..c.instances.len()).filter(|&i| c.instances[i].hidden).collect()).unwrap_or_default()
     }
 
     /// Replaces the open context's geometry (Repair Solid), as one undo step.
@@ -2469,5 +2538,156 @@ mod tests {
         m.close_all();
         check(&mut m);
         assert_eq!(copies.len(), 1);
+    }
+
+    /// A 2 x 1 x 1 box of loose faces; the number of its top face.
+    fn loose_box() -> (Model, usize) {
+        let mut m = Model::new();
+        box_at(&mut m, 0.0);
+        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        (m, top)
+    }
+
+    #[test]
+    fn a_hidden_face_is_not_drawn_picked_or_exported() {
+        let (mut m, top) = loose_box();
+        let steps = m.undo.len();
+        assert_eq!(m.hide(&[top], &[], &[]).unwrap(), 1);
+        assert_eq!(m.undo.len(), steps + 1, "one undo step");
+        let mesh = m.mesh().to_mesh();
+        assert!(mesh.is_hidden(top));
+        assert!(mesh.face_triangles()[top].is_empty(), "not drawn");
+        assert!(!mesh.face_triangles_with(true)[top].is_empty(), "drawn faded when hidden geometry is shown");
+        // a ray straight down onto the top lands on the floor inside instead (faces are two-sided)
+        let hit = mesh.pick_face([1.0, 0.5, 5.0], [0.0, 0.0, -1.0]).unwrap().0;
+        assert_ne!(hit, top, "not picked");
+        let tris = mesh.face_triangles();
+        assert_ne!(mesh.pick_triangles(&tris, [1.0, 0.5, 5.0], [0.0, 0.0, -1.0]).unwrap().0, top, "not picked from what is drawn");
+        // not exported: five faces, and the scene an export writes has no top
+        assert_eq!(m.flatten().faces.len(), 5);
+        assert_eq!(m.document().without_hidden().root.mesh.faces.len(), 5);
+        assert_eq!(m.document().root.mesh.faces.len(), 6, "a save keeps it");
+        assert!(m.undo());
+        assert!(!m.mesh().to_mesh().is_hidden(top));
+        assert_eq!(m.flatten().faces.len(), 6);
+    }
+
+    #[test]
+    fn a_hidden_edge_is_not_drawn_or_snapped_to_but_its_faces_stay() {
+        let (mut m, _) = loose_box();
+        let mesh = m.mesh().to_mesh();
+        let all = mesh.visible_edges();
+        let (a, b) = all[0];
+        m.hide(&[], &[[b, a]], &[]).unwrap();
+        let mesh = m.mesh().to_mesh();
+        assert_eq!(mesh.visible_edges().len(), all.len() - 1);
+        assert!(!mesh.visible_edges().contains(&(a, b)));
+        assert!(mesh.edges_to_draw(true).contains(&(a, b)), "shown with hidden geometry");
+        assert_eq!(m.flatten().faces.len(), 6, "the faces are still there");
+        // an edge that is not there cannot be hidden, and nothing is recorded
+        let steps = m.undo.len();
+        assert!(m.hide(&[], &[[0, 0]], &[]).is_err());
+        assert_eq!(m.undo.len(), steps);
+    }
+
+    #[test]
+    fn a_hidden_loose_line_is_not_exported() {
+        let mut m = Model::new();
+        m.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        m.add_line([2.0, 0.0, 0.0], [3.0, 0.0, 0.0]).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let first = mesh.lines[0];
+        m.hide(&[], &[first], &[]).unwrap();
+        assert_eq!(m.flatten().lines.len(), 1);
+        assert_eq!(m.flatten().positions.len(), 2, "its corners go with it");
+        assert_eq!(m.mesh().to_mesh().visible_edges().len(), 1);
+    }
+
+    #[test]
+    fn hidden_flags_follow_their_faces_through_edits() {
+        let (mut m, top) = loose_box();
+        m.hide(&[top], &[], &[]).unwrap();
+        // erase a face numbered below the hidden one: the flag moves down with the top
+        let bottom = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] < -0.9).unwrap();
+        m.erase_face(bottom).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let hidden: Vec<usize> = (0..mesh.faces.len()).filter(|&f| mesh.is_hidden(f)).collect();
+        assert_eq!(hidden.len(), 1);
+        assert!(m.mesh().face_normal(hidden[0])[2] > 0.9, "still the top");
+        // a face with a line drawn across it splits in two, the halves hidden alike
+        let (mut m, top) = loose_box();
+        m.hide(&[top], &[], &[]).unwrap();
+        let before = m.mesh().face_count();
+        let split = m.split_face(top, m.mesh().face_vertices(top)[0], m.mesh().face_vertices(top)[2]).unwrap();
+        assert_eq!(m.mesh().face_count(), before + 1);
+        let mesh = m.mesh().to_mesh();
+        assert!(mesh.is_hidden(top) && mesh.is_hidden(split));
+    }
+
+    #[test]
+    fn a_hidden_face_does_not_merge_with_a_shown_one() {
+        let mut m = Model::new();
+        let a = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.add_rectangle([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.hide(&[a], &[], &[]).unwrap();
+        m.merge_coplanar().unwrap();
+        let mesh = m.mesh().to_mesh();
+        assert_eq!(mesh.faces.len(), 2, "kept apart");
+        assert_eq!((0..2).filter(|&f| mesh.is_hidden(f)).count(), 1);
+    }
+
+    #[test]
+    fn a_hidden_group_is_not_drawn_exported_or_used_by_the_solid_tools() {
+        let (mut m, ids) = box_groups(&[([0.0; 3], [2.0, 2.0, 2.0]), ([1.0, 0.0, 0.0], [2.0, 2.0, 2.0])]);
+        assert!((volume(&m.flatten()) - 16.0).abs() < 1e-9);
+        let steps = m.undo.len();
+        m.hide(&[], &[], &[ids[1]]).unwrap();
+        assert_eq!(m.undo.len(), steps + 1, "one undo step");
+        assert!((volume(&m.flatten()) - 8.0).abs() < 1e-9, "only the shown box");
+        assert!(m.parts().0.iter().find(|(i, _)| *i == ids[1]).is_none_or(|(_, mesh)| mesh.faces.is_empty()), "not drawn");
+        assert_eq!(m.document().without_hidden().root.instances.len(), 1);
+        assert_eq!(m.document().root.instances.len(), 2, "a save keeps it");
+        let err = m.solid_tool(ids[0], ids[1], SolidTool::Union).unwrap_err();
+        assert!(err.contains("hidden"), "{err}");
+        assert!(m.outer_shell(&[ids[0], ids[1]]).is_err());
+        assert_eq!(m.instances().len(), 2, "nothing changed");
+        assert_eq!(m.hidden_instances(), vec![ids[1]]);
+        // shown again, the tools take it
+        assert!(m.unhide_all());
+        assert!(m.solid_tool(ids[0], ids[1], SolidTool::Union).is_ok());
+    }
+
+    #[test]
+    fn hidden_faces_inside_a_group_are_left_out_and_break_the_solid() {
+        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0, 1.0, 1.0]), ([3.0, 0.0, 0.0], [1.0, 1.0, 1.0])]);
+        m.open(ids[0]).unwrap();
+        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        m.hide(&[top], &[], &[]).unwrap();
+        m.close_all();
+        assert_eq!(m.flatten().faces.len(), 11, "five and six faces");
+        let err = m.solid_tool(ids[0], ids[1], SolidTool::Union).unwrap_err();
+        assert!(err.contains("not a solid"), "an open box is no solid: {err}");
+    }
+
+    #[test]
+    fn unhide_all_is_one_step_and_nothing_when_nothing_is_hidden() {
+        let (mut m, top) = loose_box();
+        let steps = m.undo.len();
+        assert!(!m.unhide_all());
+        assert_eq!(m.undo.len(), steps, "nothing hidden, nothing recorded");
+        let (a, b) = m.mesh().to_mesh().visible_edges()[0];
+        m.hide(&[top], &[[a, b]], &[]).unwrap();
+        assert!(m.has_hidden());
+        let steps = m.undo.len();
+        assert!(m.unhide_all());
+        assert_eq!(m.undo.len(), steps + 1);
+        assert!(!m.has_hidden());
+        assert_eq!(m.flatten().faces.len(), 6);
+        assert!(m.undo());
+        assert!(m.has_hidden(), "one undo hides them again");
+        // Unhide on a selection
+        m.unhide(&[top], &[], &[]).unwrap();
+        assert!(!m.mesh().to_mesh().is_hidden(top));
+        assert!(m.mesh().to_mesh().edge_hidden(a, b));
     }
 }

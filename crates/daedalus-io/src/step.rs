@@ -1742,7 +1742,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
         }
         if top.is_none() {
             for pd in roots {
-                scene.root.instances.push(Instance { def: def_of[&pd], xf: Xform::IDENTITY });
+                scene.root.instances.push(Instance { def: def_of[&pd], xf: Xform::IDENTITY, hidden: false });
             }
         }
     }
@@ -2152,7 +2152,7 @@ impl<'f> Reader<'f> {
                 self.note("parts with no placement given (put at the origin)");
                 Xform::IDENTITY
             });
-            b.instances.push(Instance { def, xf });
+            b.instances.push(Instance { def, xf, hidden: false });
         }
         Context { mesh: b.mesh, instances: b.instances }
     }
@@ -2403,7 +2403,7 @@ impl<'f> Reader<'f> {
             Some(inv) => to.after(&inv),
             None => to,
         };
-        b.instances.push(Instance { def, xf });
+        b.instances.push(Instance { def, xf, hidden: false });
     }
 
     /// A shell's faces (`flip`: used the other way round, as an inner void or an oriented shell may be).
@@ -3200,7 +3200,7 @@ mod tests {
             turn([1.0, 2.0, 3.0], 137.0, [0.5, -0.25, 3.0]),
             Xform::translation([0.0, 0.0, -4.5]).after(&turn([1.0, 0.0, 0.0], 90.0, [0.0; 3])),
         ];
-        s.root.instances = places.iter().map(|&xf| Instance { def: 0, xf }).collect();
+        s.root.instances = places.iter().map(|&xf| Instance { def: 0, xf, hidden: false }).collect();
         let w = written(&s);
         assert_eq!(
             (n(&w.text, "PRODUCT"), n(&w.text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"), n(&w.text, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")),
@@ -3261,10 +3261,14 @@ mod tests {
         let mut s = Scene::from_mesh(root);
         s.defs.push(def("Leg", true, leg, Vec::new()));
         let legs = vec![
-            Instance { def: 0, xf: Xform::translation([0.05, 0.05, 0.0]) },
-            Instance { def: 0, xf: Xform::translation([1.1, 0.05, 0.0]) },
-            Instance { def: 0, xf: turn([0.0, 0.0, 1.0], 90.0, [1.125, 1.125, 0.0]).after(&Xform::translation([1.1, 1.1, 0.0])) },
-            Instance { def: 0, xf: Xform::translation([0.05, 1.1, 0.0]) },
+            Instance { def: 0, xf: Xform::translation([0.05, 0.05, 0.0]), hidden: false },
+            Instance { def: 0, xf: Xform::translation([1.1, 0.05, 0.0]), hidden: false },
+            Instance {
+                def: 0,
+                xf: turn([0.0, 0.0, 1.0], 90.0, [1.125, 1.125, 0.0]).after(&Xform::translation([1.1, 1.1, 0.0])),
+                hidden: false,
+            },
+            Instance { def: 0, xf: Xform::translation([0.05, 1.1, 0.0]), hidden: false },
         ];
         s.defs.push(def("Table", false, top, legs));
         let mut shelf_def = def("Shelf 'A' \"Tür\" \\ #1 € 😀", true, shelf, Vec::new());
@@ -3273,10 +3277,10 @@ mod tests {
         s.defs.push(shelf_def);
         s.defs.push(def("", false, triangle, Vec::new()));
         s.root.instances = vec![
-            Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]) },
-            Instance { def: 0, xf: turn([1.0, 2.0, 3.0], 37.0, [0.5, 0.5, 0.0]) },
-            Instance { def: 2, xf: Xform::translation([0.0, 5.0, 1.0]).after(&turn([0.0, 0.0, 1.0], 90.0, [0.0; 3])) },
-            Instance { def: 3, xf: Xform::IDENTITY },
+            Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false },
+            Instance { def: 0, xf: turn([1.0, 2.0, 3.0], 37.0, [0.5, 0.5, 0.0]), hidden: false },
+            Instance { def: 2, xf: Xform::translation([0.0, 5.0, 1.0]).after(&turn([0.0, 0.0, 1.0], 90.0, [0.0; 3])), hidden: false },
+            Instance { def: 3, xf: Xform::IDENTITY, hidden: false },
         ];
 
         let w = written(&s);
@@ -3311,7 +3315,7 @@ mod tests {
         let mirror = Xform::from_fn(|p| [1.0 - p[0], p[1], p[2]]);
         let stretch = turn([0.0, 0.0, 1.0], 30.0, [0.0; 3]).after(&Xform::from_fn(|p| [2.0 * p[0], p[1] + 1.0, 0.5 * p[2]]));
         let slant = Xform::from_fn(|p| [p[0] + 0.5 * p[1], p[1] - 2.0, p[2]]);
-        s.root.instances = [Xform::IDENTITY, mirror, stretch, slant].iter().map(|&xf| Instance { def: 0, xf }).collect();
+        s.root.instances = [Xform::IDENTITY, mirror, stretch, slant].iter().map(|&xf| Instance { def: 0, xf, hidden: false }).collect();
         let w = written(&s);
         assert_eq!(w.products, 5, "the model, the bracket, and three brackets reshaped");
         assert_eq!(w.left_out, vec!["3 scaled or mirrored copies (each written as a part of its own)".to_string()]);
@@ -3332,7 +3336,10 @@ mod tests {
         let mut ghost = def("Ghost", true, cube(1.0), Vec::new());
         ghost.attributes = vec![a("Hidden", "true")];
         let mut s = Scene { defs: vec![post, ghost], ..Default::default() };
-        s.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY }, Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]) }];
+        s.root.instances = vec![
+            Instance { def: 0, xf: Xform::IDENTITY, hidden: false },
+            Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false },
+        ];
         let drawn = s.flatten();
         assert_eq!(drawn.faces.len(), 18, "three posts, no ghost");
         let w = written(&s);
@@ -3439,8 +3446,8 @@ mod tests {
         m.lines.push([1, v]);
         let mut s = Scene::default();
         s.defs.push(def("Box", true, m, Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [2.0 * p[0], p[1], 3.0 * p[2]]) });
-        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [-p[0], p[1], p[2]]) });
+        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [2.0 * p[0], p[1], 3.0 * p[2]]), hidden: false });
+        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [-p[0], p[1], p[2]]), hidden: false });
         let w = written(&s);
         let back = read_back(&w).scene.flatten();
         let flat = s.flatten();
@@ -3619,7 +3626,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Scene::from_mesh(cube(1.0));
         s.defs.push(def("Box", true, cube(0.5), Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]) });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false });
         for name in ["model.step", "model.STP"] {
             let path = dir.join(name);
             crate::save_scene(&s, &path).unwrap();

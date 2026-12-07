@@ -167,6 +167,14 @@ impl Default for SaveOptions {
 /// is refused, the file left as it was.
 pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &SaveOptions) -> Result<Vec<String>, IoError> {
     use formats::Format;
+    // only a .ddls keeps what is hidden; every other format is written without it
+    let shown;
+    let scene = if scene.has_hidden() && Format::of(path) != Some(Format::Native) {
+        shown = scene.without_hidden();
+        &shown
+    } else {
+        scene
+    };
     match Format::of(path) {
         Some(Format::Native) => {
             std::fs::write(path, native::write_scene_units(scene, opts.units))?;
