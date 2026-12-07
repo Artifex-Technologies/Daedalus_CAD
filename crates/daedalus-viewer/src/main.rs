@@ -506,7 +506,7 @@ impl State {
                     }
                     self.replace(&r.scene, file);
                     self.message = Some(format!("{verb} {} (lengths in {}).", short(path), self.tools.units.name().to_lowercase()));
-                    self.not_all_read(path, &r.skipped, &[], "STEP", import);
+                    self.not_all_read(path, &r.skipped, &r.notes, "STEP", import);
                 }
                 Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
             }
