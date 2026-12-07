@@ -27,7 +27,7 @@ fn globs(f: Format) -> Vec<&'static str> {
         Format::Stl => vec!["*.stl"],
         Format::Dae => vec!["*.dae"],
         Format::Dxf => vec!["*.dxf"],
-        Format::Gltf => vec!["*.glb"],
+        Format::Gltf => vec!["*.glb", "*.gltf"],
     }
 }
 
@@ -64,6 +64,7 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
             ("DXF", vec!["*.dxf"]),
             ("COLLADA (.dae)", vec!["*.dae"]),
             ("glTF binary (.glb)", vec!["*.glb"]),
+            ("glTF text (.gltf)", vec!["*.gltf"]),
         ],
     }
 }

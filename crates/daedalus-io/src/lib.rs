@@ -212,7 +212,8 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
 /// Exports a mesh, choosing the exporter from the file extension.
 pub fn export_mesh(mesh: &Mesh, path: &Path) -> Result<(), IoError> {
     let ext = extension(path).ok_or_else(|| IoError::Unsupported("no file extension".into()))?;
-    let exporters: [&dyn MeshExporter; 7] = [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &gltf::Gltf, &step::Step];
+    let exporters: [&dyn MeshExporter; 8] =
+        [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &gltf::Gltf, &gltf::GltfText, &step::Step];
     let exporter =
         exporters.iter().find(|e| e.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
     std::fs::write(path, exporter.export(mesh)?)?;
