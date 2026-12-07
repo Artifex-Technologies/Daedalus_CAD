@@ -56,6 +56,12 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   the middle of the selection, or across a face you click next (Ctrl on the click copies too). The faces' winding is turned
   round with the flip, so a mirrored solid is still a closed solid facing outward; a group or component is flipped by its
   transform, so its copies elsewhere do not change.
+- Chamfer and Fillet (Tools menu and toolbar): click the edges of a closed solid (flat faces; Select picks edges too; a click
+  on a picked edge lets it go), then type the distance across the faces, or the radius, and press Enter: one undo step. A
+  chamfer is one flat cut; a fillet is a rounded strip of equal segments (the Measurements box takes `12s` for the
+  segments, 8 to start), recognised as an arc on the end faces, with soft edges across it so it shades smooth. Convex edges lose
+  material, concave edges gain it. Edges that share a corner are done one at a time; a size too large for the faces is
+  refused with the reason.
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type. 3D Text: type the words, height and depth, then click a face

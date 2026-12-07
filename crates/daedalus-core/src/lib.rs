@@ -4,6 +4,7 @@ mod collapse;
 pub mod csg;
 pub mod curve;
 pub mod dynamic;
+pub mod fillet;
 pub mod halfedge;
 pub mod imprint;
 pub mod inspect;
