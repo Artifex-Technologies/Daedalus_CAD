@@ -13,6 +13,8 @@ use std::path::Path;
 pub mod dae;
 pub mod dxf;
 pub mod dxf2d;
+#[cfg(feature = "fbx")]
+pub mod fbx;
 pub mod formats;
 pub mod gltf;
 pub mod image_io;
@@ -69,7 +71,10 @@ pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
     if ext == "dskp" {
         return Ok(skp::read(&std::fs::read(path)?)?.flatten());
     }
-    let importers: [&dyn MeshImporter; 6] = [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &step::Step];
+    #[cfg_attr(not(feature = "fbx"), allow(unused_mut))]
+    let mut importers: Vec<&dyn MeshImporter> = vec![&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &step::Step];
+    #[cfg(feature = "fbx")]
+    importers.push(&fbx::Fbx);
     let importer =
         importers.iter().find(|i| i.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
     importer.import(&std::fs::read(path)?)
@@ -88,7 +93,7 @@ pub fn open_scene_units(path: &Path) -> Result<(daedalus_core::scene::Scene, Opt
     open_scene_units_up(path, UpAxis::Z)
 }
 
-/// Which way is up in a file that does not say (OBJ, STL). Daedalus is Z-up; a model made Y-up (most game and animation
+/// Which way is up in a file that does not say (OBJ, STL, FBX). Daedalus is Z-up; a model made Y-up (most game and animation
 /// tools) lies on its back until it is turned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpAxis {
@@ -101,7 +106,7 @@ impl UpAxis {
     /// Whether this choice means anything for the file's ending: the formats that do not name an up axis themselves. DAE
     /// names its own, STEP, DXF and Daedalus files are Z-up by their nature, and glTF is left as it is.
     pub fn applies_to(path: &Path) -> bool {
-        matches!(extension(path).as_deref(), Some("obj" | "stl"))
+        matches!(extension(path).as_deref(), Some("obj" | "stl" | "fbx"))
     }
 
     /// Turns a model drawn with this axis up into Z-up: (x, y, z) -> (x, -z, y) for Y-up, a rotation (nothing is mirrored).

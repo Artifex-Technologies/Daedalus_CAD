@@ -123,7 +123,7 @@ Known limitations: no hide, layers or scenes; no sheet layouts with vector PDF/D
 | JPEG/PNG/TIFF/BMP/DIB | load | `image` crate |
 | PSD | load | flattened composite only (`psd` crate) |
 | PDF | not supported | `pdfium-render` needs the pdfium library at runtime |
-| FBX | not supported | `fbxcel` |
+| FBX | import (optional) | meshes only, binary FBX 7.x, behind the cargo feature `fbx` (`cargo build -p daedalus-viewer --features fbx`; off by default so the plain build stays lean). Reads each mesh's vertices and polygons, scaled to metres by the file's unit; models and their transforms, materials, animation and the text form of FBX are not read; the up-axis choice for OBJ and STL applies to it. Uses the pure-Rust `fbxcel` crate (MIT or Apache-2.0) |
 | Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again); `.daedalus`, its earlier name, still opens and saves under its own name |
 | SKP | import | through `tools/skp-convert` (OpenSKP, installed apart), which writes `.dskp` for Daedalus to read |
 | STEP (`.step`, `.stp`) | read (flat faces) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units. Curved faces (cylinders, B-splines...) are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |

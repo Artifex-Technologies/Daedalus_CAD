@@ -59,7 +59,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   (ear clipping), `inspect` (solid checks and repair), `sheetmetal` (flat patterns)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, assemblies, colours, units, loose lines as wireframe, soft edges in an
-  invisible "Soft edges" layer; STL, OBJ, DXF, DAE), `formats.rs` (where Save writes, what each format leaves out),
+  invisible "Soft edges" layer; STL, OBJ, DXF, DAE; FBX meshes in `fbx.rs` behind the `fbx` feature, off by default), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
 - `crates/daedalus-app`: CLI (`inspect`, `flatten`, stats)
 - `crates/daedalus-sheet`: exact solids (B-rep) on SolidCraft's kernel (MIT/Apache, git dependency pinned to commit
