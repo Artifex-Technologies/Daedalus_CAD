@@ -156,7 +156,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if !scene.textures.is_empty() {
         out.push(count(scene.textures.len(), "texture", "textures"));
     }
-    if !flat.lines.is_empty() && format != Format::Gltf {
+    if !flat.lines.is_empty() && !matches!(format, Format::Gltf | Format::Dxf) {
         out.push(count(flat.lines.len(), "loose line", "loose lines"));
     }
     let edges: std::collections::HashSet<(u32, u32)> = flat.edges().into_iter().collect();
@@ -324,6 +324,7 @@ mod tests {
                 "the length unit (the file holds plain numbers, in metres)"
             ]
         );
+        assert!(left_out(Format::Dxf, &s).iter().all(|l| !l.contains("loose line")), "DXF writes loose lines as LINEs");
         // glTF keeps colours, loose lines and the unit (it is always metres), and writes triangles
         assert_eq!(
             left_out(Format::Gltf, &s),
