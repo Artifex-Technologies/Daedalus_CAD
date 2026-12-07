@@ -1065,6 +1065,9 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
     if !n.axes.is_default() {
         out.push("the drawing axes".into());
     }
+    if n.stress.is_some() {
+        out.push("the Stress Test study and its results".into());
+    }
     if !scene.textures.is_empty() {
         out.push(format!("{} (the faces keep their colours)", count(scene.textures.len(), "texture", "textures")));
     }

@@ -28,6 +28,8 @@
 //! guide line 0 0 0 1 0 0            notes (version 3): guide point x y z, guide line x y z dx dy dz,
 //! dim 0 0 0 1 0 0 0 -0.3 0          dim a b offset, text point at "words", section point normal on|off (one line each, one on at most),
 //! axes 0 0 0 1 0 0 0 1 0 0 0 1      axes origin red green blue
+//! stress "text"                    one line of a saved Stress Test study and its results, in the order written (version 9);
+//!                                   the viewer writes and reads what the lines say, this format only keeps them
 //! ```
 //!
 //! The first line names the format and its version. A reader refuses a newer version instead of guessing, and keeps working for
@@ -41,8 +43,8 @@ use daedalus_core::units::Units;
 use daedalus_core::{Mesh, Paint};
 
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
-/// hidden (`hf`, `he`, an instance's `hidden`).
-pub const VERSION: u32 = 8;
+/// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`).
+pub const VERSION: u32 = 9;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -330,6 +332,16 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 let c = numbers(rest, 12, "axes are an origin and three directions", n)?;
                 scene.notes.axes = Axes { origin: p3(&c), dirs: [p3(&c[3..]), p3(&c[6..]), p3(&c[9..])] };
             }
+            "stress" if version >= 9 => {
+                if rest.len() != 1 {
+                    return Err(IoError::Parse(format!("line {n}: a stress line is one quoted text")));
+                }
+                let t = scene.notes.stress.get_or_insert_with(String::new);
+                if !t.is_empty() {
+                    t.push('\n');
+                }
+                t.push_str(&rest[0]);
+            }
             "units" if version >= 7 => {
                 let u = rest.first().and_then(|k| Units::from_key(k));
                 units = Some(u.ok_or_else(|| IoError::Parse(format!("line {n}: units are mm, cm, m, in or ft-in")))?);
@@ -447,7 +459,9 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     let hidden = std::iter::once(&scene.root)
         .chain(scene.defs.iter().map(|d| &d.ctx))
         .any(|c| c.mesh.has_hidden() || c.instances.iter().any(|i| i.hidden));
-    let version = if hidden {
+    let version = if scene.notes.stress.is_some() {
+        9
+    } else if hidden {
         8
     } else if units != Units::Metres {
         7
@@ -511,6 +525,11 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     }
     for t in &scene.textures {
         s.push_str(&format!("texture {} {} {} {}\n", quote(&t.name), quote(&t.path), t.size[0], t.size[1]));
+    }
+    if let Some(t) = &n.stress {
+        for line in t.split('\n') {
+            s.push_str(&format!("stress {}\n", quote(line)));
+        }
     }
     if !n.axes.is_default() {
         let a = n.axes;
@@ -633,7 +652,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 9\n").contains("newer Daedalus"), "{}", e("daedalus 9\n"));
+        assert!(e("daedalus 10\n").contains("newer Daedalus"), "{}", e("daedalus 10\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -754,6 +773,27 @@ mod tests {
         assert!(e("daedalus 8\nv 0 0 0\nhe 0 4\n").contains("vertex 4 is not defined"));
         // read as a plain mesh, what is hidden is left out: the top level's 6 - 2 faces, and the shown copy's 6 - 1
         assert_eq!(Native.import(&bytes).unwrap().faces.len(), 4 + 5);
+    }
+
+    #[test]
+    fn a_stress_study_is_saved_as_version_9_and_read_back() {
+        let mut s = Scene::from_mesh(cube());
+        assert!(s.is_plain());
+        s.notes.stress = Some("stress 1\ncase \"Case #1\" 100\n\\ back \"quoted\"\nlast line".into());
+        assert!(!s.is_plain(), "a study is a note of the model");
+        let bytes = write_scene(&s);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with("daedalus 9\n"), "{text}");
+        assert_eq!(text.matches("\nstress \"").count(), 4, "one line each");
+        assert_eq!(read_scene(&bytes).unwrap(), s, "the lines come back as they were written");
+        // a model without a study is still written in the oldest version that holds it, and an older file reads without one
+        s.notes.stress = None;
+        assert!(String::from_utf8(write_scene(&s)).unwrap().starts_with("daedalus 1\n"));
+        let old = read_scene(b"daedalus 8\nv 0 0 0\n").unwrap();
+        assert_eq!(old.notes.stress, None);
+        let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
+        assert!(e("daedalus 8\nv 0 0 0\nstress \"x\"\n").contains("unknown entry"), "the study needs version 9");
+        assert!(e("daedalus 9\nv 0 0 0\nstress a b\n").contains("one quoted text"));
     }
 
     #[test]
