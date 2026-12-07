@@ -85,7 +85,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 ### Conventions
 - Every kernel or format feature gets a unit test. Solids are verified with **signed volume and Euler
   characteristic**; flat patterns are cross-checked against bend deduction by hand-computed numbers.
-- Edits are atomic undo steps; a failed edit must leave the model unchanged (`Model::edit`).
+- Edits are atomic undo steps; a failed edit must leave the model unchanged (`Model::edit`). An undo step keeps the model in parts (the geometry being edited, the loose geometry, each definition, the notes, layers and scenes), and a part an edit did not change is shared with the step before it (`Arc`, found by comparing), so a step costs what the edit changed. Measure with `cargo test --release -p daedalus-core --test undo_bench -- --ignored --nocapture`.
 - Face indices are not stable (every edit that removes or adds faces renumbers them); a face's identity is (`FaceId`, `HalfEdgeMesh::face_id`). It stays with the face through Push/Pull (the pushed face keeps it on its far side; new walls and the base left behind get new ones), merging coplanar faces (the merged face keeps the first joined face's), repair, collapse, fillet and erasing other faces; a split gives the new half a new one. `face_index` and `face_indices` find a face again by identity: use them where a face is tracked across an edit (the selection, Stress Test picks, `Model::settle_layers`). Numbers are never given out twice in a session (a global counter, kept ahead of what a file holds).
 - Importers/exporters stay behind the traits. Formats with licence or SDK constraints (DWG, SKP, FBX) go in
   optional, feature-gated modules.
