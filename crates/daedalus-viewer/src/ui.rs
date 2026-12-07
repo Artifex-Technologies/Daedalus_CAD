@@ -50,6 +50,10 @@ pub enum UiAction {
     /// Hide the selection (right-click, Edit > Hide); show the selected hidden things again (right-click, Edit > Unhide >
     /// Selected, while hidden geometry is shown); Edit > Unhide > All; View > Hidden Geometry.
     Hide,
+    /// Edit > Mirror: the selection flipped across the plane through its middle square to red, green or blue (0, 1, 2),
+    /// as a copy or not; or across the face clicked next (`MirrorPick`).
+    MirrorAxis(usize, bool),
+    MirrorPick(bool),
     UnhideSelected,
     UnhideAll,
     HiddenGeometry,
@@ -790,6 +794,26 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     actions.push(UiAction::Hide);
                     ui.close_menu();
                 }
+                ui.menu_button("Mirror", |ui| {
+                    let on = v.editable && v.has_selection;
+                    for (copy, head) in [(false, "Flip"), (true, "Copy")] {
+                        for (axis, name) in ["Red", "Green", "Blue"].into_iter().enumerate() {
+                            let text = format!("{head} across {name} plane");
+                            if ui.add_enabled(on, egui::Button::new(text)).clicked() {
+                                actions.push(UiAction::MirrorAxis(axis, copy));
+                                ui.close_menu();
+                            }
+                        }
+                        let text = format!("{head} across a face…");
+                        if ui.add_enabled(on, egui::Button::new(text)).clicked() {
+                            actions.push(UiAction::MirrorPick(copy));
+                            ui.close_menu();
+                        }
+                        if !copy {
+                            ui.separator();
+                        }
+                    }
+                });
                 ui.menu_button("Unhide", |ui| {
                     if ui.add_enabled(v.editable && v.selection_hidden, egui::Button::new("Selected")).clicked() {
                         actions.push(UiAction::UnhideSelected);

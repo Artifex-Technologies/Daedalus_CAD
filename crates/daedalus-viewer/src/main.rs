@@ -73,6 +73,8 @@ struct State {
     info_open: bool,
     /// View > Hidden Geometry: hidden faces, edges, groups and components are drawn faded, and can be picked (to unhide them).
     show_hidden: bool,
+    /// Edit > Mirror > "across a face": the next click on a face picks the plane (whether to leave a copy).
+    mirror_pick: Option<bool>,
     /// The Dynamic Components panels are open; what they hand back (a whole new attribute list).
     attributes_open: bool,
     options_open: bool,
@@ -259,6 +261,7 @@ impl State {
             context_fresh: false,
             info_open: false,
             show_hidden: false,
+            mirror_pick: None,
             attributes_open: false,
             options_open: false,
             dc_out: std::cell::RefCell::new(None),
@@ -1692,6 +1695,16 @@ impl State {
             return;
         }
         self.message = None;
+        if let Some(copy) = self.mirror_pick.take() {
+            match c.hit.filter(|h| h.face.is_some()) {
+                Some(h) => self.mirror_selected(h.point, h.plane.normal, copy || self.modifiers.control_key()),
+                None => {
+                    self.message = Some("Mirror: click a face of what is being edited; nothing was changed.".into());
+                    self.mirror_pick = Some(copy);
+                }
+            }
+            return;
+        }
         // double- and triple-clicks: within half a second, a few pixels apart
         let now = std::time::Instant::now();
         let (n, at, pos) = self.clicks;
@@ -2071,6 +2084,19 @@ impl State {
         self.refresh();
     }
 
+    /// Mirror on the selection: flipped across the plane through `point` square to `normal`, or copied across it.
+    fn mirror_selected(&mut self, point: [f64; 3], normal: [f64; 3], copy: bool) {
+        if self.readonly.is_some() || !self.tools.has_selection() {
+            return;
+        }
+        match self.model.mirror(&self.tools.selected, &self.tools.instances, point, normal, copy) {
+            Ok(_) => {}
+            Err(e) => self.message = Some(format!("Not mirrored: {e}.")),
+        }
+        self.tools.model_changed();
+        self.after_edit();
+    }
+
     /// Hide on the selection (right-click, Edit > Hide), or, with `show`, Unhide on it.
     fn hide_selected(&mut self, show: bool) {
         if self.readonly.is_some() || !self.tools.has_selection() {
@@ -2385,6 +2411,20 @@ impl State {
             UiAction::MakeGroup => self.make_group(false),
             UiAction::Erase => self.erase_selected(),
             UiAction::Hide => self.hide_selected(false),
+            UiAction::MirrorAxis(axis, copy) => {
+                let at = self.model.selection_centre(&self.tools.selected, &self.tools.instances);
+                if let (Some(at), true) = (at, self.readonly.is_none()) {
+                    let mut normal = [0.0; 3];
+                    normal[axis] = 1.0;
+                    self.mirror_selected(at, normal, copy);
+                }
+            }
+            UiAction::MirrorPick(copy) => {
+                if self.readonly.is_none() && self.tools.has_selection() {
+                    self.mirror_pick = Some(copy);
+                    self.message = Some("Mirror: click the face to flip across (Esc cancels).".into());
+                }
+            }
             UiAction::UnhideSelected => self.hide_selected(true),
             UiAction::UnhideAll => {
                 if self.readonly.is_none() && self.model.unhide_all() {
@@ -2664,6 +2704,8 @@ impl State {
                 } else if self.tools.tool == Tool::Select && !self.tools.has_selection() && self.model.open_depth() > 0 {
                     // nothing left to cancel: Esc closes the open group
                     self.close_group();
+                } else if self.mirror_pick.take().is_some() {
+                    self.message = None;
                 } else {
                     self.tools.cancel();
                     self.message = None;
