@@ -434,6 +434,7 @@ fn context(b: &Block, colors: &HashMap<i64, [u8; 3]>, scene: &mut Scene, ids: &H
                 def: d,
                 xf: Xform([[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]]),
                 hidden: false,
+                layer: 0,
             })
         })
         .collect();
@@ -466,8 +467,8 @@ fn context(b: &Block, colors: &HashMap<i64, [u8; 3]>, scene: &mut Scene, ids: &H
         });
         let d = scene.defs.len() - 1;
         match holder {
-            None => instances.push(Instance { def: d, xf: Xform::IDENTITY, hidden: false }),
-            Some(h) => scene.defs[h].ctx.instances.push(Instance { def: d, xf: Xform::IDENTITY, hidden: false }),
+            None => instances.push(Instance { def: d, xf: Xform::IDENTITY, hidden: false, layer: 0 }),
+            Some(h) => scene.defs[h].ctx.instances.push(Instance { def: d, xf: Xform::IDENTITY, hidden: false, layer: 0 }),
         }
         holder = Some(d);
     }

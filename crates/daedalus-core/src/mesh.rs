@@ -34,6 +34,14 @@ pub struct Mesh {
     pub hidden: Vec<bool>,
     /// Hide: the edges (face edges and loose lines) that are hidden, as vertex pairs. Only edges that are still there count.
     pub hidden_edges: Vec<[u32; 2]>,
+    /// Layers: the layer each face is on (an index into the scene's layers; 0 is Layer0). May be shorter than `faces`: the rest
+    /// are on Layer0.
+    pub face_layers: Vec<u16>,
+    /// The layer of each edge (face edges and loose lines, as vertex pairs) that is not on Layer0.
+    pub edge_layers: Vec<([u32; 2], u16)>,
+    /// The layers that are switched off, as the scene has them (`Scene::sync_layers` keeps this up to date): what is on one
+    /// is hidden the way Hide hides it, but View > Hidden Geometry does not show it.
+    pub layers_off: Vec<u16>,
     /// The openings in each face (a wall's window): loops of vertices wound the other way round from the face's outline, in
     /// the face's plane and inside it. May be shorter than `faces`: the rest have none.
     pub holes: Vec<Vec<Vec<u32>>>,
@@ -70,9 +78,21 @@ impl Mesh {
         self.colors[f] = c;
     }
 
-    /// Whether face `f` is hidden.
+    /// Whether face `f` is not shown: hidden (Hide), or on a layer that is switched off. Not drawn, picked, snapped to,
+    /// exported or counted by the solid tools.
     pub fn is_hidden(&self, f: usize) -> bool {
+        self.hide_flag(f) || self.face_off(f)
+    }
+
+    /// Whether Hide hid face `f` (what a `.ddls` file records, and Unhide undoes).
+    pub fn hide_flag(&self, f: usize) -> bool {
         self.hidden.get(f).copied().unwrap_or(false)
+    }
+
+    /// Whether face `f` is drawn, and may be picked: not on a layer switched off, and not hidden unless `show_hidden`
+    /// (View > Hidden Geometry).
+    pub fn is_shown(&self, f: usize, show_hidden: bool) -> bool {
+        !self.face_off(f) && (show_hidden || !self.hide_flag(f))
     }
 
     /// Hides or shows face `f`.
@@ -89,8 +109,13 @@ impl Mesh {
         }
     }
 
-    /// Whether the edge between vertices `a` and `b` is hidden.
+    /// Whether the edge between vertices `a` and `b` is not shown: hidden, or on a layer that is switched off.
     pub fn edge_hidden(&self, a: u32, b: u32) -> bool {
+        self.edge_hide_flag(a, b) || self.edge_off(a, b)
+    }
+
+    /// Whether Hide hid the edge between `a` and `b`.
+    pub fn edge_hide_flag(&self, a: u32, b: u32) -> bool {
         self.hidden_edges.iter().any(|&[x, y]| (x == a && y == b) || (x == b && y == a))
     }
 
@@ -102,20 +127,62 @@ impl Mesh {
         }
     }
 
-    /// Whether anything in this mesh is hidden.
-    pub fn has_hidden(&self) -> bool {
+    /// The layer face `f` is on.
+    pub fn layer_of(&self, f: usize) -> u16 {
+        self.face_layers.get(f).copied().unwrap_or(0)
+    }
+
+    /// Puts face `f` on `layer`.
+    pub fn set_layer(&mut self, f: usize, layer: u16) {
+        set_face_layer(&mut self.face_layers, f, layer);
+    }
+
+    /// The layer the edge between `a` and `b` is on.
+    pub fn edge_layer(&self, a: u32, b: u32) -> u16 {
+        edge_layer_of(&self.edge_layers, a, b)
+    }
+
+    /// Puts the edge between `a` and `b` (a face edge or a loose line) on `layer`.
+    pub fn set_edge_layer(&mut self, a: u32, b: u32, layer: u16) {
+        set_edge_layer_in(&mut self.edge_layers, a, b, layer);
+    }
+
+    /// Whether face `f` is on a layer that is switched off.
+    pub fn face_off(&self, f: usize) -> bool {
+        !self.layers_off.is_empty() && self.layers_off.contains(&self.layer_of(f))
+    }
+
+    /// Whether the edge between `a` and `b` is on a layer that is switched off.
+    pub fn edge_off(&self, a: u32, b: u32) -> bool {
+        !self.layers_off.is_empty() && self.layers_off.contains(&self.edge_layer(a, b))
+    }
+
+    /// Whether anything here is on a layer that is switched off.
+    pub fn has_layer_off(&self) -> bool {
+        !self.layers_off.is_empty()
+            && (self.face_layers.iter().any(|l| self.layers_off.contains(l))
+                || self.edge_layers.iter().any(|(_, l)| self.layers_off.contains(l)))
+    }
+
+    /// Whether anything in this mesh is hidden by Hide.
+    pub fn has_hide_flags(&self) -> bool {
         self.hidden.iter().any(|&h| h) || !self.hidden_edges.is_empty()
     }
 
-    /// Everything shown again (Unhide All). Returns whether anything was hidden.
+    /// Whether anything in this mesh is not shown: hidden, or on a layer that is switched off.
+    pub fn has_hidden(&self) -> bool {
+        self.has_hide_flags() || self.has_layer_off()
+    }
+
+    /// Everything shown again (Unhide All). Returns whether anything was hidden. A layer switched off stays off.
     pub fn show_all(&mut self) -> bool {
-        let was = self.has_hidden();
+        let was = self.has_hide_flags();
         self.hidden.clear();
         self.hidden_edges.clear();
         was
     }
 
-    /// This mesh without what is hidden: the hidden faces and the hidden loose lines go (a hidden face edge stays while a
+    /// This mesh without what is not shown: the hidden faces and the hidden loose lines go (a hidden face edge stays while a
     /// shown face has it, hidden still), and the vertices nothing uses any more. What is exported, drawn and counted is this.
     pub fn without_hidden(&self) -> Mesh {
         if !self.has_hidden() {
@@ -132,6 +199,8 @@ impl Mesh {
         m.seams.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
         // a hidden edge of a shown face stays hidden
         m.hidden_edges.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
+        let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
+        m.edge_layers.retain(|&([a, b], _)| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
         m.compact();
         m
     }
@@ -175,6 +244,9 @@ impl Mesh {
         }
         if f < self.hidden.len() {
             self.hidden.remove(f);
+        }
+        if f < self.face_layers.len() {
+            self.face_layers.remove(f);
         }
         let holes = if f < self.holes.len() { self.holes.remove(f) } else { Vec::new() };
         (self.faces.remove(f), holes)
@@ -228,10 +300,15 @@ impl Mesh {
 
     /// [`Mesh::visible_edges`]; with `show_hidden` the hidden edges are in it too (View > Hidden Geometry).
     pub fn edges_to_draw(&self, show_hidden: bool) -> Vec<(u32, u32)> {
-        let hidden = if show_hidden {
-            sorted_pairs(self.seams.iter().copied())
+        let off: Vec<[u32; 2]> = if self.layers_off.is_empty() {
+            Vec::new()
         } else {
-            sorted_pairs(self.seams.iter().chain(&self.hidden_edges).copied())
+            self.edge_layers.iter().filter(|(_, l)| self.layers_off.contains(l)).map(|&(e, _)| e).collect()
+        };
+        let hidden = if show_hidden {
+            sorted_pairs(self.seams.iter().chain(&off).copied())
+        } else {
+            sorted_pairs(self.seams.iter().chain(&self.hidden_edges).chain(&off).copied())
         };
         // both sorted, so walked side by side (an imported model has tens of thousands of seams)
         let mut seam = hidden.iter().peekable();
@@ -269,7 +346,7 @@ impl Mesh {
 
     /// [`Mesh::face_triangles`]; with `show_hidden` the hidden faces have theirs too (View > Hidden Geometry).
     pub fn face_triangles_with(&self, show_hidden: bool) -> Vec<Vec<[u32; 3]>> {
-        (0..self.faces.len()).map(|f| if !show_hidden && self.is_hidden(f) { Vec::new() } else { self.triangulate_face(f) }).collect()
+        (0..self.faces.len()).map(|f| if !self.is_shown(f, show_hidden) { Vec::new() } else { self.triangulate_face(f) }).collect()
     }
 
     /// [`Mesh::pick_face`] with the triangles already worked out ([`Mesh::face_triangles`] of this mesh): no ear clipping
@@ -336,6 +413,10 @@ impl Mesh {
         self.lines.extend(other.lines.iter().map(|l| l.map(|v| v + base)));
         self.seams.extend(other.seams.iter().map(|l| l.map(|v| v + base)));
         self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| v + base)));
+        self.edge_layers.extend(other.edge_layers.iter().map(|&(l, n)| (l.map(|v| v + base), n)));
+        for (i, &l) in other.face_layers.iter().enumerate() {
+            self.set_layer(faces_before + i, l);
+        }
         for (i, c) in other.colors.iter().enumerate() {
             if c.is_some() {
                 self.set_color(faces_before + i, *c);
@@ -376,6 +457,10 @@ impl Mesh {
         self.lines.extend(other.lines.iter().map(|l| l.map(|v| map[v as usize])));
         self.seams.extend(other.seams.iter().map(|l| l.map(|v| map[v as usize])));
         self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| map[v as usize])));
+        self.edge_layers.extend(other.edge_layers.iter().map(|&(l, n)| (l.map(|v| map[v as usize]), n)));
+        for (i, &l) in other.face_layers.iter().enumerate() {
+            self.set_layer(faces_before + i, l);
+        }
         for (i, c) in other.colors.iter().enumerate() {
             if c.is_some() {
                 self.set_color(faces_before + i, *c);
@@ -507,12 +592,16 @@ impl Mesh {
             lines: self.lines.clone(),
             seams: self.seams.clone(),
             hidden_edges: self.hidden_edges.clone(),
+            edge_layers: self.edge_layers.clone(),
+            layers_off: self.layers_off.clone(),
             ..Default::default()
         };
         let mut part = Mesh {
             positions: self.positions.clone(),
             seams: self.seams.clone(),
             hidden_edges: self.hidden_edges.clone(),
+            edge_layers: self.edge_layers.clone(),
+            layers_off: self.layers_off.clone(),
             ..Default::default()
         };
         for (i, f) in self.faces.iter().enumerate() {
@@ -520,7 +609,8 @@ impl Mesh {
             side.faces.push(f.clone());
             let n = side.faces.len() - 1;
             side.set_color(n, self.color_of(i));
-            side.set_hidden(n, self.is_hidden(i));
+            side.set_hidden(n, self.hide_flag(i));
+            side.set_layer(n, self.layer_of(i));
             side.set_holes(n, self.holes_of(i).to_vec());
         }
         for m in [&mut rest, &mut part] {
@@ -528,6 +618,7 @@ impl Mesh {
             m.seams.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
             let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
             m.hidden_edges.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
+            m.edge_layers.retain(|&([a, b], _)| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
             m.compact();
         }
         (rest, part)
@@ -544,6 +635,7 @@ impl Mesh {
             .chain(self.lines.iter().flatten())
             .chain(self.seams.iter().flatten())
             .chain(self.hidden_edges.iter().flatten())
+            .chain(self.edge_layers.iter().flat_map(|(e, _)| e))
         {
             used[*v as usize] = true;
         }
@@ -564,7 +656,49 @@ impl Mesh {
         for l in self.lines.iter_mut().chain(self.seams.iter_mut()).chain(self.hidden_edges.iter_mut()) {
             *l = l.map(|v| map[v as usize]);
         }
+        for (l, _) in &mut self.edge_layers {
+            *l = l.map(|v| map[v as usize]);
+        }
     }
+}
+
+/// Puts face `f` on `layer` in a sparse list of faces' layers (Layer0 is the rest).
+pub(crate) fn set_face_layer(face_layers: &mut Vec<u16>, f: usize, layer: u16) {
+    if face_layers.len() <= f {
+        if layer == 0 {
+            return;
+        }
+        face_layers.resize(f + 1, 0);
+    }
+    face_layers[f] = layer;
+    while face_layers.last() == Some(&0) {
+        face_layers.pop();
+    }
+}
+
+pub(crate) fn edge_layer_of(edge_layers: &[([u32; 2], u16)], a: u32, b: u32) -> u16 {
+    edge_layers.iter().find(|&&([x, y], _)| (x == a && y == b) || (x == b && y == a)).map_or(0, |&(_, l)| l)
+}
+
+pub(crate) fn set_edge_layer_in(edge_layers: &mut Vec<([u32; 2], u16)>, a: u32, b: u32, layer: u16) {
+    edge_layers.retain(|&([x, y], _)| !((x == a && y == b) || (x == b && y == a)));
+    if layer != 0 {
+        edge_layers.push(([a.min(b), a.max(b)], layer));
+    }
+}
+
+/// Renumbers the layers in a face list and an edge list (layers deleted or merged): `f` maps each layer to its new number.
+pub(crate) fn remap_layers(face_layers: &mut Vec<u16>, edge_layers: &mut Vec<([u32; 2], u16)>, f: impl Fn(u16) -> u16) {
+    for l in face_layers.iter_mut() {
+        *l = f(*l);
+    }
+    while face_layers.last() == Some(&0) {
+        face_layers.pop();
+    }
+    for (_, l) in edge_layers.iter_mut() {
+        *l = f(*l);
+    }
+    edge_layers.retain(|&(_, l)| l != 0);
 }
 
 /// Vertex pairs as (low, high), each once, sorted. Sorted as one number each (low in the high half), which orders them as

@@ -1,4 +1,4 @@
-use crate::scene::{Context, Definition, Instance, Notes, Piece, Scene, Xform};
+use crate::scene::{Context, Definition, Instance, Layer, Notes, Page, PageCamera, Piece, Scene, Xform};
 use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError};
 
 /// Merges coplanar faces of `m` in place; returns where `face` went (or `face` when nothing could be rebuilt).
@@ -256,6 +256,8 @@ pub struct Model {
     /// alone leave that one: see [`Model::parts_revision`]).
     revision: u64,
     scene_revision: u64,
+    /// The layer new geometry, groups and components are put on (see [`Model::current_layer`]).
+    current_layer: u16,
 }
 
 /// Stamps for [`Model::revision`]: one count for all models, so no stamp is ever given out twice.
@@ -289,6 +291,7 @@ impl Model {
 
     /// A whole scene (an opened file): its top level must be editable.
     pub fn from_scene(mut scene: Scene) -> Result<Self, TopologyError> {
+        scene.sync_layers();
         let mesh = HalfEdgeMesh::from_mesh(&scene.root.mesh)?;
         scene.root.mesh = Mesh::new();
         let revision = fresh_revision();
@@ -471,6 +474,7 @@ impl Model {
         }
         match done {
             Ok(r) => {
+                self.settle_layers(&before);
                 self.undo.push((before, self.state));
                 self.redo.clear();
                 self.next_state += 1;
@@ -486,6 +490,38 @@ impl Model {
                 Err(e)
             }
         }
+    }
+
+    /// After an edit: what it made is put on the current layer, and every mesh is told which layers are off.
+    fn settle_layers(&mut self, before: &Snapshot) {
+        let cur = self.current_layer();
+        if cur != 0 && self.open == before.open {
+            let faces = self.mesh.face_count();
+            let first = before.mesh.face_count().min(faces);
+            let there: std::collections::HashSet<(u32, u32)> = before.mesh.to_mesh().all_edges().into_iter().collect();
+            for f in first..faces {
+                crate::mesh::set_face_layer(&mut self.mesh.face_layers, f, cur);
+                let ring = self.mesh.face_vertices(f);
+                for i in 0..ring.len() {
+                    let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                    if !there.contains(&(a.min(b), a.max(b))) {
+                        crate::mesh::set_edge_layer_in(&mut self.mesh.edge_layers, a, b, cur);
+                    }
+                }
+            }
+            for i in before.mesh.lines.len().min(self.mesh.lines.len())..self.mesh.lines.len() {
+                let [a, b] = self.mesh.lines[i];
+                crate::mesh::set_edge_layer_in(&mut self.mesh.edge_layers, a, b, cur);
+            }
+            let first = before.scene.ctx(&before.open).map_or(0, |c| c.instances.len());
+            if let Some(c) = self.scene.ctx_mut(&self.open) {
+                for i in c.instances.iter_mut().skip(first) {
+                    i.layer = cur;
+                }
+            }
+        }
+        self.scene.sync_layers();
+        self.mesh.layers_off = self.scene.layers_off();
     }
 
     /// Changes the notes (a guide placed, a dimension deleted ...), as one undo step.
@@ -523,7 +559,12 @@ impl Model {
             let un = xf.inverse().ok_or(TopologyError::DegenerateNormal)?;
             let inner: Vec<Instance> = taken
                 .iter()
-                .map(|&i| Instance { def: ctx.instances[i].def, xf: un.after(&ctx.instances[i].xf), hidden: ctx.instances[i].hidden })
+                .map(|&i| Instance {
+                    def: ctx.instances[i].def,
+                    xf: un.after(&ctx.instances[i].xf),
+                    hidden: ctx.instances[i].hidden,
+                    layer: ctx.instances[i].layer,
+                })
                 .collect();
             let name = s.new_name(component);
             s.defs.push(Definition {
@@ -540,7 +581,7 @@ impl Model {
             for &i in taken.iter().rev() {
                 ctx.instances.remove(i);
             }
-            ctx.instances.push(Instance { def, xf, hidden: false });
+            ctx.instances.push(Instance { def, xf, hidden: false, layer: 0 });
             let n = ctx.instances.len() - 1;
             *m = HalfEdgeMesh::from_mesh(&rest)?;
             Ok(n)
@@ -572,7 +613,7 @@ impl Model {
             });
             let def = s.defs.len() - 1;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-            ctx.instances.push(Instance { def, xf, hidden: false });
+            ctx.instances.push(Instance { def, xf, hidden: false, layer: 0 });
             Ok(ctx.instances.len() - 1)
         })
     }
@@ -615,7 +656,7 @@ impl Model {
             });
             let def = s.defs.len() - 1;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-            ctx.instances.push(Instance { def, xf: back.after(place), hidden: false });
+            ctx.instances.push(Instance { def, xf: back.after(place), hidden: false, layer: 0 });
             Ok(ctx.instances.len() - 1)
         })
     }
@@ -743,7 +784,7 @@ impl Model {
                 });
                 let def = s.defs.len() - 1;
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf, hidden: false });
+                ctx.instances.push(Instance { def, xf, hidden: false, layer: 0 });
                 made.push(ctx.instances.len() - 1);
             }
             s.purge();
@@ -952,7 +993,12 @@ impl Model {
             };
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
             ctx.instances.remove(i);
-            ctx.instances.extend(def.instances.iter().map(|n| Instance { def: n.def, xf: inst.xf.after(&n.xf), hidden: n.hidden }));
+            ctx.instances.extend(def.instances.iter().map(|n| Instance {
+                def: n.def,
+                xf: inst.xf.after(&n.xf),
+                hidden: n.hidden,
+                layer: n.layer,
+            }));
             s.purge();
             Ok(())
         })
@@ -992,7 +1038,7 @@ impl Model {
                     s.defs.len() - 1
                 };
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden });
+                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden, layer: inst.layer });
                 made.push(ctx.instances.len() - 1);
             }
             Ok(made)
@@ -1080,7 +1126,7 @@ impl Model {
                     s.defs.len() - 1
                 };
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden });
+                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden, layer: inst.layer });
             }
             Ok(faces.len() + instances.len())
         })
@@ -1226,7 +1272,7 @@ impl Model {
                         s.defs.push(d);
                         s.defs.len() - 1
                     };
-                    let copy = Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden };
+                    let copy = Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden, layer: inst.layer };
                     // a copy of a component that cuts an opening cuts its own
                     let mut mesh = m.to_mesh();
                     if let Some(o) = crate::opening::footprint(s, open, &copy, &mesh) {
@@ -1289,6 +1335,240 @@ impl Model {
             }
             Ok(faces.len() + edges.len() + instances.len())
         })
+    }
+
+    /// The layers, Layer0 first.
+    pub fn layers(&self) -> &[Layer] {
+        &self.scene.layers
+    }
+
+    /// Whether layer `i` is switched off.
+    pub fn layer_off(&self, i: u16) -> bool {
+        self.scene.layer_off(i)
+    }
+
+    /// The layer what is drawn next goes on: new faces and lines, and groups and components made (Layer0 until another is
+    /// chosen). Not a step of the history; it goes back to Layer0 if its layer is deleted.
+    pub fn current_layer(&self) -> u16 {
+        if (self.current_layer as usize) < self.scene.layers.len() {
+            self.current_layer
+        } else {
+            0
+        }
+    }
+
+    /// Makes layer `i` the current one. False if there is no such layer.
+    pub fn set_current_layer(&mut self, i: usize) -> bool {
+        if i >= self.scene.layers.len() {
+            return false;
+        }
+        self.current_layer = i as u16;
+        true
+    }
+
+    fn layer_name_ok(&self, name: &str, except: Option<usize>) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("a layer needs a name".into());
+        }
+        if self.scene.layers.iter().enumerate().any(|(i, l)| Some(i) != except && l.name.eq_ignore_ascii_case(name)) {
+            return Err(format!("there is a layer named {name} already"));
+        }
+        Ok(name.to_string())
+    }
+
+    /// Adds a layer, shown, as one undo step. Returns its number.
+    pub fn add_layer(&mut self, name: &str) -> Result<usize, String> {
+        let name = self.layer_name_ok(name, None)?;
+        if self.scene.layers.len() > u16::MAX as usize {
+            return Err("too many layers".into());
+        }
+        self.edit_scene(|_, s, _| {
+            s.layers.push(Layer { name, visible: true });
+            Ok(s.layers.len() - 1)
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Renames layer `i` (not Layer0), as one undo step.
+    pub fn rename_layer(&mut self, i: usize, name: &str) -> Result<(), String> {
+        if i == 0 || i >= self.scene.layers.len() {
+            return Err("Layer0 cannot be renamed".into());
+        }
+        let name = self.layer_name_ok(name, Some(i))?;
+        self.edit_scene(|_, s, _| {
+            s.layers[i].name = name;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Deletes layer `i` (not Layer0): what is on it moves to Layer0 (`delete` in SketchUp's dialog), as one undo step.
+    pub fn delete_layer(&mut self, i: usize) -> Result<(), String> {
+        if i == 0 || i >= self.scene.layers.len() {
+            return Err("Layer0 cannot be deleted".into());
+        }
+        let cur = self.current_layer();
+        self.edit_scene(|m, s, _| {
+            let map = |l: u16| match l.cmp(&(i as u16)) {
+                std::cmp::Ordering::Less => l,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => l - 1,
+            };
+            // the open context's geometry is the live mesh (its copy in the scene is stale)
+            crate::mesh::remap_layers(&mut m.face_layers, &mut m.edge_layers, map);
+            s.remove_layer(i as u16);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        self.current_layer = match (cur as usize).cmp(&i) {
+            std::cmp::Ordering::Less => cur,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => cur - 1,
+        };
+        Ok(())
+    }
+
+    /// Switches layer `i` on or off, as one undo step: what is on a layer that is off is hidden the way Hide hides it (not
+    /// drawn, picked, snapped to, exported or counted by the solid tools; saved).
+    pub fn set_layer_visible(&mut self, i: usize, visible: bool) -> Result<(), String> {
+        if i >= self.scene.layers.len() {
+            return Err("there is no such layer".into());
+        }
+        self.edit_scene(|_, s, _| {
+            s.layers[i].visible = visible;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Puts a selection of the open context on `layer`, as one undo step: `faces` (with their edges that no unselected face
+    /// shares), `edges` (vertex pairs) and `instances` (groups and components). Returns how many things were moved.
+    pub fn assign_layer(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize], layer: usize) -> Result<usize, TopologyError> {
+        if layer >= self.scene.layers.len() {
+            return Err(nothing());
+        }
+        let layer16 = layer as u16;
+        self.edit_scene(|m, s, open| {
+            if let Some(&f) = faces.iter().find(|&&f| f >= m.face_count()) {
+                return Err(TopologyError::FaceOutOfRange(f));
+            }
+            let mesh = m.to_mesh();
+            let there: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
+            if let Some(&[a, b]) = edges.iter().find(|&&[a, b]| !there.contains(&(a.min(b), a.max(b)))) {
+                return Err(TopologyError::NonManifoldEdge { from: a, to: b });
+            }
+            let chosen: std::collections::HashSet<usize> = faces.iter().copied().collect();
+            // an edge goes with its faces when every face on it is chosen
+            let mut owners: std::collections::HashMap<(u32, u32), (usize, usize)> = std::collections::HashMap::new();
+            for (f, a, b) in mesh.face_edges() {
+                let e = owners.entry((a.min(b), a.max(b))).or_default();
+                e.0 += 1;
+                e.1 += usize::from(chosen.contains(&f));
+            }
+            for &f in faces {
+                crate::mesh::set_face_layer(&mut m.face_layers, f, layer16);
+            }
+            for (&(a, b), &(all, picked)) in &owners {
+                if all == picked {
+                    crate::mesh::set_edge_layer_in(&mut m.edge_layers, a, b, layer16);
+                }
+            }
+            for &[a, b] in edges {
+                crate::mesh::set_edge_layer_in(&mut m.edge_layers, a, b, layer16);
+            }
+            let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
+            for &i in instances {
+                ctx.instances.get_mut(i).ok_or_else(nothing)?.layer = layer16;
+            }
+            Ok(faces.len() + edges.len() + instances.len())
+        })
+    }
+
+    /// The saved scenes, in their order.
+    pub fn pages(&self) -> &[Page] {
+        &self.scene.pages
+    }
+
+    fn page_name_ok(&self, name: &str, except: Option<usize>) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("a scene needs a name".into());
+        }
+        if self.scene.pages.iter().enumerate().any(|(i, p)| Some(i) != except && p.name == name) {
+            return Err(format!("there is a scene named {name} already"));
+        }
+        Ok(name.to_string())
+    }
+
+    /// Saves a scene: the camera and style given, and which layers are on now, under `name`, as one undo step. Returns its
+    /// number.
+    pub fn add_page(&mut self, name: &str, camera: PageCamera, style: &str, back_edges: bool) -> Result<usize, String> {
+        let name = self.page_name_ok(name, None)?;
+        let style = style.to_string();
+        self.edit_scene(|_, s, _| {
+            let layers_off = s.layers_off();
+            s.pages.push(Page { name, camera, layers_off, style, back_edges });
+            Ok(s.pages.len() - 1)
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Update on scene `i`: it takes the camera and style given and the layers that are on now, as one undo step.
+    pub fn update_page(&mut self, i: usize, camera: PageCamera, style: &str, back_edges: bool) -> Result<(), String> {
+        if i >= self.scene.pages.len() {
+            return Err("there is no such scene".into());
+        }
+        let style = style.to_string();
+        self.edit_scene(|_, s, _| {
+            let layers_off = s.layers_off();
+            let p = &mut s.pages[i];
+            (p.camera, p.layers_off, p.style, p.back_edges) = (camera, layers_off, style, back_edges);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Renames scene `i`, as one undo step.
+    pub fn rename_page(&mut self, i: usize, name: &str) -> Result<(), String> {
+        if i >= self.scene.pages.len() {
+            return Err("there is no such scene".into());
+        }
+        let name = self.page_name_ok(name, Some(i))?;
+        self.edit_scene(|_, s, _| {
+            s.pages[i].name = name;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Deletes scene `i`, as one undo step.
+    pub fn delete_page(&mut self, i: usize) -> Result<(), String> {
+        if i >= self.scene.pages.len() {
+            return Err("there is no such scene".into());
+        }
+        self.edit_scene(|_, s, _| {
+            s.pages.remove(i);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Goes to scene `i`: the layers it saved are switched on and off (one undo step; nothing is recorded when they already
+    /// are so), and the scene is returned for its caller to set the camera and style.
+    pub fn show_page(&mut self, i: usize) -> Option<Page> {
+        let page = self.scene.pages.get(i)?.clone();
+        let want: Vec<bool> = (0..self.scene.layers.len()).map(|l| !page.layers_off.contains(&(l as u16))).collect();
+        if self.scene.layers.iter().map(|l| l.visible).eq(want.iter().copied()) {
+            return Some(page);
+        }
+        let _ = self.edit_scene(|_, s, _| {
+            for (l, v) in s.layers.iter_mut().zip(&want) {
+                l.visible = *v;
+            }
+            Ok(())
+        });
+        Some(page)
     }
 
     /// Edit > Unhide > All: everything hidden in the open context (its faces, edges, groups and components) is shown again, as
@@ -2969,6 +3249,225 @@ mod tests {
         assert!(m.mirror(&[], &[3], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such group");
         assert_eq!(m.undo.len(), steps);
         assert_eq!(bounds_of(&m), ([0.0; 3], [2.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn layers_are_added_renamed_and_deleted_as_undo_steps() {
+        let mut m = Model::new();
+        assert_eq!(m.layers().len(), 1);
+        assert_eq!(m.layers()[0].name, "Layer0");
+        let walls = m.add_layer("  Walls ").unwrap();
+        assert_eq!((walls, m.layers()[walls].name.as_str(), m.layers()[walls].visible), (1, "Walls", true));
+        assert!(m.add_layer("walls").is_err(), "names are unique, whatever the case");
+        assert!(m.add_layer("  ").is_err());
+        assert!(m.rename_layer(0, "Base").is_err() && m.delete_layer(0).is_err(), "Layer0 stays as it is");
+        let roof = m.add_layer("Roof").unwrap();
+        assert!(m.rename_layer(roof, "Walls").is_err());
+        m.rename_layer(roof, "Roofs").unwrap();
+        assert_eq!(m.layers()[roof].name, "Roofs");
+        assert!(m.undo());
+        assert_eq!(m.layers()[roof].name, "Roof", "the rename is one step");
+        assert!(m.undo() && m.undo());
+        assert_eq!(m.layers().len(), 1, "both adds undone");
+        assert!(m.redo() && m.redo() && m.redo());
+        assert_eq!(m.layers().len(), 3);
+        m.delete_layer(walls).unwrap();
+        assert_eq!(m.layers().iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "Roofs"]);
+        assert!(m.undo());
+        assert_eq!(m.layers().len(), 3);
+    }
+
+    #[test]
+    fn what_is_on_a_layer_that_is_off_is_hidden_like_hide_does() {
+        let (mut m, top) = loose_box();
+        let l = m.add_layer("Lid").unwrap();
+        assert_eq!(m.assign_layer(&[top], &[], &[], l).unwrap(), 1);
+        assert_eq!(m.mesh().layer_of(top), l as u16);
+        assert!(!m.mesh().is_hidden(top), "on, so shown");
+        m.set_layer_visible(l, false).unwrap();
+        let mesh = m.mesh().to_mesh();
+        assert!(mesh.is_hidden(top) && m.mesh().is_hidden(top));
+        assert!(!m.has_hidden(), "Unhide All has nothing to do: it is the layer that hides it");
+        assert!(mesh.face_triangles()[top].is_empty(), "not drawn or picked");
+        assert!(mesh.face_triangles_with(true)[top].is_empty(), "View > Hidden Geometry does not show it");
+        let doc = m.document();
+        assert!(doc.has_hidden());
+        assert_eq!(doc.without_hidden().root.mesh.faces.len(), 5, "left out of an export");
+        assert_eq!(doc.flatten().faces.len(), 5);
+        assert_eq!(mesh.visible_edges().len(), mesh.all_edges().len(), "every edge is shared with a face that is shown: they stay");
+        m.set_layer_visible(l, true).unwrap();
+        assert!(!m.mesh().is_hidden(top));
+        assert_eq!(m.document().flatten().faces.len(), 6);
+        assert!(m.undo());
+        assert!(m.mesh().is_hidden(top), "switching a layer is an undo step");
+        assert!(m.undo());
+        assert!(!m.mesh().is_hidden(top));
+        assert_eq!(m.mesh().layer_of(top), l as u16, "the face is still on its layer");
+        // Hide and a layer are separate: unhiding shows a hidden face, not one on a layer that is off
+        m.hide(&[top], &[], &[]).unwrap();
+        m.set_layer_visible(l, false).unwrap();
+        m.unhide_all();
+        assert!(m.mesh().is_hidden(top), "still off with its layer");
+        m.set_layer_visible(l, true).unwrap();
+        assert!(!m.mesh().is_hidden(top));
+    }
+
+    #[test]
+    fn an_edge_or_a_line_on_a_layer_that_is_off_is_not_drawn_or_snapped_to() {
+        let mut m = Model::new();
+        m.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        m.add_line([0.0, 1.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        let l = m.add_layer("Guides").unwrap();
+        let [a, b] = m.mesh().lines[1];
+        m.assign_layer(&[], &[[a, b]], &[], l).unwrap();
+        assert_eq!(m.mesh().to_mesh().visible_edges().len(), 2);
+        m.set_layer_visible(l, false).unwrap();
+        let mesh = m.mesh().to_mesh();
+        assert_eq!(mesh.visible_edges().len(), 1);
+        assert!(mesh.edge_hidden(a, b) && m.mesh().edge_hidden(a, b));
+        assert_eq!(m.document().without_hidden().root.mesh.lines.len(), 1, "left out of an export");
+        assert!(m.assign_layer(&[], &[[a, 99]], &[], l).is_err(), "no such edge");
+    }
+
+    #[test]
+    fn a_group_on_a_layer_that_is_off_is_not_drawn_or_exported() {
+        let (mut m, i, _) = cube_component();
+        let l = m.add_layer("Furniture").unwrap();
+        m.assign_layer(&[], &[], &[i], l).unwrap();
+        assert_eq!(m.instances()[i].layer, l as u16);
+        assert_eq!(m.flatten().faces.len(), 6);
+        m.set_layer_visible(l, false).unwrap();
+        assert_eq!(m.flatten().faces.len(), 0);
+        assert!(m.parts().0.iter().all(|(_, mesh)| mesh.faces.is_empty()), "not drawn or picked");
+        assert!(m.document().without_hidden().root.instances.is_empty());
+        assert!(m.hidden_parts().faces.is_empty(), "and not shown faded either");
+        m.set_layer_visible(l, true).unwrap();
+        assert_eq!(m.flatten().faces.len(), 6);
+        assert!(m.assign_layer(&[], &[], &[7], l).is_err() && m.assign_layer(&[], &[], &[i], 9).is_err());
+    }
+
+    #[test]
+    fn deleting_a_layer_moves_what_is_on_it_to_layer0_and_renumbers_the_rest() {
+        let (mut m, top) = loose_box();
+        let a = m.add_layer("A").unwrap();
+        let b = m.add_layer("B").unwrap();
+        let bottom = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] < -0.9).unwrap();
+        m.assign_layer(&[top], &[], &[], a).unwrap();
+        m.assign_layer(&[bottom], &[], &[], b).unwrap();
+        m.add_page("P", PageCamera { target: [0.0; 3], distance: 1.0, yaw: 0.0, pitch: 0.0, ortho: false }, "shaded", true).unwrap();
+        m.set_layer_visible(b, false).unwrap();
+        m.update_page(0, PageCamera { target: [0.0; 3], distance: 1.0, yaw: 0.0, pitch: 0.0, ortho: false }, "shaded", true).unwrap();
+        assert_eq!(m.pages()[0].layers_off, [b as u16]);
+        assert!(m.set_current_layer(b));
+        m.delete_layer(a).unwrap();
+        assert_eq!(m.mesh().layer_of(top), 0, "back on Layer0");
+        assert_eq!(m.mesh().layer_of(bottom), 1, "B is layer 1 now");
+        assert_eq!(m.current_layer(), 1, "the current layer is still B");
+        assert_eq!(m.pages()[0].layers_off, [1]);
+        assert!(m.mesh().is_hidden(bottom) && !m.mesh().is_hidden(top), "B is still off");
+        m.delete_layer(1).unwrap();
+        assert_eq!(m.mesh().layer_of(bottom), 0);
+        assert!(!m.mesh().is_hidden(bottom), "on Layer0, which is on");
+        assert_eq!(m.current_layer(), 0, "the current layer was deleted");
+        assert!(m.pages()[0].layers_off.is_empty());
+        assert!(m.undo() && m.undo());
+        assert_eq!((m.mesh().layer_of(top), m.mesh().layer_of(bottom)), (a as u16, b as u16), "undo puts them back");
+    }
+
+    #[test]
+    fn new_geometry_lands_on_the_current_layer() {
+        let mut m = Model::new();
+        let l = m.add_layer("Plan").unwrap();
+        let f0 = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        assert_eq!(m.mesh().layer_of(f0), 0, "Layer0 is current to begin with");
+        assert!(m.set_current_layer(l) && !m.set_current_layer(9));
+        let f1 = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        assert_eq!((m.mesh().layer_of(f0), m.mesh().layer_of(f1)), (0, l as u16), "the old face stays");
+        let [a, b] = [m.mesh().face_vertices(f1)[0], m.mesh().face_vertices(f1)[1]];
+        assert_eq!(m.mesh().edge_layer(a, b), l as u16, "its edges with it");
+        m.add_line([9.0, 0.0, 0.0], [9.0, 5.0, 0.0]).unwrap();
+        assert_eq!(m.mesh().edge_layers.len(), 5, "four edges and the line");
+        let g = m.make_group(&[f1], &[], false).unwrap();
+        assert_eq!(m.instances()[g].layer, l as u16, "a group made is on it too");
+        m.set_current_layer(0);
+        m.set_layer_visible(l, false).unwrap();
+        let f2 = m.add_rectangle([0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        assert!(!m.mesh().is_hidden(f2));
+        assert_eq!(m.flatten().faces.len(), 2, "the group is off with its layer; two plain faces are drawn");
+    }
+
+    #[test]
+    fn faces_of_different_layers_stay_apart_when_coplanar_faces_are_merged() {
+        let mut m = Model::new();
+        let l = m.add_layer("Other").unwrap();
+        let a = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.set_current_layer(l);
+        m.add_rectangle([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        assert_eq!(m.mesh().face_count(), 2, "{a}");
+        assert_eq!(m.mesh().layer_of(1), l as u16);
+        let (merged, _) = crate::merge::merge_coplanar(&m.mesh().to_mesh(), 1e-9);
+        assert_eq!(merged.faces.len(), 2);
+        assert_eq!((merged.layer_of(0), merged.layer_of(1)), (0, l as u16));
+    }
+
+    fn view(yaw: f64) -> PageCamera {
+        PageCamera { target: [1.0, 2.0, 3.0], distance: 10.0, yaw, pitch: 0.5, ortho: false }
+    }
+
+    #[test]
+    fn a_scene_saves_the_camera_the_layers_and_the_style_and_goes_back_to_them() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        let b = m.add_layer("B").unwrap();
+        m.set_layer_visible(a, false).unwrap();
+        let first = m.add_page("Front", view(0.1), "wireframe", false).unwrap();
+        assert!(m.add_page("Front", view(0.2), "shaded", true).is_err(), "names are unique");
+        assert!(m.add_page(" ", view(0.2), "shaded", true).is_err());
+        m.set_layer_visible(a, true).unwrap();
+        m.set_layer_visible(b, false).unwrap();
+        let second = m.add_page("Back", view(3.0), "shaded", true).unwrap();
+        assert_eq!((first, second), (0, 1));
+        assert_eq!(m.pages()[0].layers_off, [a as u16]);
+        assert_eq!(m.pages()[1].layers_off, [b as u16]);
+        let page = m.show_page(0).unwrap();
+        assert_eq!((page.camera, page.style.as_str(), page.back_edges), (view(0.1), "wireframe", false));
+        assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, false, true]);
+        let steps = m.undo.len();
+        m.show_page(0).unwrap();
+        assert_eq!(m.undo.len(), steps, "already so: nothing recorded");
+        assert!(m.show_page(5).is_none());
+        // a layer made after the scene was saved is shown when it is visited
+        m.add_layer("C").unwrap();
+        m.set_layer_visible(3, false).unwrap();
+        m.show_page(1).unwrap();
+        assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, true, false, true]);
+        assert!(m.undo(), "visiting is one step");
+        assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_scene_is_updated_renamed_and_deleted_as_undo_steps() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        m.add_page("One", view(0.0), "shaded", true).unwrap();
+        m.add_page("Two", view(1.0), "shaded", true).unwrap();
+        m.set_layer_visible(a, false).unwrap();
+        m.update_page(0, view(2.0), "monochrome", false).unwrap();
+        let p = &m.pages()[0];
+        assert_eq!((p.camera, p.style.as_str(), p.back_edges, p.layers_off.clone()), (view(2.0), "monochrome", false, vec![a as u16]));
+        assert!(m.update_page(7, view(0.0), "shaded", true).is_err());
+        assert!(m.rename_page(0, "Two").is_err());
+        m.rename_page(0, "Plan").unwrap();
+        assert_eq!(m.pages()[0].name, "Plan");
+        m.delete_page(1).unwrap();
+        assert_eq!(m.pages().len(), 1);
+        assert!(m.delete_page(1).is_err() && m.rename_page(1, "x").is_err());
+        assert!(m.undo());
+        assert_eq!(m.pages().len(), 2, "the delete is undone");
+        assert!(m.undo());
+        assert_eq!(m.pages()[0].name, "One", "and the rename");
+        assert!(m.undo());
+        assert_eq!(m.pages()[0].camera, view(0.0), "and the update");
     }
 
     #[test]

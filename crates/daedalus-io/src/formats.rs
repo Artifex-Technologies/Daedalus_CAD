@@ -284,7 +284,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: m, instances: Vec::new() },
         });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
         s.notes.guides.push(Guide::Point([0.0; 3]));
         let stl = left_out(Format::Stl, &s);
         assert_eq!(

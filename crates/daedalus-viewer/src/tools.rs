@@ -772,8 +772,11 @@ impl Tools {
 
     /// Ctrl+A.
     pub fn select_all(&mut self, model: &Model, show_hidden: bool) {
-        self.selected = (0..model.mesh().face_count()).filter(|&f| show_hidden || !model.mesh().is_hidden(f)).collect();
-        self.instances = (0..model.instances().len()).filter(|&i| show_hidden || !model.instances()[i].hidden).collect();
+        self.selected =
+            (0..model.mesh().face_count()).filter(|&f| !model.mesh().face_off(f) && (show_hidden || !model.mesh().hide_flag(f))).collect();
+        self.instances = (0..model.instances().len())
+            .filter(|&i| !model.layer_off(model.instances()[i].layer) && (show_hidden || !model.instances()[i].hidden))
+            .collect();
     }
 
     /// What Move, Rotate and Scale work on: the selection, else the face or group under the mouse.
@@ -2584,6 +2587,21 @@ mod tests {
         assert!(!t.selected.contains(&0));
         t.select_all(&m, true);
         assert_eq!(t.selected.len(), n);
+    }
+
+    #[test]
+    fn select_all_leaves_out_what_is_on_a_layer_that_is_off_even_with_hidden_geometry_shown() {
+        let (mut m, _) = box_model();
+        let l = m.add_layer("Off").unwrap();
+        m.assign_layer(&[0], &[], &[], l).unwrap();
+        m.set_layer_visible(l, false).unwrap();
+        let n = m.mesh().face_count();
+        let mut t = Tools::default();
+        for show_hidden in [false, true] {
+            t.select_all(&m, show_hidden);
+            assert_eq!(t.selected.len(), n - 1);
+            assert!(!t.selected.contains(&0));
+        }
     }
 
     #[test]

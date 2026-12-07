@@ -155,6 +155,9 @@ fn same(a: &Mesh, b: &Mesh) -> bool {
         && a.colors == b.colors
         && a.hidden == b.hidden
         && a.hidden_edges == b.hidden_edges
+        && a.face_layers == b.face_layers
+        && a.edge_layers == b.edge_layers
+        && a.layers_off == b.layers_off
 }
 
 /// A quick hash of everything in a mesh (FxHash's mixing; a match is checked with `same`).
@@ -197,6 +200,13 @@ fn hash_mesh(m: &Mesh) -> u64 {
     }
     for &f in &m.hidden {
         h.add(f as u64);
+    }
+    for &l in m.face_layers.iter().chain(&m.layers_off) {
+        h.add(l as u64);
+    }
+    for &(e, l) in &m.edge_layers {
+        h.add(e[0] as u64 | (e[1] as u64) << 32);
+        h.add(l as u64);
     }
     h.add(m.colors.len() as u64);
     for c in &m.colors {
@@ -297,7 +307,7 @@ mod tests {
     }
 
     fn at(def: usize, d: [f64; 3]) -> Instance {
-        Instance { def, xf: Xform::translation(d), hidden: false }
+        Instance { def, xf: Xform::translation(d), hidden: false, layer: 0 }
     }
 
     /// Ground at the top level; groups A, B (with a component inside it) and the floor; a component placed twice more, once
@@ -317,8 +327,8 @@ mod tests {
             at(1, [1.0, 1.0, 0.0]),
             at(2, [5.0, 0.0, 0.0]),
             at(3, [0.0, 9.0, 0.0]),
-            Instance { def: 0, xf: Xform::from_fn(|p| [-p[1] + 3.0, p[0] - 4.0, p[2]]), hidden: false },
-            Instance { def: 0, xf: Xform::from_fn(|p| [-p[0] - 6.0, p[1], p[2]]), hidden: false },
+            Instance { def: 0, xf: Xform::from_fn(|p| [-p[1] + 3.0, p[0] - 4.0, p[2]]), hidden: false, layer: 0 },
+            Instance { def: 0, xf: Xform::from_fn(|p| [-p[0] - 6.0, p[1], p[2]]), hidden: false, layer: 0 },
             at(4, [-7.0, 3.0, 0.0]),
         ];
         s

@@ -4,6 +4,7 @@ mod cursors;
 mod filedlg;
 mod frame;
 mod icons;
+mod layersui;
 mod pieces;
 #[cfg(target_os = "linux")]
 mod portal;
@@ -108,6 +109,11 @@ struct State {
     stress: Option<stressui::Stress>,
     /// The Outliner is open; its rows, for the model state they were read at.
     outliner_open: bool,
+    /// The Layers and Scenes panels are open; the name typed in them, the scene last gone to.
+    layers_open: bool,
+    scenes_open: bool,
+    text_out: std::cell::RefCell<String>,
+    scene_now: Option<usize>,
     outline_cache: Option<(u64, Vec<OutlineRow>)>,
     /// What it shows, for the model state and selection it was worked out for.
     info_cache: Option<(u64, Option<ui::Info>)>,
@@ -282,6 +288,10 @@ impl State {
             dxf_inches: false,
             convert: None,
             outliner_open: false,
+            layers_open: false,
+            scenes_open: false,
+            text_out: std::cell::RefCell::new(String::new()),
+            scene_now: None,
             outline_cache: None,
             info_cache: None,
             press_at: (0.0, 0.0),
@@ -2216,6 +2226,73 @@ impl State {
     }
 
     /// Hide on the selection (right-click, Edit > Hide), or, with `show`, Unhide on it.
+    /// The Layers panel's buttons. What is switched off, deleted or moved changes what is shown and what can be picked.
+    fn layer_action(&mut self, action: UiAction) {
+        if self.readonly.is_some() {
+            return;
+        }
+        let name = self.text_out.borrow().clone();
+        let done = match action {
+            UiAction::LayerAdd => self.model.add_layer(&name).map(|_| ()),
+            UiAction::LayerRename(i) => self.model.rename_layer(i, &name),
+            UiAction::LayerDelete(i) => self.model.delete_layer(i),
+            UiAction::LayerVisible(i, on) => self.model.set_layer_visible(i, on),
+            UiAction::LayerCurrent(i) => {
+                self.model.set_current_layer(i);
+                Ok(())
+            }
+            UiAction::LayerAssign(i) => self
+                .model
+                .assign_layer(&self.tools.selected, &self.tools.edges, &self.tools.instances, i)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            _ => Ok(()),
+        };
+        self.message = done.err().map(|e| format!("Layers: {e}."));
+        self.tools.model_changed();
+        self.after_edit();
+    }
+
+    /// The Scenes panel's buttons: the camera and style are the viewer's, the layers the model's.
+    fn scene_action(&mut self, action: UiAction) {
+        let camera = daedalus_core::scene::PageCamera {
+            target: self.camera.target.into(),
+            distance: self.camera.distance,
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            ortho: self.camera.ortho,
+        };
+        let name = self.text_out.borrow().clone();
+        let (style, back) = (self.style.faces.key(), self.style.back_edges);
+        let done = match action {
+            UiAction::SceneAdd => self.model.add_page(&name, camera, style, back).map(|i| self.scene_now = Some(i)),
+            UiAction::SceneUpdate(i) => self.model.update_page(i, camera, style, back),
+            UiAction::SceneRename(i) => self.model.rename_page(i, &name),
+            UiAction::SceneDelete(i) => {
+                self.scene_now = None;
+                self.model.delete_page(i)
+            }
+            UiAction::SceneGo(i) => {
+                if let Some(page) = self.model.show_page(i) {
+                    self.remember_view();
+                    let c = page.camera;
+                    self.camera =
+                        Camera { target: DVec3::from(c.target), distance: c.distance, yaw: c.yaw, pitch: c.pitch, ortho: c.ortho };
+                    if let Some(f) = FaceStyle::from_key(&page.style) {
+                        self.style.faces = f;
+                    }
+                    self.style.back_edges = page.back_edges;
+                    self.scene_now = Some(i);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        self.message = done.err().map(|e| format!("Scenes: {e}."));
+        self.tools.model_changed();
+        self.after_edit();
+    }
+
     fn hide_selected(&mut self, show: bool) {
         if self.readonly.is_some() || !self.tools.has_selection() {
             return;
@@ -2587,6 +2664,23 @@ impl State {
                 self.window.request_redraw();
             }
             UiAction::OutlinerPick(i) => self.outliner_pick(i),
+            UiAction::Layers => {
+                self.layers_open = !self.layers_open;
+                self.window.request_redraw();
+            }
+            UiAction::Scenes => {
+                self.scenes_open = !self.scenes_open;
+                self.window.request_redraw();
+            }
+            UiAction::LayerAdd
+            | UiAction::LayerRename(_)
+            | UiAction::LayerDelete(_)
+            | UiAction::LayerVisible(..)
+            | UiAction::LayerCurrent(_)
+            | UiAction::LayerAssign(_) => self.layer_action(action),
+            UiAction::SceneAdd | UiAction::SceneGo(_) | UiAction::SceneUpdate(_) | UiAction::SceneRename(_) | UiAction::SceneDelete(_) => {
+                self.scene_action(action)
+            }
             UiAction::ComponentAttributes => {
                 self.attributes_open = !self.attributes_open;
                 self.window.request_redraw();
@@ -3049,6 +3143,13 @@ impl State {
             info,
             outliner_open: self.outliner_open,
             outline,
+            layers_open: self.layers_open,
+            layers: self.model.layers().iter().map(|l| (l.name.clone(), l.visible)).collect(),
+            current_layer: self.model.current_layer() as usize,
+            scenes_open: self.scenes_open,
+            scenes: self.model.pages().iter().map(|p| p.name.clone()).collect(),
+            scene_now: self.scene_now.filter(|&i| i < self.model.pages().len()),
+            text_out: &self.text_out,
             attributes_open: self.attributes_open,
             options_open: self.options_open,
             dc,

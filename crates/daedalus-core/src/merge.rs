@@ -132,11 +132,15 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
     let mut holes: Vec<Vec<Vec<u32>>> = vec![];
     let mut colors: Vec<Option<crate::Paint>> = vec![];
     let mut hidden: Vec<bool> = vec![];
+    let mut layers: Vec<u16> = vec![];
     let mut map = vec![0usize; mesh.faces.len()];
     for members in groups.values() {
         // faces of different colours, or of which one is hidden and one not, stay apart
-        let same_color =
-            members.iter().all(|&i| mesh.color_of(i) == mesh.color_of(members[0]) && mesh.is_hidden(i) == mesh.is_hidden(members[0]));
+        let same_color = members.iter().all(|&i| {
+            mesh.color_of(i) == mesh.color_of(members[0])
+                && mesh.hide_flag(i) == mesh.hide_flag(members[0])
+                && mesh.layer_of(i) == mesh.layer_of(members[0])
+        });
         let merged =
             if members.len() > 1 && same_color { outline(&members.iter().map(|&i| &mesh.faces[i]).collect::<Vec<_>>()) } else { None };
         match merged {
@@ -148,7 +152,8 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
                 // the holes of the faces joined, all in the one face now
                 holes.push(members.iter().flat_map(|&i| mesh.holes_of(i).iter().cloned()).collect());
                 colors.push(mesh.color_of(members[0]));
-                hidden.push(mesh.is_hidden(members[0]));
+                hidden.push(mesh.hide_flag(members[0]));
+                layers.push(mesh.layer_of(members[0]));
             }
             None => {
                 for &i in members {
@@ -156,7 +161,8 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
                     faces.push(mesh.faces[i].clone());
                     holes.push(mesh.holes_of(i).to_vec());
                     colors.push(mesh.color_of(i));
-                    hidden.push(mesh.is_hidden(i));
+                    hidden.push(mesh.hide_flag(i));
+                    layers.push(mesh.layer_of(i));
                 }
             }
         }
@@ -220,6 +226,17 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
     while out.hidden.last() == Some(&false) {
         out.hidden.pop();
     }
+    out.face_layers = layers;
+    while out.face_layers.last() == Some(&0) {
+        out.face_layers.pop();
+    }
+    out.layers_off = mesh.layers_off.clone();
+    out.edge_layers = mesh
+        .edge_layers
+        .iter()
+        .map(|&(l, n)| (l.map(|v| renumber[v as usize]), n))
+        .filter(|(l, _)| l[0] != u32::MAX && l[1] != u32::MAX)
+        .collect();
     out.holes = holes.into_iter().map(|hs| hs.into_iter().map(|h| h.iter().map(|&v| renumber[v as usize]).collect()).collect()).collect();
     out.seams = mesh.seams.iter().map(|l| l.map(|v| renumber[v as usize])).filter(|l| l[0] != u32::MAX && l[1] != u32::MAX).collect();
     out.hidden_edges =

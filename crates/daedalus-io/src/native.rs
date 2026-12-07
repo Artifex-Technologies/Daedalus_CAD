@@ -16,6 +16,14 @@
 //!                                   twelve numbers when it is hidden (version 8)
 //! hf 2                              face 2 is hidden (version 8)
 //! he 0 1                            the edge or loose line between vertices 0 and 1 is hidden (version 8)
+//! layer "Walls" [off]               the top of the file: a layer after Layer0, and "off" when it is switched off (version 11);
+//!                                   the layers are numbered from 1 in the order they appear; "layer0 off" switches Layer0 off
+//! lf 2 1                            face 2 is on layer 1 (version 11; faces not listed are on Layer0)
+//! le 0 1 1                          the edge or loose line between vertices 0 and 1 is on layer 1 (version 11)
+//!                                   an instance may end with "layer 1" after its "hidden" (version 11)
+//! page "Front" shaded 0 0 0 10 0.3 0.7 0 1 2   a saved scene (version 11): name, face style, the camera's target x y z,
+//!                                   distance, yaw, pitch, 1 when parallel, 1 when back edges are drawn, then the layers it
+//!                                   switches off
 //! def "Group#1" group               a definition: its own v, f, l, s, c, i lines up to "end" (version 3); a component
 //!                                   may add "glue" and "cut" (glued to faces, cutting an opening in the one it is on)
 //! attr "LenX" "=Width*2" "Width"    inside a definition: a Dynamic Components attribute, its value or formula, and (for one
@@ -40,13 +48,16 @@
 //! appear. A file is written in the oldest version that holds everything in it.
 
 use crate::{IoError, MeshExporter, MeshImporter};
-use daedalus_core::scene::{Axes, Context, Definition, Dimension, Guide, Instance, Label, Scene, ScreenText, Section, Texture, Xform};
+use daedalus_core::scene::{
+    Axes, Context, Definition, Dimension, Guide, Instance, Label, Layer, Page, PageCamera, Scene, ScreenText, Section, Texture, Xform,
+};
 use daedalus_core::units::Units;
 use daedalus_core::{Mesh, Paint};
 
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
-/// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`).
-pub const VERSION: u32 = 10;
+/// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`); 11 layers and saved
+/// scenes (`layer`, `lf`, `le`, `page`).
+pub const VERSION: u32 = 11;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -235,18 +246,90 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
                 mesh.set_edge_hidden(a, b, true);
             }
+            "layer" if version >= 11 && block.is_none() => {
+                let name = rest.first().cloned().ok_or_else(|| IoError::Parse(format!("line {n}: a layer needs a name")))?;
+                let visible = match rest.get(1).map(String::as_str) {
+                    None => true,
+                    Some("off") if rest.len() == 2 => false,
+                    _ => return Err(IoError::Parse(format!("line {n}: a layer is a name, and \"off\" when it is switched off"))),
+                };
+                scene.layers.push(Layer { name, visible });
+            }
+            "layer0" if version >= 11 && block.is_none() => {
+                if rest != ["off"] {
+                    return Err(IoError::Parse(format!("line {n}: layer0 can only be \"off\"")));
+                }
+                scene.layers[0].visible = false;
+            }
+            "lf" if version >= 11 => {
+                let idx = indices(rest, "a face's layer is a face number and a layer number", n)?;
+                let [f, l] = idx[..] else {
+                    return Err(IoError::Parse(format!("line {n}: a face's layer is a face number and a layer number")));
+                };
+                if f as usize >= mesh.faces.len() || l > u16::MAX as u32 {
+                    return Err(IoError::Parse(format!("line {n}: face {f} is not defined above")));
+                }
+                mesh.set_layer(f as usize, l as u16);
+            }
+            "le" if version >= 11 => {
+                let idx = indices(rest, "an edge's layer is two vertex numbers and a layer number", n)?;
+                let [a, b, l] = idx[..] else {
+                    return Err(IoError::Parse(format!("line {n}: an edge's layer is two vertex numbers and a layer number")));
+                };
+                if a.max(b) as usize >= mesh.positions.len() || l > u16::MAX as u32 {
+                    return Err(IoError::Parse(format!("line {n}: vertex {} is not defined above", a.max(b))));
+                }
+                mesh.set_edge_layer(a, b, l as u16);
+            }
+            "page" if version >= 11 && block.is_none() => {
+                let what = "a scene is a name, a style, the camera and the layers it switches off";
+                if rest.len() < 10 {
+                    return Err(IoError::Parse(format!("line {n}: {what}")));
+                }
+                let c = numbers(&rest[2..8], 6, what, n)?;
+                let flag = |w: &str| match w {
+                    "0" => Ok(false),
+                    "1" => Ok(true),
+                    _ => Err(IoError::Parse(format!("line {n}: {what}"))),
+                };
+                let layers_off = indices(&rest[10..], what, n)?
+                    .into_iter()
+                    .map(|l| u16::try_from(l).map_err(|_| IoError::Parse(format!("line {n}: {what}"))))
+                    .collect::<Result<Vec<_>, _>>()?;
+                scene.pages.push(Page {
+                    name: rest[0].clone(),
+                    style: rest[1].clone(),
+                    camera: PageCamera { target: p3(&c), distance: c[3], yaw: c[4], pitch: c[5], ortho: flag(&rest[8])? },
+                    back_edges: flag(&rest[9])?,
+                    layers_off,
+                });
+            }
             "i" if v3 => {
                 let what = "an instance is a definition number and twelve numbers";
                 let def: usize = rest.first().and_then(|d| d.parse().ok()).ok_or_else(|| IoError::Parse(format!("line {n}: {what}")))?;
-                let mut nums = &rest[1..];
+                let (nums, extra) = rest[1..].split_at(rest.len().saturating_sub(1).min(12));
                 let mut hidden = false;
-                if version >= 8 && nums.last().map(String::as_str) == Some("hidden") {
-                    hidden = true;
-                    nums = &nums[..nums.len() - 1];
+                let mut layer = 0u16;
+                if version >= 8 {
+                    let mut it = extra.iter();
+                    while let Some(w) = it.next() {
+                        match w.as_str() {
+                            "hidden" => hidden = true,
+                            "layer" if version >= 11 => {
+                                layer = it
+                                    .next()
+                                    .and_then(|l| l.parse().ok())
+                                    .ok_or_else(|| IoError::Parse(format!("line {n}: a layer is a number")))?;
+                            }
+                            _ => return Err(IoError::Parse(format!("line {n}: {what}"))),
+                        }
+                    }
+                } else if !extra.is_empty() {
+                    return Err(IoError::Parse(format!("line {n}: {what}")));
                 }
                 let c = numbers(nums, 12, what, n)?;
                 let xf = Xform([[c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]], [c[8], c[9], c[10], c[11]]]);
-                ctx.instances.push(Instance { def, xf, hidden });
+                ctx.instances.push(Instance { def, xf, hidden, layer });
             }
             "def" if v3 => {
                 if block.is_some() {
@@ -369,6 +452,20 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
             d.ctx.mesh.join_seamed_faces();
         }
     }
+    // every layer named is there
+    let layers = scene.layers.len();
+    let on = |l: u16| (l as usize) < layers;
+    let all = std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx));
+    if all
+        .flat_map(|c| {
+            c.mesh.face_layers.iter().copied().chain(c.mesh.edge_layers.iter().map(|&(_, l)| l)).chain(c.instances.iter().map(|i| i.layer))
+        })
+        .any(|l| !on(l))
+        || scene.pages.iter().flat_map(|p| &p.layers_off).any(|&l| !on(l))
+    {
+        return Err(IoError::Parse("a layer is used that the file does not list".into()));
+    }
+    scene.sync_layers();
     // every instance names a definition that is there, and no definition holds itself
     let count = scene.defs.len();
     let all = std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx));
@@ -394,7 +491,8 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
     Ok((scene, units))
 }
 
-fn write_mesh(s: &mut String, mesh: &Mesh) {
+/// `layers`: how many layers the file lists; a face or edge on one the scene does not have is written as on Layer0.
+fn write_mesh(s: &mut String, mesh: &Mesh, layers: usize) {
     for p in &mesh.positions {
         s.push_str(&format!("v {} {} {}\n", p[0], p[1], p[2]));
     }
@@ -421,6 +519,12 @@ fn write_mesh(s: &mut String, mesh: &Mesh) {
     for (f, _) in mesh.hidden.iter().enumerate().filter(|(_, &h)| h) {
         s.push_str(&format!("hf {f}\n"));
     }
+    for (f, &l) in mesh.face_layers.iter().enumerate().filter(|(_, &l)| l != 0 && (l as usize) < layers) {
+        s.push_str(&format!("lf {f} {l}\n"));
+    }
+    for ([a, b], l) in mesh.edge_layers.iter().filter(|(_, l)| (*l as usize) < layers) {
+        s.push_str(&format!("le {a} {b} {l}\n"));
+    }
     for [a, b] in &mesh.hidden_edges {
         s.push_str(&format!("he {a} {b}\n"));
     }
@@ -434,7 +538,7 @@ fn write_mesh(s: &mut String, mesh: &Mesh) {
     }
 }
 
-fn write_instances(s: &mut String, instances: &[Instance]) {
+fn write_instances(s: &mut String, instances: &[Instance], layers: usize) {
     for i in instances {
         s.push_str(&format!("i {}", i.def));
         for row in &i.xf.0 {
@@ -444,6 +548,9 @@ fn write_instances(s: &mut String, instances: &[Instance]) {
         }
         if i.hidden {
             s.push_str(" hidden");
+        }
+        if i.layer != 0 && (i.layer as usize) < layers {
+            s.push_str(&format!(" layer {}", i.layer));
         }
         s.push('\n');
     }
@@ -468,8 +575,10 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     let holes = holes || !scene.textures.is_empty() || seams;
     let hidden = std::iter::once(&scene.root)
         .chain(scene.defs.iter().map(|d| &d.ctx))
-        .any(|c| c.mesh.has_hidden() || c.instances.iter().any(|i| i.hidden));
-    let version = if !scene.notes.screen_texts.is_empty() {
+        .any(|c| c.mesh.has_hide_flags() || c.instances.iter().any(|i| i.hidden));
+    let version = if scene.has_layers() || !scene.pages.is_empty() {
+        11
+    } else if !scene.notes.screen_texts.is_empty() {
         10
     } else if scene.notes.stress.is_some() {
         9
@@ -496,8 +605,14 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     if units != Units::Metres {
         s.push_str(&format!("units {}\n", units.key()));
     }
-    write_mesh(&mut s, &scene.root.mesh);
-    write_instances(&mut s, &scene.root.instances);
+    if !scene.layers.first().is_none_or(|l| l.visible) {
+        s.push_str("layer0 off\n");
+    }
+    for l in scene.layers.iter().skip(1) {
+        s.push_str(&format!("layer {}{}\n", quote(&l.name), if l.visible { "" } else { " off" }));
+    }
+    write_mesh(&mut s, &scene.root.mesh, scene.layers.len());
+    write_instances(&mut s, &scene.root.instances, scene.layers.len());
     for d in &scene.defs {
         s.push_str(&format!(
             "def {} {}{}{}\n",
@@ -506,8 +621,8 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
             if d.glue { " glue" } else { "" },
             if d.cut { " cut" } else { "" }
         ));
-        write_mesh(&mut s, &d.ctx.mesh);
-        write_instances(&mut s, &d.ctx.instances);
+        write_mesh(&mut s, &d.ctx.mesh, scene.layers.len());
+        write_instances(&mut s, &d.ctx.instances, scene.layers.len());
         for a in &d.attributes {
             match &a.label {
                 Some(l) => s.push_str(&format!("attr {} {} {}\n", quote(&a.name), quote(&a.formula), quote(l))),
@@ -540,6 +655,24 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     }
     for t in &scene.textures {
         s.push_str(&format!("texture {} {} {} {}\n", quote(&t.name), quote(&t.path), t.size[0], t.size[1]));
+    }
+    for p in &scene.pages {
+        let c = p.camera;
+        s.push_str(&format!(
+            "page {} {} {} {} {} {} {} {}",
+            quote(&p.name),
+            quote(&p.style),
+            v3(c.target),
+            c.distance,
+            c.yaw,
+            c.pitch,
+            u8::from(c.ortho),
+            u8::from(p.back_edges),
+        ));
+        for l in &p.layers_off {
+            s.push_str(&format!(" {l}"));
+        }
+        s.push('\n');
     }
     if let Some(t) = &n.stress {
         for line in t.split('\n') {
@@ -667,7 +800,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 11\n").contains("newer Daedalus"), "{}", e("daedalus 11\n"));
+        assert!(e("daedalus 12\n").contains("newer Daedalus"), "{}", e("daedalus 12\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -701,10 +834,10 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
-            ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn, hidden: false }] },
+            ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn, hidden: false, layer: 0 }] },
         });
-        s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false });
+        s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
         s.notes.guides = vec![Guide::Point([1.0, 2.0, 3.0]), Guide::Line([0.0; 3], [0.0, 1.0, 0.0])];
         s.notes.dims.push(Dimension { a: [0.0; 3], b: [1.0, 0.0, 0.0], offset: [0.0, -0.3, 0.0] });
         s.notes.labels.push(Label { point: [1.0; 3], at: [1.5, 1.5, 2.0], text: "Area # 1\nsecond \\ line".into() });
@@ -739,6 +872,84 @@ mod tests {
         assert_eq!(Native.import(&bytes).unwrap().faces.len(), 6 * 3);
     }
 
+    /// DAE-16: layers and saved scenes are written as version 11 and read back whole.
+    #[test]
+    fn layers_and_scenes_are_saved_as_version_11_and_read_back() {
+        let mut s = Scene::from_mesh(cube());
+        s.layers.push(Layer { name: "Walls \"outer\"".into(), visible: true });
+        s.layers.push(Layer { name: "Roof".into(), visible: false });
+        s.root.mesh.set_layer(1, 1);
+        s.root.mesh.set_layer(4, 2);
+        s.root.mesh.set_edge_layer(0, 1, 2);
+        s.root.mesh.lines.push([0, 6]);
+        s.root.mesh.set_edge_layer(0, 6, 1);
+        s.defs.push(Definition {
+            name: "Group#1".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: cube(), instances: vec![] },
+        });
+        s.defs[0].ctx.mesh.set_layer(2, 2);
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([6.0, 0.0, 0.0]), hidden: true, layer: 1 });
+        s.pages.push(Page {
+            name: "Front \"view\"".into(),
+            camera: PageCamera { target: [1.5, -2.0, 0.25], distance: 12.5, yaw: -std::f64::consts::FRAC_PI_2, pitch: 0.3, ortho: true },
+            layers_off: vec![2],
+            style: "hidden-line".into(),
+            back_edges: false,
+        });
+        s.pages.push(Page {
+            name: "All".into(),
+            camera: PageCamera { target: [0.0; 3], distance: 1.0, yaw: 0.0, pitch: 0.0, ortho: false },
+            layers_off: vec![],
+            style: "shaded".into(),
+            back_edges: true,
+        });
+        s.sync_layers();
+        let bytes = write_scene(&s);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with("daedalus 11\n"), "{text}");
+        assert!(text.contains("\nlayer \"Roof\" off\n") && text.contains("\nlf 1 1\n") && text.contains("\nle 0 1 2\n"), "{text}");
+        let back = read_scene(&bytes).unwrap();
+        assert_eq!(back, s);
+        assert!(back.root.mesh.is_hidden(4) && !back.root.mesh.is_hidden(1), "what is on a layer that is off comes back hidden");
+        // Layer0 switched off, too
+        s.layers[0].visible = false;
+        s.sync_layers();
+        assert_eq!(read_scene(&write_scene(&s)).unwrap(), s);
+        // a model without layers is written as before, and read as all on Layer0
+        let plain = Scene::from_mesh(cube());
+        let old = write_scene(&plain);
+        assert!(String::from_utf8(old.clone()).unwrap().starts_with("daedalus 1\n"));
+        let r = read_scene(&old).unwrap();
+        assert_eq!((r.layers.len(), r.pages.len(), r.root.mesh.face_layers.len()), (1, 0, 0));
+        let hidden_only = {
+            let mut h = Scene::from_mesh(cube());
+            h.root.mesh.set_hidden(0, true);
+            write_scene(&h)
+        };
+        assert!(String::from_utf8(hidden_only).unwrap().starts_with("daedalus 8\n"), "no layers: still version 8");
+    }
+
+    #[test]
+    fn a_layer_the_file_does_not_list_is_refused_and_one_a_scene_lacks_is_written_on_layer0() {
+        let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
+        assert!(e("daedalus 11\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nlf 0 3\n").contains("layer is used"));
+        assert!(e("daedalus 11\nlayer \"A\"\npage \"P\" shaded 0 0 0 1 0 0 0 1 4\n").contains("layer is used"));
+        assert!(e("daedalus 8\nlayer \"A\"\n").contains("unknown entry"), "layers need version 11");
+        assert!(e("daedalus 11\nlayer \"A\" maybe\n").contains("\"off\""));
+        assert!(e("daedalus 11\npage \"P\" shaded 0 0 0\n").contains("scene is a name"));
+        // a mesh that was flattened from a layered model has layer numbers and no names: written on Layer0
+        let mut m = cube();
+        m.set_layer(0, 3);
+        let back = Native.import(&Native.export(&m).unwrap()).unwrap();
+        assert_eq!(back.layer_of(0), 0);
+    }
+
     #[test]
     fn what_is_hidden_is_saved_as_version_8_and_read_back() {
         let mut s = Scene::from_mesh(cube());
@@ -754,7 +965,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
-            ctx: Context { mesh: cube(), instances: vec![Instance { def: 1, xf: Xform::IDENTITY, hidden: true }] },
+            ctx: Context { mesh: cube(), instances: vec![Instance { def: 1, xf: Xform::IDENTITY, hidden: true, layer: 0 }] },
         });
         s.defs.push(Definition {
             name: "Group#2".into(),
@@ -766,8 +977,8 @@ mod tests {
             ctx: Context { mesh: cube(), instances: Vec::new() },
         });
         s.defs[0].ctx.mesh.set_hidden(0, true);
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([1.0, 0.0, 0.0]), hidden: true });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([1.0, 0.0, 0.0]), hidden: true, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
         let bytes = write_scene(&s);
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(text.starts_with("daedalus 8\n"), "{text}");
@@ -844,6 +1055,23 @@ mod tests {
         crate::save_scene(&s, &dir.join("m.ddls")).unwrap();
         let back = crate::open_scene(&dir.join("m.ddls")).unwrap().root.mesh;
         assert!(back.faces.len() == 6 && back.is_hidden(0), "a .ddls keeps it, hidden");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What is on a layer that is switched off is left out of every other format, as what is hidden is; a .ddls keeps it.
+    #[test]
+    fn only_a_ddls_file_keeps_what_is_on_a_layer_that_is_off() {
+        let dir = std::env::temp_dir().join(format!("daedalus-layer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Scene::from_mesh(cube());
+        s.layers.push(Layer { name: "Lid".into(), visible: false });
+        s.root.mesh.set_layer(0, 1);
+        s.sync_layers();
+        crate::save_scene(&s, &dir.join("m.obj")).unwrap();
+        assert_eq!(crate::open_scene(&dir.join("m.obj")).unwrap().root.mesh.faces.len(), 5);
+        crate::save_scene(&s, &dir.join("m.ddls")).unwrap();
+        let back = crate::open_scene(&dir.join("m.ddls")).unwrap();
+        assert!(back.root.mesh.faces.len() == 6 && back.root.mesh.is_hidden(0) && back.layers == s.layers);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

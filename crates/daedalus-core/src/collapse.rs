@@ -67,6 +67,7 @@ pub(crate) fn settle(m: &mut Mesh, moved: &[u32], face: usize) -> Option<usize> 
     m.lines = m.lines.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
     m.seams = m.seams.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
     m.hidden_edges = m.hidden_edges.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
+    m.edge_layers = m.edge_layers.iter().map(|&(l, n)| (l.map(map), n)).filter(|(l, _)| l[0] != l[1]).collect();
     for hs in m.holes.iter_mut() {
         hs.retain(|h| h.len() >= 3);
     }
@@ -185,6 +186,7 @@ pub(crate) fn compact(m: &mut Mesh) {
         .chain(m.lines.iter().flatten())
         .chain(m.seams.iter().flatten())
         .chain(m.hidden_edges.iter().flatten())
+        .chain(m.edge_layers.iter().flat_map(|(e, _)| e))
     {
         used[v as usize] = true;
     }
@@ -201,6 +203,9 @@ pub(crate) fn compact(m: &mut Mesh) {
         *v = renumber[*v as usize];
     }
     for l in m.lines.iter_mut().chain(m.seams.iter_mut()).chain(m.hidden_edges.iter_mut()) {
+        *l = l.map(|v| renumber[v as usize]);
+    }
+    for (l, _) in &mut m.edge_layers {
         *l = l.map(|v| renumber[v as usize]);
     }
 }

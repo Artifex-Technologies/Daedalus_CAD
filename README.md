@@ -52,6 +52,13 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 - Hide: right-click a selection, Hide (or Edit > Hide). Hidden faces, edges, groups and components are not drawn, picked,
   snapped to, exported (a `.ddls` keeps them) or counted by the Solid Tools. View > Hidden Geometry shows them faded and lets
   you pick them (right-click, Unhide); Edit > Unhide > All shows everything hidden in what is open again.
+- Layers (View > Layers): add, rename and delete layers (what is on a deleted one moves to Layer0, which cannot be renamed or
+  deleted), switch each on or off, and pick the current layer, which new faces, lines, groups and components go on. Pick a
+  row and "Move selection here" puts the selected faces, edges, groups and components on it. What is on a layer that is off is
+  hidden as Hide hides it (not drawn, picked, snapped to, exported or counted by the Solid Tools, and a `.ddls` keeps it) but
+  View > Hidden Geometry does not show it. Scenes (View > Scenes) save the camera, the layers that are on and the display style
+  under a name: click one to go to it, Update saves the present view over it, Rename and Delete. Every one of these is an
+  undo step.
 - Mirror: select faces, groups or components, then Edit > Mirror: Flip, or Copy, across the red, green or blue plane through
   the middle of the selection, or across a face you click next (Ctrl on the click copies too). The faces' winding is turned
   round with the flip, so a mirrored solid is still a closed solid facing outward; a group or component is flipped by its
@@ -129,20 +136,20 @@ no source from those projects is used.
 - Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry)
 - Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study and each case's last result are saved in the `.ddls` and drawn again on opening (marked old when the part has changed)
 
-Known limitations: no hide, layers or scenes; no sheet layouts with vector PDF/DXF output.
+Known limitations: no sheet layouts with vector PDF/DXF output.
 
 ## Format status
 | Format | Status | Notes |
 |---|---|---|
 | STL, OBJ | import + export | hand-written parsers; neither says which way is up, so File > Up axis for OBJ and STL turns a Y-up file to Z-up on opening (Z up is the default); STL's corners closer than a millionth of the model's size are welded into one vertex on import (a triangle that collapses is left out) |
-| DXF | import + export | ASCII and binary. Reads `3DFACE`, polyface meshes, `LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (bulges too; arcs and circles as segments that are one arc or circle again), and `BLOCK`s placed by `INSERT` (scale, rotation, extrusion direction) as components; `$INSUNITS` sets the scale and the units shown. Layers are not kept (Daedalus has none yet). Every other entity (text, splines, hatches, dimensions...) is named in a message on opening, with how many. Writes `3DFACE` |
+| DXF | import + export | ASCII and binary. Reads `3DFACE`, polyface meshes, `LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (bulges too; arcs and circles as segments that are one arc or circle again), and `BLOCK`s placed by `INSERT` (scale, rotation, extrusion direction) as components; `$INSUNITS` sets the scale and the units shown. Layers are not kept. Every other entity (text, splines, hatches, dimensions...) is named in a message on opening, with how many. Writes `3DFACE` |
 | GLB (glTF 2.0 binary) | export | triangles with flat normals, one primitive per paint colour (`baseColorFactor`), loose lines as lines; Y-up and metres, as glTF is (the model is turned from Z-up on the way out); textures are not written |
 | DAE | import + export | triangles, polylist, polygons; nodes place each geometry (`matrix`, `translate`, `rotate`, `scale`, nested nodes, `instance_node`); a face takes its material's diffuse colour; `<unit meter>` scales to metres and `<up_axis>` (Y_UP, the COLLADA default, or X_UP) is turned to Z-up; textures are not read |
 | JPEG/PNG/TIFF/BMP/DIB | load | `image` crate |
 | PSD | load | flattened composite only (`psd` crate) |
 | PDF | not supported | `pdfium-render` needs the pdfium library at runtime |
 | FBX | import (optional) | meshes only, binary FBX 7.x, behind the cargo feature `fbx` (`cargo build -p daedalus-viewer --features fbx`; off by default so the plain build stays lean). Reads each mesh's vertices and polygons, scaled to metres by the file's unit; models and their transforms, materials, animation and the text form of FBX are not read; the up-axis choice for OBJ and STL applies to it. Uses the pure-Rust `fbxcel` crate (MIT or Apache-2.0) |
-| Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again; version 8 records what is hidden); `.daedalus`, its earlier name, still opens and saves under its own name |
+| Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again; version 8 records what is hidden; version 11 records layers, what is on them and the saved scenes); `.daedalus`, its earlier name, still opens and saves under its own name |
 | SKP | import | through `tools/skp-convert` (OpenSKP, installed apart), which writes `.dskp` for Daedalus to read |
 | STEP (`.step`, `.stp`) | read (flat faces, cylinders, cones, spheres, tori) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units. Cylinders, cones, spheres and tori are read as triangles on the true surface with soft edges between them (circles stay circles); B-spline faces are made from their outline only, and other surfaces are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |
 | DWG | not supported | LibreDWG is GPLv3, so isolate in an optional crate |

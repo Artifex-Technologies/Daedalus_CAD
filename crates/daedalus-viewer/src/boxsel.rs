@@ -76,7 +76,7 @@ pub fn pick(d: &Display, project: impl Fn([f64; 3]) -> Option<(f32, f32)>, r: Re
         let loops: Vec<Vec<Option<(f32, f32)>>> = d.mesh.loops(f).map(|lp| lp.iter().map(|&i| at(i)).collect()).collect();
         let hit = if crossing { face_touches(&loops, r) } else { loops.iter().flatten().all(|p| p.is_some_and(|p| r.contains(p))) };
         if f < d.active_faces {
-            if hit && (d.show_hidden || !d.mesh.is_hidden(f)) {
+            if hit && d.mesh.is_shown(f, d.show_hidden) {
                 out.faces.push(f);
             }
             continue;

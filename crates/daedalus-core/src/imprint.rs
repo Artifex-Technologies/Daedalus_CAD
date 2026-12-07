@@ -189,6 +189,15 @@ pub fn insert_on_edge(m: &mut Mesh, u: u32, v: u32, w: u32) {
         }
     }
     m.hidden_edges.extend(extra);
+    let mut extra = Vec::new();
+    for (l, layer) in &mut m.edge_layers {
+        if (l[0] == u && l[1] == v) || (l[0] == v && l[1] == u) {
+            let end = l[1];
+            l[1] = w;
+            extra.push(([w, end], *layer));
+        }
+    }
+    m.edge_layers.extend(extra);
 }
 
 /// The vertex at `p`: an existing one within `tol`, else a new one, put into any edge it lies on.
