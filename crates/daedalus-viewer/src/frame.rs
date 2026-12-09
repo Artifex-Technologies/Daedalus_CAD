@@ -9,6 +9,17 @@ use winit::window::ResizeDirection;
 /// Whether the window draws its own title bar and resize edges.
 pub const OWN_FRAME: bool = cfg!(target_os = "linux");
 
+/// Whether Yggdrasil's own compositor runs the session: it draws the window's rounded border and clips the picture to its
+/// rounded corners, so the app draws no hairline of its own there (a square one doubled it and was cut at the corners).
+pub fn own_compositor() -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| names_yggdrasil(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()))
+}
+
+fn names_yggdrasil(desktop: &str) -> bool {
+    desktop.split(':').any(|d| d.eq_ignore_ascii_case("yggdrasil") || d.eq_ignore_ascii_case("yggdrasil-compositor"))
+}
+
 /// Width of the invisible resize handles along the window's edges, in logical pixels.
 const EDGE: f64 = 6.0;
 
@@ -58,6 +69,12 @@ pub fn cursor(d: ResizeDirection) -> egui::CursorIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yggdrasils_compositor_draws_the_border() {
+        assert!(names_yggdrasil("Yggdrasil-Compositor:Yggdrasil"));
+        assert!(!names_yggdrasil("") && !names_yggdrasil("sway"));
+    }
 
     #[test]
     fn edges_and_corners() {
