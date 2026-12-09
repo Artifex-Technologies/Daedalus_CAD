@@ -3332,7 +3332,7 @@ impl State {
                     painter.rect_stroke(r, 0.0, stroke, egui::StrokeKind::Inside);
                 }
             }
-            if view.own_frame && !view.maximized {
+            if view.own_frame && !view.maximized && !frame::own_compositor() {
                 // a hairline around the window, so its edge shows without a system frame
                 let rect = ctx.screen_rect().shrink(0.5);
                 ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("window-outline"))).rect_stroke(
