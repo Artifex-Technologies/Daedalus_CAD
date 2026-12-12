@@ -93,6 +93,14 @@ volume and surface area of a selected group or component that is a closed solid 
 centre of mass and, at a density, its mass).
 
 ## Sheet metal flat patterns
+Tools > Sheet Metal makes a part of a face; the Sheet Metal panel lists its flanges, folds, jogs and holes, shows it bent or
+flat in the model, and its Flat pattern tab shows the blank with its bend lines and bend table.
+
+![A 2 mm steel tray made in Daedalus: a jog across one end, a flange up on each long side and a round hole, with the Sheet Metal panel listing those steps](docs/images/sheet-metal.png)
+
+![The same tray shown flat in the model, with the Flat pattern tab: the blank's size, its bend lines and the bend table](docs/images/sheet-metal-flat.png)
+
+From the command line:
 ```sh
 # L-bracket: 50 and 30 outside flanges, one 90 degree bend with 2.0 inside radius, 2 mm sheet
 cargo run -p daedalus-app -- flatten bracket.dxf --thickness 2 --k 0.44 --width 40 50 90:2 30
@@ -138,6 +146,11 @@ no source from those projects is used.
 - Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study and each case's last result are saved in the `.ddls` and drawn again on opening (marked old when the part has changed)
 
 Known limitations: no sheet layouts with vector PDF/DXF output.
+
+![An angle bracket in Stress Test: held under its base, pushed on the front of its upright, coloured from blue to red with the stress, the Stress Test panel showing the result and its colour scale](docs/images/stress-test.png)
+
+Tools > Stress Test: here a steel angle bracket is held under its base and pushed back on its upright with 2000 N. The
+highest stress is at the foot of the upright, and the bend is drawn larger so it can be seen.
 
 ## Format status
 | Format | Status | Notes |
@@ -206,8 +219,8 @@ file takes its length unit; what Daedalus does not read yet (some surfaces) is n
 built into the window where there is none. The title shows a dot while there are unsaved changes, and New, Open, Import or
 closing the window asks before throwing them away.
 
-The demo models in these pictures are drawn by `cargo run -p daedalus-io --example demo_models -- FOLDER`, with the same
-calls the tools make.
+The demo models in these pictures are drawn by `cargo run -p daedalus-io --example demo_models -- FOLDER`, and the bracket
+and the tray by `cargo run -p daedalus-sheet --example feature_models -- FOLDER`, with the same calls the tools make.
 
 ## Version
 
