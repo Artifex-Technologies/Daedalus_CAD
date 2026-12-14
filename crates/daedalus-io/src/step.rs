@@ -1706,6 +1706,12 @@ pub fn read_scene(bytes: &[u8]) -> Result<Scene, IoError> {
 /// and units. Faces on surfaces other than planes, cylinders, cones, spheres and tori, and what else is not read, are listed
 /// in [`Read::skipped`].
 pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
+    let r = read_any(bytes)?;
+    crate::finite_read(&r.scene)?;
+    Ok(r)
+}
+
+fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     let file = parse(bytes).map_err(IoError::Parse)?;
     let index = Index::of(&file);
     let mut r = Reader::new(&file, &index);
@@ -3830,6 +3836,11 @@ END-ISO-10303-21;
         assert_same_faces(&tri, &s.defs[0].ctx.mesh);
         assert!((daedalus_core::inspect::signed_volume(&s.defs[0].ctx.mesh) - inch.powi(3) / 6.0).abs() < 1e-15, "facing out");
         assert_eq!(read_scene(FOREIGN.as_bytes()).unwrap().flatten().faces.len(), 8);
+        // a corner too large for a number (it reads as infinity) and the file is refused, not opened with it
+        let huge = FOREIGN.replace("#62=CARTESIAN_POINT('',(1.,0.,0.));", "#62=CARTESIAN_POINT('',(1E400,0.,0.));");
+        assert_ne!(huge, FOREIGN);
+        let e = read(huge.as_bytes()).expect_err("refused").to_string();
+        assert!(e.contains("not a finite number"), "{e}");
     }
 
     #[test]

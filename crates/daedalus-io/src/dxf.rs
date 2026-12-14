@@ -599,6 +599,12 @@ fn scale_context(c: &mut Context, k: f64) {
 /// Reads a DXF file (ASCII or binary) as a scene: loose geometry at the top, blocks as components. What it does not read is
 /// listed in [`Read::skipped`].
 pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
+    let r = read_any(bytes)?;
+    crate::finite_read(&r.scene)?;
+    Ok(r)
+}
+
+fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     let pairs = if bytes.starts_with(BINARY_SENTINEL) { binary_pairs(bytes)? } else { ascii_pairs(bytes) };
     let file = sections(pairs);
     let mut b = Builder { blocks: &file.blocks, built: HashMap::new(), defs: Vec::new(), skipped: BTreeMap::new(), layers: Vec::new() };
