@@ -490,7 +490,8 @@ fn face_nodes(plate: &Plate, mesh: &PlateMesh, part: &Part, face: &[usize]) -> V
             }
         }
     }
-    // a side face: the nodes along it, half the length of each element side along it to each end
+    // a side face: the nodes along it, half the area of each element side along it (its length by the plate's thickness) to
+    // each end, so a load on a top face and a side face together is shared by their areas
     let sides: Vec<&[[f64; 3]; 3]> = part
         .triangles
         .iter()
@@ -524,8 +525,8 @@ fn face_nodes(plate: &Plate, mesh: &PlateMesh, part: &Part, face: &[usize]) -> V
                         _ => i > 0 && mesh.cell[mesh.cell(i - 1, j)],
                     };
                     if !next {
-                        weight[a] += len / 2.0;
-                        weight[b] += len / 2.0;
+                        weight[a] += len * plate.thickness / 2.0;
+                        weight[b] += len * plate.thickness / 2.0;
                     }
                 }
             }
@@ -854,6 +855,21 @@ mod tests {
         fine.divisions = 100;
         let f = &solve(&part, &fine)[0];
         assert!((f.max_displacement - r.max_displacement).abs() / f.max_displacement < 0.02);
+    }
+
+    #[test]
+    fn a_load_on_the_top_and_the_end_together_is_shared_by_their_areas() {
+        // 1 N down on the top (2000 mm2) and the free end (40 mm2) together: 2000/2040 of it spread along the top,
+        // 40/2040 at the tip; delta = q L^4 / 8 E I + P L^3 / 3 E I (+ the shear of the tip load)
+        let (part, study) = strip(Load { faces: vec![5, 1], force: [0.0, 0.0, -1.0] });
+        let r = &solve(&part, &study)[0];
+        let (l, e, b, t) = (0.1f64, 200e9, 0.02, 0.002);
+        let i = b * t * t * t / 12.0;
+        let g = e / (2.0 * 1.3);
+        let (top, end) = (2000.0 / 2040.0, 40.0 / 2040.0);
+        let beam = top * l.powi(3) / (8.0 * e * i) + end * l.powi(3) / (3.0 * e * i) + end * l / (5.0 / 6.0 * g * b * t);
+        assert!((r.max_displacement - beam).abs() / beam < 0.05, "{} mm vs {} mm", r.max_displacement * 1e3, beam * 1e3);
+        assert!((r.reaction[2] - 1.0).abs() < 1e-6, "{:?}", r.reaction);
     }
 
     #[test]

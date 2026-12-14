@@ -402,9 +402,11 @@ impl HalfEdgeMesh {
         let (added, split) = crate::imprint::add_segment(&mut m, a, b, tol);
         *self = Self::from_mesh(&m)?;
         let mut made = split.then(|| self.face_count() - 1);
-        // each new loose line may close a loop; later ones first, as closing removes lines and shifts the numbers
-        for &line in added.iter().rev() {
-            if line < self.lines.len() {
+        // each new loose line may close a loop. Closing removes the lines of the loop, any of them, so the others are found
+        // again by their ends (a line that closed into a face is no loose line any more)
+        let ends: Vec<[u32; 2]> = added.iter().filter_map(|&i| self.lines.get(i).copied()).collect();
+        for [a, b] in ends.into_iter().rev() {
+            if let Some(line) = self.lines.iter().position(|&[x, y]| (x, y) == (a, b) || (x, y) == (b, a)) {
                 if let Some(f) = self.close_loop(line, tol * 10.0) {
                     made = Some(f);
                 }
@@ -781,6 +783,9 @@ impl HalfEdgeMesh {
     /// distinct, non-adjacent corners of the face. The original face keeps the
     /// `a..b` side; the returned index is the new face on the `b..a` side.
     pub fn split_face(&mut self, face: usize, a: u32, b: u32) -> Result<usize, TopologyError> {
+        if face >= self.face_count() {
+            return Err(TopologyError::FaceOutOfRange(face));
+        }
         let lp = self.face_loop(face);
         let n = lp.len();
         let pos_a = lp.iter().position(|&h| self.half_edges[h as usize].origin == a);

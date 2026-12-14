@@ -167,7 +167,7 @@ struct State {
     /// unchanged while those match.
     path: Option<PathBuf>,
     doc: u64,
-    saved: (u64, u64),
+    saved: (u64, u64, u64),
     /// The document's file was not read whole (a STEP file with curved faces): Save asks for a new file rather than write
     /// over it.
     partial: bool,
@@ -189,6 +189,9 @@ struct State {
     /// The desktop's file chooser is open; and the name and place it was asked with (for the built-in one, should there be no
     /// portal).
     picking: bool,
+    /// The document as it was when a file chooser opened (its `doc` and model state): an Open or Import answered after the
+    /// model was changed in the meantime does not throw that change away unasked.
+    chooser_from: (u64, u64),
     pending_name: String,
     pending_at: Option<PathBuf>,
     /// Text being typed into: which one and the words so far.
@@ -328,7 +331,7 @@ impl State {
             // a file given at start is opened below, as File > Open opens it
             path: None,
             doc: 0,
-            saved: (0, 0),
+            saved: (0, 0, 0),
             partial: false,
             notice: None,
             dialog: None,
@@ -347,6 +350,7 @@ impl State {
             label_fresh: false,
             proxy,
             picking: false,
+            chooser_from: (0, 0),
             pending_name: String::new(),
             pending_at: None,
             cut_lines: Vec::new(),
@@ -367,7 +371,13 @@ impl State {
     }
 
     fn changed(&self) -> bool {
-        (self.doc, self.model.state()) != self.saved
+        self.state_key() != self.saved
+    }
+
+    /// What tells a saved document from a changed one: the document, the model's state and the Stress Test study kept with it.
+    fn state_key(&self) -> (u64, u64, u64) {
+        let study = if self.readonly.is_none() { self.stress.as_ref().and_then(|s| s.saved_key()).unwrap_or(0) } else { 0 };
+        (self.doc, self.model.state(), study)
     }
 
     /// "name — Daedalus", with a dot while there are unsaved changes.
@@ -410,13 +420,14 @@ impl State {
         self.path = path;
         self.partial = false;
         self.notice = None;
-        // an import is a new, unsaved document; an opened file or an empty one is unchanged
-        self.saved = if mesh.positions.is_empty() || self.path.is_some() { (self.doc, self.model.state()) } else { (u64::MAX, 0) };
         let units = self.tools.units;
         self.tools = Tools::default();
         self.tools.units = units;
         self.flagged.clear();
         self.typed.clear();
+        // Convert's and Fold's picks were of the old document
+        self.convert = None;
+        self.fold_first = None;
         // the Stress Test the file was saved with comes back, its result drawn (marked old when the part has changed)
         self.stress = None;
         if let (Some(text), None) = (&scene.notes.stress, &self.readonly) {
@@ -425,9 +436,21 @@ impl State {
                     self.stress_open = true;
                     self.stress = Some(s);
                 }
-                Err(e) => eprintln!("note: {e}"),
+                Err(e) => {
+                    // said where it is seen: a save writes the model without the study
+                    self.notice = Some(Notice {
+                        title: "The Stress Test study was not read".into(),
+                        lines: vec![
+                            format!("{}{}.", e[..1].to_uppercase(), &e[1..]),
+                            "Saving the model leaves the study out of the file.".into(),
+                        ],
+                        copy: None,
+                    });
+                }
             }
         }
+        // an import is a new, unsaved document; an opened file (with its study) or an empty one is unchanged
+        self.saved = if mesh.positions.is_empty() || self.path.is_some() { self.state_key() } else { (u64::MAX, 0, 0) };
         self.camera = match mesh.bounds() {
             Some((lo, hi)) => Camera::fit(DVec3::from(lo), DVec3::from(hi)),
             None => Camera::fit(DVec3::new(-1.0, -1.0, 0.0), DVec3::new(6.0, 6.0, 2.0)),
@@ -494,7 +517,7 @@ impl State {
             Ok(left_out) => {
                 self.path = Some(path.to_path_buf());
                 self.partial = false;
-                self.saved = (self.doc, self.model.state());
+                self.saved = self.state_key();
                 self.message = Some(format!("Saved {}.", short(path)));
                 self.notice = saved_notice(path, &left_out);
                 true
@@ -518,7 +541,8 @@ impl State {
 
     /// Writes the whole document to a `.ddls` file; the document's own file and its saved state stay as they are.
     fn save_copy(&mut self, path: &Path) {
-        match std::fs::write(path, daedalus_io::native::write_scene(&self.document_with_stress())) {
+        let doc = self.document_with_stress();
+        match daedalus_io::finite_write(&doc).and_then(|()| Ok(std::fs::write(path, daedalus_io::native::write_scene(&doc))?)) {
             Ok(()) => {
                 self.message = Some(format!("Saved a full copy as {}.", short(path)));
                 self.notice = None;
@@ -616,6 +640,7 @@ impl State {
 
     /// [`State::choose`], starting in the folder `at` is in.
     fn choose_at(&mut self, purpose: Purpose, at: Option<&Path>, name: &str) {
+        self.chooser_from = (self.doc, self.model.state());
         #[cfg(target_os = "linux")]
         {
             if self.picking {
@@ -676,6 +701,11 @@ impl State {
 
     /// A file chosen in the dialog.
     fn dialog_done(&mut self, purpose: Purpose, path: PathBuf) {
+        if matches!(purpose, Purpose::Open | Purpose::Import) && self.changed() && (self.doc, self.model.state()) != self.chooser_from {
+            // the model was changed while the file was being chosen (the window still takes clicks): not thrown away unasked
+            self.message = Some(format!("{} was not opened: the model changed meanwhile. Save it, or open the file again.", short(&path)));
+            return;
+        }
         match purpose {
             Purpose::Open => self.open_file(&path, false),
             Purpose::Import => self.open_file(&path, true),
@@ -1124,10 +1154,11 @@ impl State {
             }
         }
         let units = self.tools.units;
-        let mesh = self.model.mesh().to_mesh();
+        // a read-only import's own mesh (the model is empty then; its curves are not worked out)
+        let mesh = self.display_active();
         let (faces, edges, inst) = (&self.tools.selected, &self.tools.edges, &self.tools.instances);
         let info = if faces.is_empty() && inst.is_empty() && !edges.is_empty() {
-            let curve = self.model.curve_at(edges[0][0], edges[0][1]).filter(|c| {
+            let curve = self.readonly.is_none().then(|| self.model.curve_at(edges[0][0], edges[0][1])).flatten().filter(|c| {
                 let mut ce = c.edges();
                 ce.sort_unstable();
                 ce == *edges
@@ -1143,8 +1174,12 @@ impl State {
                 }),
                 None if edges.len() == 1 => {
                     let [a, b] = edges[0];
-                    let (p, q) = (DVec3::from(mesh.positions[a as usize]), DVec3::from(mesh.positions[b as usize]));
-                    Some(ui::Info::Edge { length: daedalus_core::units::format(p.distance(q), units) })
+                    match (mesh.positions.get(a as usize), mesh.positions.get(b as usize)) {
+                        (Some(&p), Some(&q)) => {
+                            Some(ui::Info::Edge { length: daedalus_core::units::format(DVec3::from(p).distance(DVec3::from(q)), units) })
+                        }
+                        _ => None,
+                    }
                 }
                 None => Some(ui::Info::Many(edges.len())),
             }
@@ -1713,8 +1748,11 @@ impl State {
         self.window.request_redraw();
     }
 
-    /// Starts typing into text `i`.
+    /// Starts typing into text `i`. Text still being typed into is finished first, so its words are kept (and when it was
+    /// emptied, and so taken out, `i` still means the same text).
     fn edit_label(&mut self, i: TextRef) {
+        let gone = self.finish_label();
+        let Some(i) = i.after_taking_out(gone) else { return };
         let notes = self.model.notes();
         let text = match i {
             TextRef::Model(i) => notes.labels.get(i).map(|l| l.text.clone()),
@@ -1726,9 +1764,10 @@ impl State {
         }
     }
 
-    /// Typing into text is done: the words go in (no words: the text goes).
-    fn finish_label(&mut self) {
-        let Some((i, text)) = self.label_edit.take() else { return };
+    /// Typing into text is done: the words go in (no words: the text goes, and which text went comes back).
+    fn finish_label(&mut self) -> Option<TextRef> {
+        let (i, text) = self.label_edit.take()?;
+        let mut gone = None;
         let text = text.trim().to_string();
         let notes = self.model.notes();
         let unchanged = match i {
@@ -1737,24 +1776,27 @@ impl State {
         };
         if !unchanged {
             self.model.edit_notes(|n| match i {
-                TextRef::Model(i) if i < n.labels.len() => {
+                TextRef::Model(j) if j < n.labels.len() => {
                     if text.is_empty() {
-                        n.labels.remove(i);
+                        n.labels.remove(j);
+                        gone = Some(i);
                     } else {
-                        n.labels[i].text = text;
+                        n.labels[j].text = text;
                     }
                 }
-                TextRef::Screen(i) if i < n.screen_texts.len() => {
+                TextRef::Screen(j) if j < n.screen_texts.len() => {
                     if text.is_empty() {
-                        n.screen_texts.remove(i);
+                        n.screen_texts.remove(j);
+                        gone = Some(i);
                     } else {
-                        n.screen_texts[i].text = text;
+                        n.screen_texts[j].text = text;
                     }
                 }
                 _ => {}
             });
         }
         self.window.request_redraw();
+        gone
     }
 
     fn mouse_moved(&mut self) {
@@ -2176,6 +2218,9 @@ impl State {
             self.sheet_open = true;
         }
         self.fold_first = None;
+        if tool != Tool::SheetConvert {
+            self.convert = None;
+        }
         if tool == Tool::Stress {
             self.stress_open = true;
         }
@@ -2193,6 +2238,9 @@ impl State {
         let keep = self.tools.selected_ids(&self.model);
         let changed = if undo { self.model.undo() } else { self.model.redo() };
         if changed {
+            // picks by instance or face number may mean other things now
+            self.convert = None;
+            self.fold_first = None;
             self.tools.model_changed();
             self.tools.reselect(&self.model, &keep);
             self.after_edit();
@@ -2999,10 +3047,7 @@ impl State {
                 self.typed.push_str(c);
             }
             // once a value is being typed, units and fractions go to it too, not to the tool shortcuts (as in SketchUp)
-            Key::Character(c) if !self.typed.is_empty() && c.chars().all(|ch| "smcikft'\"/".contains(ch.to_ascii_lowercase())) => {
-                self.typed.push_str(c)
-            }
-            Key::Character(c) if c.eq_ignore_ascii_case("s") && !self.typed.is_empty() => self.typed.push('s'),
+            Key::Character(c) if !self.typed.is_empty() && continues_a_value(c) => self.typed.push_str(c),
             Key::Character(c) if c.eq_ignore_ascii_case("i") => self.inspect(),
             Key::Character(c) => {
                 if let Some(t) = Tool::from_key(c) {
@@ -3396,7 +3441,11 @@ impl State {
                                 st.store(ui.ctx(), out.response.id);
                             }
                             let r = out.response;
-                            r.request_focus();
+                            // focus is asked for once: asked every frame, a click elsewhere could never take it, and the
+                            // edit would never finish
+                            if label_fresh {
+                                r.request_focus();
+                            }
                             if r.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)) {
                                 label_done = true;
                             }
@@ -3441,7 +3490,7 @@ impl State {
         }
         self.label_edit = label_edit;
         if label_done {
-            self.finish_label();
+            let _ = self.finish_label();
         }
         if let Some(f) = form {
             self.text3d = f;
@@ -3654,8 +3703,34 @@ fn saved_notice(path: &Path, left_out: &[String]) -> Option<Notice> {
     })
 }
 
+/// Whether a key typed after a number belongs to the value: the units (mm, cm, m, km, in, ft, ' and "), a fraction's
+/// slash, and the s of a segment count (24s).
+fn continues_a_value(c: &str) -> bool {
+    !c.is_empty() && c.chars().all(|ch| "smcikfnt'\"/".contains(ch.to_ascii_lowercase()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_emptied_before_another_is_typed_into_keeps_the_other_s_number_right() {
+        use TextRef::{Model, Screen};
+        assert_eq!(Model(3).after_taking_out(Some(Model(1))), Some(Model(2)));
+        assert_eq!(Model(1).after_taking_out(Some(Model(3))), Some(Model(1)));
+        assert_eq!(Screen(2).after_taking_out(Some(Model(0))), Some(Screen(2)), "the other list is not moved");
+        assert_eq!(Screen(2).after_taking_out(Some(Screen(2))), None, "the text itself was taken out");
+        assert_eq!(Model(0).after_taking_out(None), Some(Model(0)));
+    }
+
+    #[test]
+    fn every_unit_letter_can_be_typed_after_a_number() {
+        let typed = |text: &str| text.chars().all(|ch| ch.is_ascii_digit() || continues_a_value(&ch.to_string()));
+        for t in ["6in", "6IN", "2ft", "300mm", "30cm", "1km", "4'", "6\"", "1/2", "24s"] {
+            assert!(typed(t), "{t}");
+        }
+        assert!(!continues_a_value("r"), "a tool's letter is not part of a value");
+        assert!(!continues_a_value(""));
+    }
+
     use super::*;
 
     #[test]
@@ -3683,6 +3758,19 @@ enum AppEvent {
 enum TextRef {
     Model(usize),
     Screen(usize),
+}
+
+impl TextRef {
+    /// The same text once text `gone` was taken out of the notes: one number lower when it came after it in the same
+    /// list, nothing when it was that text.
+    fn after_taking_out(self, gone: Option<TextRef>) -> Option<TextRef> {
+        match (gone, self) {
+            (Some(g), _) if g == self => None,
+            (Some(TextRef::Model(g)), TextRef::Model(j)) if g < j => Some(TextRef::Model(j - 1)),
+            (Some(TextRef::Screen(g)), TextRef::Screen(j)) if g < j => Some(TextRef::Screen(j - 1)),
+            _ => Some(self),
+        }
+    }
 }
 
 struct App {

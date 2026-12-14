@@ -20,7 +20,11 @@ pub fn config_file(name: &str) -> Option<PathBuf> {
 /// The value of `key` in settings text.
 pub fn get(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|l| {
-        let (k, v) = l.split('#').next()?.split_once('=')?;
+        // a # starts a comment only at the start of a line: a value (a font's path) may hold one
+        if l.trim_start().starts_with('#') {
+            return None;
+        }
+        let (k, v) = l.split_once('=')?;
         (k.trim() == key).then(|| v.trim().to_string())
     })
 }
@@ -84,5 +88,12 @@ mod tests {
         assert_eq!(get(&t, "units").as_deref(), Some("ft-in"));
         assert_eq!(t.matches("units").count(), 1, "replaced, not added twice");
         assert_eq!(Units::from_key("ft-in"), Some(Units::FeetInches));
+    }
+
+    #[test]
+    fn a_value_with_a_hash_in_it_reads_back_whole() {
+        let t = set("# text3d-font = /old.ttf\n", "text3d-font", "/usr/share/fonts/C#Mono.ttf");
+        assert_eq!(get(&t, "text3d-font").as_deref(), Some("/usr/share/fonts/C#Mono.ttf"));
+        assert_eq!(get("  # units = mm\n", "units"), None, "a comment line is still a comment");
     }
 }
