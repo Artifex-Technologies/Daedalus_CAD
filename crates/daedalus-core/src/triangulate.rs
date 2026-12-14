@@ -46,7 +46,37 @@ pub fn triangulate_with_holes(positions: &[[f64; 3]], outer: &[u32], holes: &[Ve
         return Vec::new();
     }
     let (ring, pts) = bridged(positions, outer, holes);
-    clip(&ring, &pts, 1.0)
+    without_folds(clip(&ring, &pts, 1.0))
+}
+
+/// Takes out each triangle that comes with the same triangle turned round. A hole that touches another hole (or the outline)
+/// at a corner can make the bridged outline fold back over the hole, and clipping it gives such a pair: the two cancel out,
+/// cover nothing of the face, and drawn they would fill part of the hole.
+fn without_folds(tris: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+    // a triangle as its corners from the lowest, the way round kept: a turned one is the same with the other two swapped
+    let canon = |t: [u32; 3]| {
+        let i = (0..3).min_by_key(|&i| t[i]).unwrap_or(0);
+        [t[i], t[(i + 1) % 3], t[(i + 2) % 3]]
+    };
+    let mut count: std::collections::HashMap<[u32; 3], usize> = std::collections::HashMap::new();
+    for &t in &tris {
+        *count.entry(canon(t)).or_default() += 1;
+    }
+    let mut out = Vec::with_capacity(tris.len());
+    for t in tris {
+        let c = canon(t);
+        let turned = [c[0], c[2], c[1]];
+        if count.get(&turned).is_some_and(|&n| n > 0) && count.get(&c).is_some_and(|&n| n > 0) {
+            // pair this one off with one turned round: neither is kept
+            *count.get_mut(&turned).expect("counted") -= 1;
+            *count.get_mut(&c).expect("counted") -= 1;
+            continue;
+        }
+        if count.get(&c).is_some_and(|&n| n > 0) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 /// The outline of a face with holes with every hole joined to it by a bridge (see [`triangulate_with_holes`]), and its

@@ -1197,7 +1197,7 @@ mod tests {
         let back = crate::open_scene(&dir.join("m.dxf")).unwrap();
         assert_eq!(back.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "Roof"]);
         let m = &back.root.mesh;
-        assert_eq!((0..m.faces.len()).filter(|&f| m.layer_of(f) == 1).count(), 4, "two quads, each two triangles");
+        assert_eq!((0..m.faces.len()).filter(|&f| m.layer_of(f) == 1).count(), 2, "two quads, each one face again (DAE-84)");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

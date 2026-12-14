@@ -207,8 +207,9 @@ fn open_scene_only(path: &Path) -> Result<daedalus_core::scene::Scene, IoError> 
     Ok(daedalus_core::scene::Scene::from_mesh(import_mesh(path)?))
 }
 
-/// Saves a model: whole to a `.ddls` (or `.daedalus`) file; to STEP as an assembly, in millimetres; to OBJ, STL, DAE, GLB or DXF
-/// its geometry with every instance put in place. [`save_scene_with`] takes the units and says what was left out.
+/// Saves a model: whole to a `.ddls` (or `.daedalus`) file; to STEP as an assembly, in millimetres; to DXF with groups and
+/// components as blocks (see [`dxf::write_scene`]); to OBJ, STL, DAE or GLB its geometry with every instance put in place.
+/// [`save_scene_with`] takes the units and says what was left out.
 pub fn save_scene(scene: &daedalus_core::scene::Scene, path: &Path) -> Result<(), IoError> {
     save_scene_with(scene, path, &SaveOptions::default()).map(|_| ())
 }
@@ -235,9 +236,10 @@ impl Default for SaveOptions {
 pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &SaveOptions) -> Result<Vec<String>, IoError> {
     use formats::Format;
     finite_write(scene)?;
-    // only a .ddls keeps what is hidden; every other format is written without it
+    // only a .ddls keeps what is hidden; every other format is written without it (DXF leaves it out itself: it keeps what is on
+    // a layer that is off, on that layer)
     let shown;
-    let scene = if scene.has_hidden() && Format::of(path) != Some(Format::Native) {
+    let scene = if scene.has_hidden() && !matches!(Format::of(path), Some(Format::Native | Format::Dxf)) {
         shown = scene.without_hidden();
         &shown
     } else {
@@ -255,10 +257,9 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
             Ok(written.left_out)
         }
         Some(Format::Dxf) => {
-            let lost = formats::left_out(Format::Dxf, scene);
-            let names: Vec<String> = scene.layers.iter().map(|l| l.name.clone()).collect();
-            std::fs::write(path, dxf::write_in(&scene.flatten(), &names, opts.units))?;
-            Ok(lost)
+            let written = dxf::write_scene(scene, opts.units);
+            std::fs::write(path, written.text)?;
+            Ok(written.left_out)
         }
         Some(f) => {
             let lost = formats::left_out(f, scene);
