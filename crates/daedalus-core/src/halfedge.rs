@@ -733,9 +733,14 @@ impl HalfEdgeMesh {
         }
         if blocked {
             // through the whole of a solid that is one closed piece: it comes out the other side, inside out, and turns
-            // right side out again, as a box pushed past its bottom becomes a box below it
+            // right side out again, as a box pushed past its bottom becomes a box below it. Only a prism along the push does
+            // that: every corner that stays lies in the one far face's plane. Any other shape (an L, a step) would cross itself.
             let pieces = pieces(&m);
-            if pieces != 1 || volume_before <= 0.0 || crate::inspect::signed_volume(&m) >= 0.0 || !self.is_closed() {
+            let tol = m.tolerance();
+            let level = |v: u32| dot(m.positions[v as usize], n);
+            let mut staying = m.faces.iter().chain(m.holes.iter().flatten()).flatten().copied().filter(|v| !moved.contains(v));
+            let prism = staying.next().is_some_and(|first| staying.all(|v| (level(v) - level(first)).abs() <= tol));
+            if pieces != 1 || !prism || volume_before <= 0.0 || crate::inspect::signed_volume(&m) >= 0.0 || !self.is_closed() {
                 return Err(TopologyError::PushedThrough);
             }
             for ring in m.faces.iter_mut().chain(m.holes.iter_mut().flatten()) {
