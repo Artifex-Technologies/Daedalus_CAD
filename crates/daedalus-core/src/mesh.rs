@@ -553,9 +553,25 @@ impl Mesh {
             }
             x
         }
+        // a piece of no area (its corners in a line, as splitting an outline with straight runs into triangles makes) lies in
+        // no plane of its own: it joins the piece across its seam whatever that piece's plane
+        let flat: Vec<bool> = (0..self.faces.len())
+            .map(|f| {
+                let r = &self.faces[f];
+                let mut n = [0.0f64; 3];
+                for i in 0..r.len() {
+                    let (p, q) = (self.positions[r[i] as usize], self.positions[r[(i + 1) % r.len()] as usize]);
+                    n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+                    n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+                    n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+                }
+                (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() <= tol * tol
+            })
+            .collect();
         for faces in by_edge.values() {
             if let [a, b] = faces[..] {
-                if a != b && crate::merge::coplanar(self, a, b, tol) && self.color_of(a) == self.color_of(b) {
+                let same_plane = flat[a] || flat[b] || crate::merge::coplanar(self, a, b, tol);
+                if a != b && same_plane && self.color_of(a) == self.color_of(b) {
                     let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
                     parent[ra] = rb;
                 }
@@ -572,37 +588,65 @@ impl Mesh {
             // the group's border: directed edges whose reverse is not in it (the seams inside cancel out)
             let directed: HashSet<(u32, u32)> =
                 members.iter().flat_map(|&f| self.loops(f).flat_map(|r| (0..r.len()).map(move |i| (r[i], r[(i + 1) % r.len()])))).collect();
-            let mut next: HashMap<u32, u32> = HashMap::new();
-            let mut pinched = false;
+            let mut outs: HashMap<u32, Vec<u32>> = HashMap::new();
             for &(a, b) in &directed {
-                if !directed.contains(&(b, a)) && next.insert(a, b).is_some() {
-                    pinched = true;
+                if !directed.contains(&(b, a)) {
+                    outs.entry(a).or_default().push(b);
                 }
             }
-            if pinched || next.is_empty() {
+            if outs.is_empty() {
                 continue;
             }
-            // the border in loops
-            let mut loops: Vec<Vec<u32>> = Vec::new();
-            let mut left: HashSet<u32> = next.keys().copied().collect();
-            while let Some(&start) = left.iter().min() {
-                let mut lp = vec![start];
-                left.remove(&start);
-                let mut at = next[&start];
-                while at != start {
-                    if !left.remove(&at) {
-                        break;
+            // the outline is the loop wound like the pieces (largest area that way); the rest are holes
+            // (from a piece with an area: one of no area has no plane)
+            let with_area = members.iter().copied().find(|&f| !flat[f]).unwrap_or(members[0]);
+            let n = crate::imprint::face_plane(self, &self.faces[with_area]).map(|(n, _)| n).unwrap_or([0.0, 0.0, 1.0]);
+            // the border in loops. Where loops touch at a corner (two holes meeting at a point, as letters in a hatch do),
+            // the corner has two ways on: take the one turning least counter-clockwise from the way back, about the pieces'
+            // normal, which keeps the face on the left and each loop to itself
+            let at_pos = |v: u32| self.positions[v as usize];
+            let pick = |prev: u32, at: u32, ways: &[u32]| -> Option<u32> {
+                let (o, b) = (at_pos(at), at_pos(prev));
+                let back = [b[0] - o[0], b[1] - o[1], b[2] - o[2]];
+                let turn = |w: u32| {
+                    let q = at_pos(w);
+                    let d = [q[0] - o[0], q[1] - o[1], q[2] - o[2]];
+                    let c = [back[1] * d[2] - back[2] * d[1], back[2] * d[0] - back[0] * d[2], back[0] * d[1] - back[1] * d[0]];
+                    let a = (c[0] * n[0] + c[1] * n[1] + c[2] * n[2]).atan2(back[0] * d[0] + back[1] * d[1] + back[2] * d[2]);
+                    if a <= 0.0 {
+                        a + std::f64::consts::TAU
+                    } else {
+                        a
                     }
+                };
+                ways.iter().copied().min_by(|&x, &y| turn(x).total_cmp(&turn(y)).then(x.cmp(&y)))
+            };
+            let mut unused: HashSet<(u32, u32)> = outs.iter().flat_map(|(&a, bs)| bs.iter().map(move |&b| (a, b))).collect();
+            let mut loops: Vec<Vec<u32>> = Vec::new();
+            let mut broken = false;
+            while let Some(&(start, first_to)) = unused.iter().min() {
+                unused.remove(&(start, first_to));
+                let mut lp = vec![start];
+                let (mut prev, mut at) = (start, first_to);
+                while at != start {
                     lp.push(at);
-                    at = match next.get(&at) {
-                        Some(&n) => n,
-                        None => break,
+                    let ways: Vec<u32> =
+                        outs.get(&at).map(|w| w.iter().copied().filter(|&w| unused.contains(&(at, w))).collect()).unwrap_or_default();
+                    let Some(w) = pick(prev, at, &ways) else {
+                        broken = true;
+                        break;
                     };
+                    unused.remove(&(at, w));
+                    (prev, at) = (at, w);
+                }
+                if broken {
+                    break;
                 }
                 loops.push(lp);
             }
-            // the outline is the loop wound like the pieces (largest area that way); the rest are holes
-            let n = crate::imprint::face_plane(self, &self.faces[members[0]]).map(|(n, _)| n).unwrap_or([0.0, 0.0, 1.0]);
+            if broken {
+                continue;
+            }
             // twice the area, signed by the way round it runs about the pieces' normal
             let area = |r: &Vec<u32>| {
                 let mut s = [0.0f64; 3];
@@ -865,5 +909,86 @@ mod tests {
             })
             .sum();
         assert!((area - 56.0).abs() < 1e-9, "{area}");
+    }
+    #[test]
+    fn a_piece_of_no_area_joins_the_piece_across_its_seam() {
+        // a square split into triangles along an outline with three corners in a line at the bottom: (0,0) (1,0) (2,0) is a
+        // triangle of no area, joined to the rest by the seam (0,0)-(2,0)
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2]);
+        m.add_face(vec![0, 2, 3]);
+        m.add_face(vec![0, 3, 4]);
+        m.seams = vec![[0, 2], [0, 3]];
+        assert_eq!(m.join_seamed_faces(), 1);
+        assert_eq!(m.faces.len(), 1);
+        let mut ring = m.faces[0].clone();
+        ring.sort_unstable();
+        assert_eq!(ring, [0, 1, 2, 3, 4], "the corner in the middle of the bottom is kept");
+        // a piece of no area joins the face beside it, and two faces at an angle to each other still do not join
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2]);
+        m.add_face(vec![0, 2, 3]);
+        m.add_face(vec![0, 3, 4]);
+        m.seams = vec![[0, 2], [0, 3]];
+        m.join_seamed_faces();
+        assert_eq!(m.faces.len(), 2, "the sliver went into the face beside it; the bend after that stays");
+        assert!(m.faces.iter().any(|f| f.len() == 4), "{:?}", m.faces);
+    }
+    #[test]
+    fn pieces_round_two_holes_that_touch_at_a_corner_join_into_one_face() {
+        // a 6 x 4 square with two diamond holes meeting at (3, 2), split into triangles as a DXF writes it, every inside edge
+        // a seam: the holes' border passes the meeting corner twice
+        let mut face = Mesh::new();
+        for q in [
+            [0.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0],
+            [6.0, 4.0, 0.0],
+            [0.0, 4.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [2.0, 3.0, 0.0],
+            [4.0, 3.0, 0.0],
+            [5.0, 2.0, 0.0],
+            [4.0, 1.0, 0.0],
+        ] {
+            face.add_vertex(q);
+        }
+        face.add_face(vec![0, 1, 2, 3]);
+        face.set_holes(0, vec![vec![4, 5, 6, 7], vec![4, 8, 9, 10]]);
+        let tris = face.triangulate_face(0);
+        // no triangle folded back over a hole: each runs counter-clockwise, and together they cover the square less the holes
+        let p = &face.positions;
+        let area = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|v| p[v as usize]);
+            ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2.0
+        };
+        assert!(tris.iter().all(|t| area(t) > 0.0), "{tris:?}");
+        assert!((tris.iter().map(area).sum::<f64>() - 20.0).abs() < 1e-12);
+        let mut m = Mesh { positions: face.positions.clone(), ..Mesh::default() };
+        let mut uses: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+        for t in &tris {
+            m.add_face(t.to_vec());
+            for i in 0..3 {
+                let (a, b) = (t[i], t[(i + 1) % 3]);
+                *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        m.seams = uses.iter().filter(|(_, &n)| n == 2).map(|(&(a, b), _)| [a, b]).collect();
+        assert_eq!(m.join_seamed_faces(), 1);
+        assert_eq!(m.faces.len(), 1);
+        assert_eq!(m.faces[0].len(), 4);
+        let mut holes: Vec<Vec<u32>> = m.holes_of(0).to_vec();
+        for h in &mut holes {
+            h.sort_unstable();
+        }
+        holes.sort();
+        assert_eq!(holes, [vec![4, 5, 6, 7], vec![4, 8, 9, 10]], "two holes, not one figure of eight");
     }
 }
