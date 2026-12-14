@@ -286,9 +286,12 @@ pub fn add_segment(m: &mut Mesh, a: V, b: V, tol: f64) -> (Vec<usize>, bool) {
                 debug_assert!(first.len() >= 3 && second.len() >= 3 && first.len() + second.len() == n + 2);
                 m.faces[f] = first;
                 m.faces.push(second);
-                let c = m.color_of(f);
+                // the new half is painted, on the layer and hidden as the face was
+                let (c, layer, hidden) = (m.color_of(f), m.layer_of(f), m.hide_flag(f));
                 let new = m.faces.len() - 1;
                 m.set_color(new, c);
+                m.set_layer(new, layer);
+                m.set_hidden(new, hidden);
                 // its holes go with the half they are in
                 rehome_holes(m, f, new, tol);
                 split = true;
