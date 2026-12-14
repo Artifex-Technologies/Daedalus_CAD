@@ -167,7 +167,7 @@ struct State {
     /// unchanged while those match.
     path: Option<PathBuf>,
     doc: u64,
-    saved: (u64, u64),
+    saved: (u64, u64, u64),
     /// The document's file was not read whole (a STEP file with curved faces): Save asks for a new file rather than write
     /// over it.
     partial: bool,
@@ -328,7 +328,7 @@ impl State {
             // a file given at start is opened below, as File > Open opens it
             path: None,
             doc: 0,
-            saved: (0, 0),
+            saved: (0, 0, 0),
             partial: false,
             notice: None,
             dialog: None,
@@ -367,7 +367,13 @@ impl State {
     }
 
     fn changed(&self) -> bool {
-        (self.doc, self.model.state()) != self.saved
+        self.state_key() != self.saved
+    }
+
+    /// What tells a saved document from a changed one: the document, the model's state and the Stress Test study kept with it.
+    fn state_key(&self) -> (u64, u64, u64) {
+        let study = if self.readonly.is_none() { self.stress.as_ref().and_then(|s| s.saved_key()).unwrap_or(0) } else { 0 };
+        (self.doc, self.model.state(), study)
     }
 
     /// "name — Daedalus", with a dot while there are unsaved changes.
@@ -410,8 +416,6 @@ impl State {
         self.path = path;
         self.partial = false;
         self.notice = None;
-        // an import is a new, unsaved document; an opened file or an empty one is unchanged
-        self.saved = if mesh.positions.is_empty() || self.path.is_some() { (self.doc, self.model.state()) } else { (u64::MAX, 0) };
         let units = self.tools.units;
         self.tools = Tools::default();
         self.tools.units = units;
@@ -425,9 +429,21 @@ impl State {
                     self.stress_open = true;
                     self.stress = Some(s);
                 }
-                Err(e) => eprintln!("note: {e}"),
+                Err(e) => {
+                    // said where it is seen: a save writes the model without the study
+                    self.notice = Some(Notice {
+                        title: "The Stress Test study was not read".into(),
+                        lines: vec![
+                            format!("{}{}.", e[..1].to_uppercase(), &e[1..]),
+                            "Saving the model leaves the study out of the file.".into(),
+                        ],
+                        copy: None,
+                    });
+                }
             }
         }
+        // an import is a new, unsaved document; an opened file (with its study) or an empty one is unchanged
+        self.saved = if mesh.positions.is_empty() || self.path.is_some() { self.state_key() } else { (u64::MAX, 0, 0) };
         self.camera = match mesh.bounds() {
             Some((lo, hi)) => Camera::fit(DVec3::from(lo), DVec3::from(hi)),
             None => Camera::fit(DVec3::new(-1.0, -1.0, 0.0), DVec3::new(6.0, 6.0, 2.0)),
@@ -494,7 +510,7 @@ impl State {
             Ok(left_out) => {
                 self.path = Some(path.to_path_buf());
                 self.partial = false;
-                self.saved = (self.doc, self.model.state());
+                self.saved = self.state_key();
                 self.message = Some(format!("Saved {}.", short(path)));
                 self.notice = saved_notice(path, &left_out);
                 true
