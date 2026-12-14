@@ -149,6 +149,15 @@ impl UpAxis {
             }
         }
     }
+
+    /// Turns a Z-up model back to this axis up, undoing [`UpAxis::to_z_up`]: (x, y, z) -> (x, z, -y) for Y-up.
+    pub fn from_z_up(self, mesh: &mut Mesh) {
+        if self == UpAxis::Y {
+            for p in &mut mesh.positions {
+                *p = [p[0], p[2], -p[1]];
+            }
+        }
+    }
 }
 
 /// [`open_scene_units`] for a file whose ending says nothing of its up axis (see [`UpAxis::applies_to`]) drawn with `up` up.
@@ -207,13 +216,16 @@ pub fn save_scene(scene: &daedalus_core::scene::Scene, path: &Path) -> Result<()
 /// How [`save_scene_with`] saves.
 #[derive(Debug, Clone, Copy)]
 pub struct SaveOptions {
-    /// The units lengths are shown in: a STEP file is written in them (feet and inches as inches), a `.ddls` file records them.
+    /// The units lengths are shown in: a STEP file is written in them (feet and inches as inches), a DXF file in them with
+    /// its `$INSUNITS` line (feet and inches as feet), a `.ddls` file records them.
     pub units: daedalus_core::units::Units,
+    /// Which way is up in an OBJ or STL file written: a model opened Y-up is turned back so the file is as it was.
+    pub up: UpAxis,
 }
 
 impl Default for SaveOptions {
     fn default() -> Self {
-        SaveOptions { units: daedalus_core::units::Units::Millimetres }
+        SaveOptions { units: daedalus_core::units::Units::Millimetres, up: UpAxis::File }
     }
 }
 
@@ -245,12 +257,16 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
         Some(Format::Dxf) => {
             let lost = formats::left_out(Format::Dxf, scene);
             let names: Vec<String> = scene.layers.iter().map(|l| l.name.clone()).collect();
-            std::fs::write(path, dxf::write(&scene.flatten(), &names))?;
+            std::fs::write(path, dxf::write_in(&scene.flatten(), &names, opts.units))?;
             Ok(lost)
         }
         Some(f) => {
             let lost = formats::left_out(f, scene);
-            export_mesh(&scene.flatten(), path)?;
+            let mut mesh = scene.flatten();
+            if UpAxis::applies_to(path) {
+                opts.up.from_z_up(&mut mesh);
+            }
+            export_mesh(&mesh, path)?;
             Ok(lost)
         }
         None => Err(IoError::Unsupported(match extension(path) {
@@ -297,6 +313,37 @@ mod tests {
     }
 
     #[test]
+    fn a_y_up_file_saved_in_place_opens_y_up_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("daedalus-upsave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["m.obj", "m.stl"] {
+            let path = dir.join(name);
+            let tri = Mesh {
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 3.0]],
+                faces: vec![vec![0, 1, 2]],
+                ..Default::default()
+            };
+            export_mesh(&tri, &path).unwrap();
+            let (opened, _) = open_scene_units_up(&path, UpAxis::Y).unwrap();
+            let opts = SaveOptions { up: UpAxis::Y, ..SaveOptions::default() };
+            save_scene_with(&opened, &path, &opts).unwrap();
+            let (again, _) = open_scene_units_up(&path, UpAxis::Y).unwrap();
+            let mut a = again.root.mesh.positions.clone();
+            let mut b = opened.root.mesh.positions.clone();
+            a.sort_by(|p, q| p.partial_cmp(q).unwrap());
+            b.sort_by(|p, q| p.partial_cmp(q).unwrap());
+            for (p, q) in a.iter().zip(&b) {
+                assert!((0..3).all(|k| (p[k] - q[k]).abs() < 1e-5), "{name}: {p:?} came back as {q:?}");
+            }
+            assert_eq!(a.len(), b.len(), "{name}");
+            // the file itself holds the point as it was written, (0, 2, 3), read with nothing turned
+            let (raw, _) = open_scene_units_up(&path, UpAxis::Z).unwrap();
+            assert!(raw.root.mesh.positions.iter().any(|p| (p[1] - 2.0).abs() < 1e-5 && (p[2] - 3.0).abs() < 1e-5), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_file_with_a_number_that_is_not_finite_is_refused() {
         let dir = std::env::temp_dir().join(format!("daedalus-finite-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -319,6 +366,38 @@ mod tests {
         }
         let e = dxf::read(files[2].1.as_bytes()).err().expect("the DXF reader the viewer calls refuses it").to_string();
         assert!(e.contains("not a finite number"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dxf_saved_keeps_its_units_line_and_its_lengths() {
+        use daedalus_core::units::Units;
+        let dir = std::env::temp_dir().join(format!("daedalus-dxfunits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.dxf");
+        // a drawing in inches: one line 10 inches long
+        std::fs::write(&path, "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n0\nENDSEC\n0\nEOF\n").unwrap();
+        let (opened, units) = open_scene_units(&path).unwrap();
+        assert_eq!(units, Some(Units::Inches));
+        let len = |s: &daedalus_core::scene::Scene| {
+            let m = s.flatten();
+            let [a, b] = m.lines[0];
+            let (p, q) = (m.positions[a as usize], m.positions[b as usize]);
+            (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>().sqrt()
+        };
+        assert!((len(&opened) - 0.254).abs() < 1e-9);
+        save_scene_with(&opened, &path, &SaveOptions { units: Units::Inches, ..SaveOptions::default() }).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("$INSUNITS\n70\n1\n"), "the units line is kept");
+        assert!(text.contains("\n11\n10\n"), "the lengths are written in inches");
+        let (again, units) = open_scene_units(&path).unwrap();
+        assert_eq!(units, Some(Units::Inches));
+        assert!((len(&again) - 0.254).abs() < 1e-9);
+        // feet and inches are written as feet
+        save_scene_with(&opened, &path, &SaveOptions { units: Units::FeetInches, ..SaveOptions::default() }).unwrap();
+        let (again, units) = open_scene_units(&path).unwrap();
+        assert_eq!(units, Some(Units::FeetInches));
+        assert!((len(&again) - 0.254).abs() < 1e-9);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

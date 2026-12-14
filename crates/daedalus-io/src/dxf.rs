@@ -671,12 +671,35 @@ fn layer_name(name: &str) -> String {
 /// always "0", and a layer without a name here is written as `Layer<number>`. A layer table is written when a layer besides
 /// "0" is used, so other programs know its name.
 pub fn write(mesh: &Mesh, names: &[String]) -> String {
+    write_body(mesh, names, String::new())
+}
+
+/// [`write`] in the units `units` (feet and inches as feet), named in a `$INSUNITS` header so a reader, Daedalus too,
+/// scales it back: a DXF opened in inches and saved stays in inches.
+pub fn write_in(mesh: &Mesh, names: &[String], units: Units) -> String {
+    let code = match units {
+        Units::Inches => 1,
+        Units::FeetInches => 2,
+        Units::Millimetres => 4,
+        Units::Centimetres => 5,
+        Units::Metres => 6,
+    };
+    let k = unit_metres(code);
+    let mut scaled = mesh.clone();
+    for p in &mut scaled.positions {
+        *p = p.map(|c| c / k);
+    }
+    write_body(&scaled, names, format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{code}\n0\nENDSEC\n"))
+}
+
+/// The file after `head` (a header section, or nothing).
+fn write_body(mesh: &Mesh, names: &[String], head: String) -> String {
     let name_of = |l: u16| match (l, names.get(l as usize)) {
         (0, _) => "0".to_string(),
         (_, Some(n)) => layer_name(n),
         (_, None) => format!("Layer{l}"),
     };
-    let mut s = String::new();
+    let mut s = head;
     let line_layer = |&[a, b]: &[u32; 2]| mesh.edge_layer(a, b);
     let used: BTreeSet<u16> = (0..mesh.faces.len()).map(|f| mesh.layer_of(f)).chain(mesh.lines.iter().map(line_layer)).collect();
     if used.iter().any(|&l| l != 0) {
