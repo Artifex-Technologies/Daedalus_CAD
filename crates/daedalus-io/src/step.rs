@@ -2455,7 +2455,9 @@ impl<'f> Reader<'f> {
                             if t.contains("B_SPLINE") {
                                 // outline only: its corners as one face, the surface between them not followed
                                 self.note("faces on B-spline surfaces tessellated coarsely, from their outline only");
-                                return self.add_face(list(p, 1), None, flip != !same, scale, b, colour);
+                                // its loops already run round the face's own normal (same_sense included): only a
+                                // face used turned is turned
+                                return self.add_face(list(p, 1), None, flip, scale, b, colour);
                             }
                             return self.skip(format!("faces on {t}"));
                         }
@@ -3864,6 +3866,36 @@ END-ISO-10303-21;
         assert_eq!(r.notes, vec!["1 face on B-spline surfaces tessellated coarsely, from their outline only".to_string()]);
         let e = read_scene(text.as_bytes()).unwrap_err().to_string();
         assert!(e.contains("2 faces on SURFACE_OF_REVOLUTION"), "{e}");
+    }
+
+    #[test]
+    fn a_b_spline_face_against_its_surface_faces_the_way_its_loop_runs() {
+        // the loop runs round +z; the surface's own normal is -z, so same_sense is .F.: the face faces +z
+        let face = |same: &str, oriented: bool| {
+            let shell = if oriented { "#5=OPEN_SHELL('',(#9));\n#9=ORIENTED_FACE('',*,#10,.F.);" } else { "#5=OPEN_SHELL('',(#10));" };
+            let text = format!(
+                "{HEAD}#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));
+#3=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#4),#2);
+#4=SHELL_BASED_SURFACE_MODEL('',(#5));
+{shell}
+#10=ADVANCED_FACE('',(#11),#31,{same});
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#13=POLY_LOOP('',(#50,#51,#52,#53));
+#31=(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,1,((#50,#53),(#51,#52)),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.)))REPRESENTATION_ITEM('')SURFACE());
+#50=CARTESIAN_POINT('',(0.,0.,0.));
+#51=CARTESIAN_POINT('',(10.,0.,0.));
+#52=CARTESIAN_POINT('',(10.,10.,0.));
+#53=CARTESIAN_POINT('',(0.,10.,0.));
+{TAIL}"
+            );
+            let m = read(text.as_bytes()).unwrap().scene.root.mesh;
+            assert_eq!(m.faces.len(), 1);
+            area_normal(&m.positions, &m.faces[0])[2]
+        };
+        assert!(face(".F.", false) > 0.0, "against its surface: the loop says which way");
+        assert!(face(".T.", false) > 0.0, "along its surface: the loop says the same");
+        assert!(face(".F.", true) < 0.0, "used turned: turned");
     }
 
     #[test]
