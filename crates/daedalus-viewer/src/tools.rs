@@ -561,8 +561,9 @@ pub struct Tools {
     pub paint_color: Option<daedalus_core::Paint>,
     /// Move makes a copy (Ctrl toggles it while moving, as in SketchUp).
     pub copy: bool,
-    /// The last copy made by Move (what was copied and how far), so `x5` or `/5` typed right after makes an array.
-    last_copy: Option<(Target, [f64; 3])>,
+    /// The last copy made by Move (what was copied, how far, and the model's state it left), so `x5` or `/5` typed right after
+    /// makes an array; not after another change (its face numbers may mean other faces then).
+    last_copy: Option<(Target, [f64; 3], u64)>,
     hover_face: Option<usize>,
     hover_instance: Option<usize>,
     /// The drawing axes (a copy of the model's, kept up to date by the viewer): axis locks follow them.
@@ -579,9 +580,10 @@ pub struct Tools {
     /// Screen text just placed (its number in the notes): the viewer opens it for typing.
     pub edit_screen_text: Option<usize>,
     op: Op,
-    /// Last push/pull (original face, distance), so a value typed right after
-    /// it re-does it at that distance, as in SketchUp.
-    last_push: Option<(usize, f64)>,
+    /// Last push/pull (original face, distance, and the model's state it left), so a value typed right after it re-does it
+    /// at that distance, as in SketchUp; only while the model is still as the push left it (else the undo would take back
+    /// something else).
+    last_push: Option<(usize, f64, u64)>,
 }
 
 impl Default for Tools {
@@ -822,7 +824,7 @@ impl Tools {
             let (faces, inst) = model.copy_all(&t.faces, &t.inst, &[xf]).map_err(|e| e.to_string())?;
             self.selected = faces;
             self.instances = inst;
-            self.last_copy = Some((t.clone(), xf.origin()));
+            self.last_copy = Some((t.clone(), xf.origin(), model.state()));
             self.copy = false;
         } else {
             model.transform_all(&t.verts, &t.inst, &xf).map_err(|e| e.to_string())?;
@@ -858,7 +860,7 @@ impl Tools {
     /// `x5` (or `5x`, `*5`): four more copies at the same spacing, five in all; `/5`: copies spaced evenly between the
     /// original and the copy, five spaces in all.
     fn array(&mut self, model: &mut Model, text: &str) -> Option<Result<(), String>> {
-        let (src, d) = self.last_copy.clone()?;
+        let (src, d, state) = self.last_copy.clone()?;
         let t = text.trim();
         let (n, divide) = if let Some(n) = t.strip_prefix('/') {
             (n.trim().parse::<u32>().ok()?, true)
@@ -868,6 +870,10 @@ impl Tools {
         };
         if !(2..=1000).contains(&n) {
             return Some(Err("an array needs 2 to 1000 copies".into()));
+        }
+        if state != model.state() {
+            self.last_copy = None;
+            return Some(Err("the model changed after the copy: copy again to make an array".into()));
         }
         let steps: Vec<Xform> = if divide {
             (1..n).map(|k| Xform::translation(scale(d, k as f64 / n as f64))).collect()
@@ -1573,11 +1579,23 @@ impl Tools {
                 self.add_tape_guides(model, start, add(start, scale(dir, d)));
             }
             (Entry::Value(d), Op::Idle) if self.tool == Tool::PushPull && self.last_push.is_some() => {
-                let (face, _) = self.last_push.expect("checked");
+                let (face, _, state) = self.last_push.expect("checked");
+                if state != model.state() {
+                    // something else was done (or undone) since: taking back the last step would take back that
+                    self.last_push = None;
+                    return Err("the model changed after the push: push a face to give its distance".into());
+                }
+                if d == 0.0 {
+                    return Err("a push of 0 changes nothing; type another distance".into());
+                }
                 // the selection as it is now, found again once the push is taken back and made again
                 let keep = self.selected_ids(model);
                 model.undo();
-                self.push_keeping(model, face, d, &keep)?;
+                if let Err(e) = self.push_keeping(model, face, d, &keep) {
+                    // the refused distance leaves the push as it was (a failed edit leaves the redo step in place)
+                    model.redo();
+                    return Err(e);
+                }
             }
             (_, op) => {
                 self.op = op;
@@ -2003,7 +2021,7 @@ impl Tools {
                 Tool::Circle => ("Segments", self.circle_segments.to_string()),
                 Tool::Polygon => ("Sides", self.polygon_sides.to_string()),
                 Tool::Pie | Tool::Arc | Tool::TwoPointArc | Tool::ThreePointArc => ("Segments", self.arc_segments.to_string()),
-                Tool::PushPull => ("Distance", self.last_push.map(|(_, d)| fmt(d, self.units)).unwrap_or_default()),
+                Tool::PushPull => ("Distance", self.last_push.map(|(_, d, _)| fmt(d, self.units)).unwrap_or_default()),
                 Tool::Chamfer => ("Distance", String::new()),
                 Tool::Fillet => ("Radius", String::new()),
                 _ => ("Measurements", String::new()),
@@ -2075,7 +2093,7 @@ impl Tools {
         model.push_pull(face, distance).map_err(|e| e.to_string())?;
         self.model_changed();
         self.reselect(model, keep);
-        self.last_push = Some((face, distance));
+        self.last_push = Some((face, distance, model.state()));
         Ok(())
     }
 }
@@ -3108,6 +3126,63 @@ mod tests {
         t.units = Units::Millimetres;
         assert_eq!(t.dim_labels(&m)[0].1, "3000 mm", "it reads in the units shown");
         assert_eq!(m.mesh().face_count() + m.mesh().lines.len(), 0, "not geometry");
+    }
+
+    #[test]
+    fn a_retyped_push_never_takes_back_more_than_the_push() {
+        // a 2 m box with a 1 m square drawn on its top, pushed 0.5 m in as a pocket
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        let (mut t, _) = with(Tool::PushPull);
+        t.push(&mut m, 0, 2.0).unwrap();
+        m.add_outline(&[[0.5, 0.5, 2.0], [1.5, 0.5, 2.0], [1.5, 1.5, 2.0], [0.5, 1.5, 2.0]]).unwrap();
+        t.model_changed();
+        let inner = (0..m.mesh().face_count())
+            .find(|&f| m.mesh().face_vertices(f).len() == 4 && m.mesh().face_normal(f)[2] > 0.9 && m.mesh().face_holes(f).is_empty())
+            .unwrap();
+        t.push(&mut m, inner, -0.5).unwrap();
+        assert!((m.mesh().signed_volume() - 7.5).abs() < 1e-4);
+        // 0, twice: the pocket stays, and so does the box under it
+        for _ in 0..2 {
+            assert!(t.type_entry(&mut m, "0").is_err());
+            assert!((m.mesh().signed_volume() - 7.5).abs() < 1e-4, "the push is still there");
+        }
+        // a distance the push refuses (the pocket out through the bottom) leaves it as it was, and it can still be retyped
+        assert!(t.type_entry(&mut m, "-5").is_err());
+        assert!((m.mesh().signed_volume() - 7.5).abs() < 1e-4);
+        t.type_entry(&mut m, "-1").unwrap();
+        assert!((m.mesh().signed_volume() - 7.0).abs() < 1e-4);
+        assert!(
+            m.undo() && m.undo() && m.undo() && m.undo() && !m.can_undo(),
+            "the pocket, the square, the box and the rectangle: nothing else was taken back"
+        );
+    }
+
+    #[test]
+    fn a_push_retyped_after_another_change_takes_nothing_back() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        let (mut t, _) = with(Tool::PushPull);
+        t.push(&mut m, 0, 3.0).unwrap();
+        // made while Push/Pull stays the tool (Entity Info, Edit > Delete Guides... do the same)
+        m.add_line([5.0, 0.0, 0.0], [6.0, 0.0, 0.0]).unwrap();
+        assert!(t.type_entry(&mut m, "1").is_err());
+        assert_eq!(m.mesh().to_mesh().lines.len(), 1, "the line is still there");
+        assert!((m.mesh().signed_volume() - 12.0).abs() < 1e-4, "and the push as it was made");
+        assert_eq!(t.measurement().1, "", "nothing left to retype");
+    }
+
+    #[test]
+    fn an_array_after_another_change_is_refused() {
+        let (mut t, mut m) = grouped_box();
+        t.set_tool(Tool::Move);
+        t.click(&mut m, &ground_hit([0.0, 0.0, 0.0], Snap::Endpoint)).unwrap();
+        t.copy = true;
+        t.click(&mut m, &ground_hit([3.0, 0.0, 0.0], Snap::Endpoint)).unwrap();
+        m.undo();
+        assert_eq!(m.instances().len(), 1, "the copy taken back");
+        assert!(t.type_entry(&mut m, "x4").is_err());
+        assert_eq!(m.instances().len(), 1, "no array of a copy that is gone");
     }
 
     /// The 2 m box of `box_model`, made into a component and selected.
