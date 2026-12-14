@@ -2378,6 +2378,27 @@ mod tests {
     }
 
     #[test]
+    fn pushing_through_a_solid_that_is_not_a_prism_is_refused() {
+        // an L: a 3 x 1 x 1 base with a 1 x 1 tower on its left end, up to z = 3
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [3.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(0, 1.0).unwrap();
+        m.add_line([1.0, 0.0, 1.0], [1.0, 1.0, 1.0]).unwrap();
+        let ups = |m: &Model| (0..m.mesh().face_count()).filter(|&f| m.mesh().face_normal(f) == [0.0, 0.0, 1.0]).collect::<Vec<_>>();
+        let x_mid = |m: &Model, f: usize| {
+            let vs = m.mesh().face_vertices(f);
+            vs.iter().map(|&v| m.mesh().to_mesh().positions[v as usize][0]).sum::<f64>() / vs.len() as f64
+        };
+        let left = ups(&m).into_iter().find(|&f| x_mid(&m, f) < 1.0).expect("the left half of the top");
+        let tower = m.push_pull(left, 2.0).unwrap();
+        assert!((m.mesh().signed_volume() - 5.0).abs() < 1e-9);
+        let before = m.mesh().to_mesh();
+        // down 6: through the base and out of its bottom; an L inside out is no solid
+        assert_eq!(m.push_pull(tower, -6.0), Err(TopologyError::PushedThrough));
+        assert_eq!(m.mesh().to_mesh(), before, "the model is as it was");
+    }
+
+    #[test]
     fn a_push_leaves_lines_drawn_elsewhere() {
         let mut m = Model::new();
         m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
