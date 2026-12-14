@@ -2,10 +2,12 @@ use crate::scene::{Context, Definition, Instance, Layer, Notes, Page, PageCamera
 use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError};
 use std::sync::Arc;
 
-/// Merges coplanar faces of `m` in place; returns where `face` went (or `face` when nothing could be rebuilt).
-fn merge_in_place(m: &mut HalfEdgeMesh, face: usize) -> usize {
+/// Merges coplanar faces of `m` in place, those for which `touched` holds (by face index) with their neighbours; returns
+/// where `face` went (or `face` when nothing could be rebuilt).
+fn merge_in_place(m: &mut HalfEdgeMesh, face: usize, touched: impl Fn(usize) -> bool) -> usize {
     let mesh = m.to_mesh();
-    let (merged, map) = crate::merge::merge_coplanar(&mesh, mesh.tolerance());
+    let flags: Vec<bool> = (0..mesh.faces.len()).map(touched).collect();
+    let (merged, map) = crate::merge::merge_coplanar_touching(&mesh, mesh.tolerance(), &flags);
     match HalfEdgeMesh::from_mesh(&merged) {
         Ok(h) => {
             *m = h;
@@ -16,10 +18,14 @@ fn merge_in_place(m: &mut HalfEdgeMesh, face: usize) -> usize {
     }
 }
 
-/// Push/Pull of `face` by `distance`, then the coplanar faces merged: the one edit behind the commit and the preview.
+/// Push/Pull of `face` by `distance`, then what it made merged with the faces in its plane (a box's top pulled again leaves no
+/// seam round the sides): the one edit behind the commit and the preview. Only the pushed face and the faces the push made
+/// (new identities) are merged, so a line drawn elsewhere stays.
 fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<usize, TopologyError> {
+    let before: std::collections::HashSet<crate::FaceId> = m.face_ids().iter().copied().filter(|&id| id != 0).collect();
     let f = m.push_pull(face, distance)?;
-    Ok(merge_in_place(m, f))
+    let ids: Vec<crate::FaceId> = (0..m.face_count()).map(|i| m.face_id(i)).collect();
+    Ok(merge_in_place(m, f, |i| i == f || ids.get(i).is_none_or(|id| *id == 0 || !before.contains(id))))
 }
 
 /// The openings the instances `ids` of the open context cut, taken away (they are being erased).
@@ -493,6 +499,8 @@ impl Model {
 
     /// Puts the model back as `s` has it; only what differs is copied.
     fn restore(&mut self, s: &Snapshot) {
+        // the current layer is not part of the history: it stays the layer it is (by its name), wherever undo puts it
+        let current = self.scene.layers.get(self.current_layer as usize).map(|l| l.name.clone());
         put(&mut self.mesh, &s.mesh);
         let sc = &mut self.scene;
         put(&mut sc.root.mesh, &s.root_mesh);
@@ -508,6 +516,7 @@ impl Model {
         put(&mut sc.textures, &s.textures);
         put(&mut sc.layers, &s.layers);
         put(&mut sc.pages, &s.pages);
+        self.current_layer = current.and_then(|n| sc.layers.iter().position(|l| l.name == n)).map_or(0, |i| i as u16);
         self.open = s.open.clone();
         self.revision = fresh_revision();
         self.scene_revision = self.revision;
@@ -568,9 +577,10 @@ impl Model {
             let faces = self.mesh.face_count();
             let there: std::collections::HashSet<(u32, u32)> = before.mesh.to_mesh().all_edges().into_iter().collect();
             // a face is new when its identity was not there before (not by its index: an edit that erases faces and adds
-            // others moves the rest)
+            // others moves the rest); a new face the edit already put on a layer (the half of a face split by a line, on
+            // its face's layer) stays there
             let old: std::collections::HashSet<crate::FaceId> = before.mesh.face_ids().iter().copied().collect();
-            let new: Vec<usize> = (0..faces).filter(|&f| !old.contains(&self.mesh.face_id(f))).collect();
+            let new: Vec<usize> = (0..faces).filter(|&f| !old.contains(&self.mesh.face_id(f)) && self.mesh.layer_of(f) == 0).collect();
             for f in new {
                 crate::mesh::set_face_layer(&mut self.mesh.face_layers, f, cur);
                 let ring = self.mesh.face_vertices(f);
@@ -2099,16 +2109,18 @@ impl Model {
 
     /// Merges coplanar neighbouring faces (Tools > Merge Coplanar Faces). Returns how many faces went.
     pub fn merge_coplanar(&mut self) -> Result<usize, TopologyError> {
+        // nothing to merge: no step is made (an empty one, taken back, would still have cleared Redo)
+        let mut probe = self.mesh.clone();
+        merge_in_place(&mut probe, 0, |_| true);
+        // a merge joins faces or takes out points on a straight run: neither, and nothing changed
+        if probe.face_count() == self.mesh.face_count() && probe.vertex_count() == self.mesh.vertex_count() {
+            return Ok(0);
+        }
         let before = self.mesh.face_count();
         let n = self.edit(|m| {
-            merge_in_place(m, 0);
+            merge_in_place(m, 0, |_| true);
             Ok(before - m.face_count())
         })?;
-        if n == 0 {
-            // nothing merged: not a step worth undoing
-            self.undo();
-            self.redo.clear();
-        }
         Ok(n)
     }
 
@@ -2363,6 +2375,36 @@ mod tests {
         // the two faces share the side: pulled together they make one closed box
         let up = m.mesh().to_mesh();
         assert_eq!(up.edges().len(), 7);
+    }
+
+    #[test]
+    fn a_push_leaves_lines_drawn_elsewhere() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        m.add_line([1.0, 0.0, 0.0], [1.0, 2.0, 0.0]).unwrap();
+        assert_eq!(m.mesh().face_count(), 2, "the line splits the rectangle");
+        let halves: Vec<crate::FaceId> = (0..2).map(|f| m.mesh().face_id(f)).collect();
+        let b = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(b, 1.0).unwrap();
+        assert_eq!(m.mesh().face_count(), 2 + 6, "the halves stay apart; the pushed rectangle is a box");
+        for id in halves {
+            assert!(m.mesh().face_index(id).is_some(), "both halves keep their identity");
+        }
+
+        // a box whose top is split by a line: pushing a side out leaves the line on the top
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        let top = m.push_pull(0, 1.0).unwrap();
+        assert_eq!(m.mesh().face_normal(top), [0.0, 0.0, 1.0]);
+        m.add_line([1.0, 0.0, 1.0], [1.0, 2.0, 1.0]).unwrap();
+        assert_eq!(m.mesh().face_count(), 7);
+        let side = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f) == [-1.0, 0.0, 0.0]).unwrap();
+        m.push_pull(side, 1.0).unwrap();
+        let ups = (0..m.mesh().face_count()).filter(|&f| m.mesh().face_normal(f) == [0.0, 0.0, 1.0]).count();
+        // the new strip joins the half beside it (as in SketchUp); the line between the halves stays
+        assert_eq!(ups, 2, "the top keeps its line: two faces, not one");
+        assert!(m.mesh().is_closed());
+        assert!((m.mesh().signed_volume() - 6.0).abs() < 1e-9);
     }
 
     #[test]
@@ -3124,6 +3166,81 @@ mod tests {
         assert_eq!(m.flatten().lines.len(), 1);
         assert_eq!(m.flatten().positions.len(), 2, "its corners go with it");
         assert_eq!(m.mesh().to_mesh().visible_edges().len(), 1);
+    }
+
+    #[test]
+    fn a_line_cut_in_two_closes_both_loops_it_completes() {
+        // three sides of two squares side by side, open at the top; the top line is cut at (1, 2) into two lines, each
+        // closing one square
+        let mut m = Model::new();
+        for (a, b) in [
+            ([0.0, 0.0], [1.0, 0.0]),
+            ([1.0, 0.0], [2.0, 0.0]),
+            ([0.0, 0.0], [0.0, 2.0]),
+            ([2.0, 0.0], [2.0, 2.0]),
+            ([1.0, 0.0], [1.0, 2.0]),
+        ] {
+            m.add_line([a[0], a[1], 0.0], [b[0], b[1], 0.0]).unwrap();
+        }
+        assert_eq!(m.mesh().face_count(), 0);
+        m.add_line([0.0, 2.0, 0.0], [2.0, 2.0, 0.0]).unwrap();
+        assert_eq!(m.mesh().face_count(), 2, "both squares closed");
+        assert!(m.mesh().to_mesh().lines.is_empty(), "no loose line left");
+    }
+
+    #[test]
+    fn a_line_across_a_face_leaves_both_halves_on_its_layer_and_hidden_alike() {
+        for current_is_another in [false, true] {
+            let mut m = Model::new();
+            m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+            let l = m.add_layer("A").unwrap();
+            let other = m.add_layer("B").unwrap();
+            m.assign_layer(&[0], &[], &[], l).unwrap();
+            m.hide(&[0], &[], &[]).unwrap();
+            if current_is_another {
+                m.set_current_layer(other);
+            }
+            m.add_line([1.0, 0.0, 0.0], [1.0, 2.0, 0.0]).unwrap();
+            assert_eq!(m.mesh().face_count(), 2);
+            for f in 0..2 {
+                assert_eq!(m.mesh().layer_of(f), l as u16, "half {f} (another layer current: {current_is_another})");
+                assert!(m.mesh().to_mesh().hide_flag(f), "half {f} is hidden");
+            }
+        }
+    }
+
+    #[test]
+    fn merging_when_nothing_merges_keeps_redo() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.undo();
+        assert!(m.can_redo());
+        assert_eq!(m.merge_coplanar(), Ok(0));
+        assert!(m.can_redo(), "nothing merged: the redo step is still there");
+        assert!(m.redo());
+        assert_eq!(m.mesh().face_count(), 2);
+    }
+
+    #[test]
+    fn undoing_a_layer_delete_keeps_the_current_layer() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        let b = m.add_layer("B").unwrap();
+        assert!(m.set_current_layer(b));
+        m.delete_layer(a).unwrap();
+        assert_eq!(m.current_layer(), 1, "B, renumbered");
+        assert!(m.undo());
+        assert_eq!(m.current_layer(), b as u16, "still B, numbered as it is again");
+        assert!(m.redo());
+        assert_eq!(m.current_layer(), 1);
+    }
+
+    #[test]
+    fn splitting_a_face_that_is_not_there_is_refused() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        assert_eq!(m.split_face(99, 0, 2), Err(TopologyError::FaceOutOfRange(99)));
     }
 
     #[test]

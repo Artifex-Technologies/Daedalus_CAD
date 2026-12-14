@@ -14,14 +14,30 @@ fn pick(ui: &egui::Ui, id: &str, row: Option<usize>) {
     ui.data_mut(|d| d.insert_temp(egui::Id::new(id), row));
 }
 
-/// A text box and the buttons beside it: the text goes to `UiView::text_out` when a button is clicked.
-fn name_box(ui: &mut egui::Ui, v: &UiView, id: &str) -> String {
+/// A panel's name box. What it holds goes to `UiView::text_out` only when one of that panel's buttons is clicked (see
+/// [`name_buttons`]): the layer and scene panels both have one, and the box of the panel drawn last must not name what the
+/// other panel's button adds or renames.
+fn name_box(ui: &mut egui::Ui, id: &str) -> String {
     let key = egui::Id::new((id, "name"));
     let mut text: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();
     ui.add(egui::TextEdit::singleline(&mut text).hint_text("Name").desired_width(f32::INFINITY));
     ui.data_mut(|d| d.insert_temp(key, text.clone()));
-    *v.text_out.borrow_mut() = text.clone();
     text
+}
+
+/// The buttons under a name box; when one of them asks for something, the box's text goes with it.
+fn name_buttons(
+    ui: &mut egui::Ui,
+    text_out: &std::cell::RefCell<String>,
+    name: String,
+    actions: &mut Vec<UiAction>,
+    add: impl FnOnce(&mut egui::Ui, &mut Vec<UiAction>),
+) {
+    let before = actions.len();
+    ui.horizontal_wrapped(|ui| add(ui, actions));
+    if actions.len() > before {
+        *text_out.borrow_mut() = name;
+    }
 }
 
 pub fn layers(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
@@ -48,8 +64,8 @@ pub fn layers(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         }
     });
     ui.separator();
-    name_box(ui, v, "layer");
-    ui.horizontal_wrapped(|ui| {
+    let name = name_box(ui, "layer");
+    name_buttons(ui, v.text_out, name, actions, |ui, actions| {
         if ui.button("Add").clicked() {
             actions.push(UiAction::LayerAdd);
         }
@@ -86,8 +102,8 @@ pub fn scenes(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         }
     });
     ui.separator();
-    name_box(ui, v, "scene");
-    ui.horizontal_wrapped(|ui| {
+    let name = name_box(ui, "scene");
+    name_buttons(ui, v.text_out, name, actions, |ui, actions| {
         if ui.button("Add").on_hover_text("Save the view, the layers that are on and the style").clicked() {
             actions.push(UiAction::SceneAdd);
         }
@@ -102,4 +118,25 @@ pub fn scenes(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
             pick(ui, "scene-row", None);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_goes_out_only_with_its_own_panel_s_button() {
+        let out = std::cell::RefCell::new(String::new());
+        let mut actions = Vec::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // the layer panel's Add was clicked; the scene panel, drawn after it, had nothing clicked
+                name_buttons(ui, &out, "Walls".into(), &mut actions, |_, a| a.push(UiAction::LayerAdd));
+                name_buttons(ui, &out, "Front view".into(), &mut actions, |_, _| {});
+            });
+        });
+        assert_eq!(*out.borrow(), "Walls");
+        assert_eq!(actions.len(), 1);
+    }
 }

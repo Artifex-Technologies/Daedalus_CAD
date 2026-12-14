@@ -86,6 +86,12 @@ fn num<T: std::str::FromStr>(w: Option<&String>, line: usize) -> Result<T, IoErr
 
 /// Reads a `.dskp` file into a scene.
 pub fn read(bytes: &[u8]) -> Result<Scene, IoError> {
+    let scene = read_any(bytes)?;
+    crate::finite_read(&scene)?;
+    Ok(scene)
+}
+
+fn read_any(bytes: &[u8]) -> Result<Scene, IoError> {
     let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("not UTF-8 text".into()))?;
     let mut lines =
         text.lines().enumerate().map(|(i, l)| (i + 1, l)).filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'));

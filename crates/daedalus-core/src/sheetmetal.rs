@@ -60,6 +60,10 @@ pub enum SheetMetalError {
     InvalidBend {
         index: usize,
     },
+    /// Flange `index` is not a length (NaN or infinite).
+    InvalidFlange {
+        index: usize,
+    },
     /// Flange `index` is not longer than the bend setbacks that eat into it.
     FlangeTooShort {
         index: usize,
@@ -72,12 +76,13 @@ impl fmt::Display for SheetMetalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SheetMetalError::InvalidMaterial(why) => write!(f, "invalid material: {why}"),
-            SheetMetalError::InvalidWidth => write!(f, "width must be positive"),
+            SheetMetalError::InvalidWidth => write!(f, "width must be a positive length"),
+            SheetMetalError::InvalidFlange { index } => write!(f, "flange {index} is not a length"),
             SheetMetalError::FlangeCount { flanges, bends } => {
                 write!(f, "{flanges} flanges need {} bends, got {bends}", flanges.saturating_sub(1))
             }
             SheetMetalError::InvalidBend { index } => {
-                write!(f, "bend {index}: angle must be between 0 and 180 degrees (exclusive) and radius not negative")
+                write!(f, "bend {index}: angle must be between 0 and 180 degrees (exclusive) and radius a length not negative")
             }
             SheetMetalError::FlangeTooShort { index, length, needed } => {
                 write!(f, "flange {index} is {length} long but the bends need more than {needed}")
@@ -104,13 +109,14 @@ pub fn bend_deduction(bend: Bend, m: Material) -> f64 {
 }
 
 pub fn flat_pattern(profile: &Profile, m: Material, width: f64) -> Result<FlatPattern, SheetMetalError> {
-    if m.thickness.is_nan() || m.thickness <= 0.0 {
+    // NaN fails every comparison and an infinity passes most: each input is checked to be a finite number first
+    if !m.thickness.is_finite() || m.thickness <= 0.0 {
         return Err(SheetMetalError::InvalidMaterial("thickness must be positive"));
     }
     if !(0.0..=0.5).contains(&m.k_factor) {
         return Err(SheetMetalError::InvalidMaterial("K-factor must be between 0 and 0.5"));
     }
-    if width.is_nan() || width <= 0.0 {
+    if !width.is_finite() || width <= 0.0 {
         return Err(SheetMetalError::InvalidWidth);
     }
     if profile.flanges.len() != profile.bends.len() + 1 {
@@ -118,9 +124,13 @@ pub fn flat_pattern(profile: &Profile, m: Material, width: f64) -> Result<FlatPa
     }
     for (index, b) in profile.bends.iter().enumerate() {
         let a = b.angle_deg.abs();
-        if !(a > 0.0 && a < 180.0) || b.inside_radius < 0.0 {
+        if !(a > 0.0 && a < 180.0) || !b.inside_radius.is_finite() || b.inside_radius < 0.0 {
             return Err(SheetMetalError::InvalidBend { index });
         }
+    }
+
+    if let Some(index) = profile.flanges.iter().position(|l| !l.is_finite()) {
+        return Err(SheetMetalError::InvalidFlange { index });
     }
 
     let setbacks: Vec<f64> = profile.bends.iter().map(|&b| outside_setback(b, m)).collect();
@@ -217,5 +227,28 @@ mod tests {
         assert!(flat_pattern(&ok, Material { thickness: 0.0, k_factor: 0.4 }, 10.0).is_err());
         assert!(flat_pattern(&ok, Material { thickness: 2.0, k_factor: 0.9 }, 10.0).is_err());
         assert_eq!(flat_pattern(&ok, M, 0.0), Err(SheetMetalError::InvalidWidth));
+    }
+
+    #[test]
+    fn rejects_numbers_that_are_not_lengths() {
+        // `daedalus-app flatten` reads its numbers with str::parse, which takes "nan" and "inf"
+        let ok = Profile { flanges: vec![50.0, 30.0], bends: vec![R90] };
+        for w in [f64::NAN, f64::INFINITY] {
+            assert_eq!(flat_pattern(&ok, M, w), Err(SheetMetalError::InvalidWidth), "width {w}");
+        }
+        for r in [f64::NAN, f64::INFINITY] {
+            let p = Profile { flanges: vec![50.0, 30.0], bends: vec![Bend { angle_deg: 90.0, inside_radius: r }] };
+            assert_eq!(flat_pattern(&p, M, 10.0), Err(SheetMetalError::InvalidBend { index: 0 }), "radius {r}");
+        }
+        let p = Profile { flanges: vec![50.0, 30.0], bends: vec![Bend { angle_deg: f64::NAN, inside_radius: 2.0 }] };
+        assert_eq!(flat_pattern(&p, M, 10.0), Err(SheetMetalError::InvalidBend { index: 0 }), "angle NaN");
+        for l in [f64::NAN, f64::INFINITY] {
+            let p = Profile { flanges: vec![50.0, l], bends: vec![R90] };
+            assert_eq!(flat_pattern(&p, M, 10.0), Err(SheetMetalError::InvalidFlange { index: 1 }), "flange {l}");
+        }
+        for t in [f64::NAN, f64::INFINITY] {
+            assert!(flat_pattern(&ok, Material { thickness: t, k_factor: 0.44 }, 10.0).is_err(), "thickness {t}");
+        }
+        assert!(flat_pattern(&ok, Material { thickness: 2.0, k_factor: f64::NAN }, 10.0).is_err(), "K-factor NaN");
     }
 }

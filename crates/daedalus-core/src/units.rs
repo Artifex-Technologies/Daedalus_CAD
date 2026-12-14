@@ -101,29 +101,36 @@ fn gcd(a: i64, b: i64) -> i64 {
     }
 }
 
-/// A number, possibly with a fraction after a space (`6 1/2`) or alone (`1/2`).
+/// A number without a sign (the caller takes the one leading `-`), possibly with a fraction after a space (`6 1/2`) or
+/// alone (`1/2`). Nothing else: `1 2` and `--3` are not numbers.
 fn number(t: &str) -> Option<f64> {
-    let t = t.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let mut total = 0.0;
-    for part in t.split_whitespace() {
-        total += match part.split_once('/') {
+    // an exponent keeps its sign (1e-3); a number does not start with one
+    let plain = |p: &str| -> Option<f64> {
+        if p.starts_with(['-', '+']) {
+            None
+        } else {
+            p.parse().ok()
+        }
+    };
+    let part = |p: &str| -> Option<f64> {
+        match p.split_once('/') {
             Some((a, b)) => {
-                let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
-                if b == 0.0 {
-                    return None;
-                }
-                a / b
+                let (a, b) = (plain(a)?, plain(b)?);
+                (b != 0.0).then(|| a / b)
             }
-            None => part.parse::<f64>().ok()?,
-        };
-    }
+            None => plain(p),
+        }
+    };
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    let total = match parts[..] {
+        [one] => part(one)?,
+        // a whole number and then a fraction, both without a sign: 6 1/2
+        [whole, frac] if !whole.contains('/') && frac.contains('/') => part(whole)? + part(frac)?,
+        _ => return None,
+    };
     total.is_finite().then_some(total)
 }
 
-/// A typed length in metres. A bare number is in `units`; a written unit wins.
 /// An area (square metres) as shown in `units`: square millimetres, centimetres, metres, inches, or feet for feet and
 /// inches, to a sensible number of places.
 pub fn format_area(square_metres: f64, units: Units) -> String {
@@ -152,6 +159,7 @@ pub fn format_volume(cubic_metres: f64, units: Units) -> String {
     format!("{v:.places$} {name}")
 }
 
+/// A typed length in metres. A bare number is in `units`; a written unit wins.
 pub fn parse(text: &str, units: Units) -> Option<f64> {
     let t = text.trim();
     let (neg, t) = match t.strip_prefix('-') {
@@ -161,7 +169,9 @@ pub fn parse(text: &str, units: Units) -> Option<f64> {
     let v = if let Some((ft, rest)) = t.split_once('\'') {
         // feet, maybe followed by inches: 4', 4'6", 4' 6 1/2"
         let feet = number(ft)?;
+        // 4'-6" and 4' -6" write the inches after a dash, as drawings do: the dash parts, it does not subtract
         let rest = rest.trim().trim_end_matches('"').trim_end_matches("in").trim();
+        let rest = rest.strip_prefix('-').map_or(rest, str::trim_start);
         let inches = if rest.is_empty() { 0.0 } else { number(rest)? };
         (feet * 12.0 + inches) * INCH
     } else {
@@ -213,6 +223,27 @@ mod tests {
         assert!(parse("abc", Units::Metres).is_none());
         assert!(parse("1/0", Units::Metres).is_none());
         assert!(parse("", Units::Metres).is_none());
+    }
+
+    #[test]
+    fn feet_and_inches_written_with_a_dash_add_up() {
+        assert!(close(parse("1'-6\"", Units::Metres), 18.0 * 0.0254));
+        assert!(close(parse("4' -6\"", Units::Metres), 54.0 * 0.0254));
+        assert!(close(parse("4'-6 1/2\"", Units::Metres), 54.5 * 0.0254));
+        assert!(close(parse("-1'-6\"", Units::Metres), -18.0 * 0.0254), "the leading dash is the sign");
+    }
+
+    #[test]
+    fn two_numbers_or_a_sign_inside_are_not_a_length() {
+        assert!(parse("1 2", Units::Metres).is_none(), "two whole numbers are not 3");
+        assert!(parse("1/2 1/2", Units::Inches).is_none());
+        assert!(parse("1 2 3/4", Units::Inches).is_none());
+        assert!(parse("--3", Units::Metres).is_none());
+        assert!(close(parse("1e-3", Units::Metres), 0.001), "an exponent keeps its sign");
+        assert!(parse("1/-2", Units::Metres).is_none());
+        assert!(parse("4'--6\"", Units::Metres).is_none());
+        assert!(parse("nan", Units::Metres).is_none());
+        assert!(parse("inf mm", Units::Metres).is_none());
     }
 
     #[test]
