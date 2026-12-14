@@ -184,6 +184,8 @@ struct State {
     toolbar_left: bool,
     /// Which way is up in an OBJ or STL file being opened (they do not say); kept between sessions.
     import_up: daedalus_io::UpAxis,
+    /// Which way is up in the document's own file (an OBJ or STL opened Y-up): Save writes it back that way.
+    file_up: daedalus_io::UpAxis,
     /// Sends events to the window (the file chooser's answer comes back this way).
     proxy: EventLoopProxy<AppEvent>,
     /// The desktop's file chooser is open; and the name and place it was asked with (for the built-in one, should there be no
@@ -343,6 +345,7 @@ impl State {
                 Some("z") => daedalus_io::UpAxis::Z,
                 _ => daedalus_io::UpAxis::File,
             },
+            file_up: daedalus_io::UpAxis::File,
             label_edit: None,
             label_fresh: false,
             proxy,
@@ -408,6 +411,7 @@ impl State {
         self.readonly = readonly;
         self.doc += 1;
         self.path = path;
+        self.file_up = daedalus_io::UpAxis::File;
         self.partial = false;
         self.notice = None;
         // an import is a new, unsaved document; an opened file or an empty one is unchanged
@@ -489,7 +493,7 @@ impl State {
     /// Saves the document to `path` in the format its ending names, the lengths of a STEP file in the units shown. What that
     /// format could not hold is shown in a notice, with a button to keep everything in a `.ddls` copy too.
     fn save_to(&mut self, path: &Path) -> bool {
-        let opts = daedalus_io::SaveOptions { units: self.tools.units };
+        let opts = daedalus_io::SaveOptions { units: self.tools.units, up: self.file_up };
         match daedalus_io::save_scene_with(&self.document_with_stress(), path, &opts) {
             Ok(left_out) => {
                 self.path = Some(path.to_path_buf());
@@ -580,7 +584,11 @@ impl State {
                 if let Some(u) = units {
                     self.tools.units = u;
                 }
+                let opened = file.is_some();
                 self.replace(&m, file);
+                if opened && daedalus_io::UpAxis::applies_to(path) {
+                    self.file_up = self.import_up;
+                }
                 self.message = Some(format!("{verb} {}.", short(path)));
             }
             Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
