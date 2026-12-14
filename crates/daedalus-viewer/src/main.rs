@@ -1731,7 +1731,7 @@ impl State {
 
     /// Typing into text is done: the words go in (no words: the text goes, and which text went comes back).
     fn finish_label(&mut self) -> Option<TextRef> {
-        let Some((i, text)) = self.label_edit.take() else { return None };
+        let (i, text) = self.label_edit.take()?;
         let mut gone = None;
         let text = text.trim().to_string();
         let notes = self.model.notes();
