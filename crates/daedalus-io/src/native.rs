@@ -516,7 +516,9 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
 }
 
 /// `layers`: how many layers the file lists; a face or edge on one the scene does not have is written as on Layer0.
-fn write_mesh(s: &mut String, mesh: &Mesh, layers: usize) {
+/// `layers` and `textures`: how many the scene has; a face's layer or texture number past them is not written (a mesh on its
+/// own, from the exporter, has none: its paint keeps its colour, and the file stays in a version that reads it).
+fn write_mesh(s: &mut String, mesh: &Mesh, layers: usize, textures: usize) {
     for p in &mesh.positions {
         s.push_str(&format!("v {} {} {}\n", p[0], p[1], p[2]));
     }
@@ -558,8 +560,8 @@ fn write_mesh(s: &mut String, mesh: &Mesh, layers: usize) {
     for (f, c) in mesh.colors.iter().enumerate() {
         if let Some(Paint { rgb: [r, g, b], texture }) = c {
             match texture {
-                Some(t) => s.push_str(&format!("c {f} {r} {g} {b} {t}\n")),
-                None => s.push_str(&format!("c {f} {r} {g} {b}\n")),
+                Some(t) if (*t as usize) < textures => s.push_str(&format!("c {f} {r} {g} {b} {t}\n")),
+                _ => s.push_str(&format!("c {f} {r} {g} {b}\n")),
             }
         }
     }
@@ -642,7 +644,7 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     for l in scene.layers.iter().skip(1) {
         s.push_str(&format!("layer {}{}\n", quote(&l.name), if l.visible { "" } else { " off" }));
     }
-    write_mesh(&mut s, &scene.root.mesh, scene.layers.len());
+    write_mesh(&mut s, &scene.root.mesh, scene.layers.len(), scene.textures.len());
     write_instances(&mut s, &scene.root.instances, scene.layers.len());
     for d in &scene.defs {
         s.push_str(&format!(
@@ -652,7 +654,7 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
             if d.glue { " glue" } else { "" },
             if d.cut { " cut" } else { "" }
         ));
-        write_mesh(&mut s, &d.ctx.mesh, scene.layers.len());
+        write_mesh(&mut s, &d.ctx.mesh, scene.layers.len(), scene.textures.len());
         write_instances(&mut s, &d.ctx.instances, scene.layers.len());
         for a in &d.attributes {
             match &a.label {
@@ -734,13 +736,24 @@ impl MeshExporter for Native {
     }
 
     fn export(&self, mesh: &Mesh) -> Result<Vec<u8>, IoError> {
-        Ok(write_scene(&Scene::from_mesh(mesh.clone())))
+        let scene = Scene::from_mesh(mesh.clone());
+        crate::finite_write(&scene)?;
+        Ok(write_scene(&scene))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mesh_painted_with_a_texture_is_exported_in_a_version_that_reads_back() {
+        let mut m = cube();
+        m.set_color(0, Some(Paint { rgb: [150, 70, 50], texture: Some(3) }));
+        let bytes = Native.export(&m).unwrap();
+        let back = read_scene(&bytes).expect("the file reads back").flatten();
+        assert_eq!(back.colors[0], Some(Paint { rgb: [150, 70, 50], texture: None }), "the colour is kept; no texture is in the file");
+    }
 
     fn cube() -> Mesh {
         let mut m = Mesh::new();

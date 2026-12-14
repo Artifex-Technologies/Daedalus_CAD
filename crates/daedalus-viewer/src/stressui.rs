@@ -264,6 +264,24 @@ impl Stress {
         &self.name
     }
 
+    /// A fingerprint of what a save keeps of the study (see `to_text`), cheap enough for every frame: it changes when a
+    /// setting, a pick, a case or the result does. None when the study is not kept with the model (a part in an open group).
+    pub fn saved_key(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if !self.top {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.instance, self.part_hash, self.result_hash, self.material, self.divisions, self.active).hash(&mut h);
+        (self.show, self.exaggerate, &self.supports).hash(&mut h);
+        for c in &self.cases {
+            (&c.name, &c.loads, c.force.to_bits(), c.direction, c.gravity).hash(&mut h);
+        }
+        // a new run's result took its own time to work out: its seconds tell it from the one before
+        self.result.as_ref().map(|(reports, seconds, _)| (reports.len(), seconds.to_bits())).hash(&mut h);
+        Some(h.finish())
+    }
+
     /// What the panel's fields hold now.
     pub fn settings(&self) -> Settings {
         let c = &self.cases[self.active];
@@ -1035,6 +1053,43 @@ mod tests {
         }
         // the saved text is the same again when it is written again
         assert_eq!(back.to_text(), s.to_text());
+    }
+
+    #[test]
+    fn every_change_a_save_keeps_changes_the_study_s_key() {
+        let (m, g) = bar(0.1);
+        let mut s = Stress::new(&m, g).unwrap();
+        let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
+        let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
+        let mut keys = vec![s.saved_key().expect("a part in the top level is kept")];
+        let changed = |keys: &mut Vec<u64>, s: &Stress, what: &str| {
+            let k = s.saved_key().unwrap();
+            assert!(!keys.contains(&k), "{what} changes the key");
+            keys.push(k);
+        };
+        s.pick([lo[0], mid(1), mid(2)]);
+        changed(&mut keys, &s, "a support");
+        s.hold = false; // which list the next click goes to: not saved
+        assert_eq!(s.saved_key(), keys.last().copied());
+        s.pick([hi[0], mid(1), mid(2)]);
+        changed(&mut keys, &s, "a load");
+        s.set_settings(Settings { force: 300.0, ..s.settings() });
+        changed(&mut keys, &s, "the force");
+        s.add_case();
+        changed(&mut keys, &s, "a new case");
+        s.set_settings(Settings { gravity: true, ..s.settings() });
+        changed(&mut keys, &s, "the new case's own weight");
+        s.select_case(0);
+        changed(&mut keys, &s, "the case shown");
+        s.run(m.state()).unwrap();
+        solve(&mut s);
+        changed(&mut keys, &s, "a result");
+        s.run(m.state()).unwrap();
+        solve(&mut s);
+        changed(&mut keys, &s, "a second run's result");
+        // what a save and an open give back is the same study
+        let m2 = saved_and_opened(&m, &s);
+        assert_eq!(Stress::from_text(&m2, &s.to_text().unwrap()).unwrap().saved_key(), s.saved_key());
     }
 
     #[test]
