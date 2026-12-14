@@ -2,10 +2,12 @@ use crate::scene::{Context, Definition, Instance, Layer, Notes, Page, PageCamera
 use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError};
 use std::sync::Arc;
 
-/// Merges coplanar faces of `m` in place; returns where `face` went (or `face` when nothing could be rebuilt).
-fn merge_in_place(m: &mut HalfEdgeMesh, face: usize) -> usize {
+/// Merges coplanar faces of `m` in place, those for which `touched` holds (by face index) with their neighbours; returns
+/// where `face` went (or `face` when nothing could be rebuilt).
+fn merge_in_place(m: &mut HalfEdgeMesh, face: usize, touched: impl Fn(usize) -> bool) -> usize {
     let mesh = m.to_mesh();
-    let (merged, map) = crate::merge::merge_coplanar(&mesh, mesh.tolerance());
+    let flags: Vec<bool> = (0..mesh.faces.len()).map(touched).collect();
+    let (merged, map) = crate::merge::merge_coplanar_touching(&mesh, mesh.tolerance(), &flags);
     match HalfEdgeMesh::from_mesh(&merged) {
         Ok(h) => {
             *m = h;
@@ -16,10 +18,14 @@ fn merge_in_place(m: &mut HalfEdgeMesh, face: usize) -> usize {
     }
 }
 
-/// Push/Pull of `face` by `distance`, then the coplanar faces merged: the one edit behind the commit and the preview.
+/// Push/Pull of `face` by `distance`, then what it made merged with the faces in its plane (a box's top pulled again leaves no
+/// seam round the sides): the one edit behind the commit and the preview. Only the pushed face and the faces the push made
+/// (new identities) are merged, so a line drawn elsewhere stays.
 fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<usize, TopologyError> {
+    let before: std::collections::HashSet<crate::FaceId> = m.face_ids().iter().copied().filter(|&id| id != 0).collect();
     let f = m.push_pull(face, distance)?;
-    Ok(merge_in_place(m, f))
+    let ids: Vec<crate::FaceId> = (0..m.face_count()).map(|i| m.face_id(i)).collect();
+    Ok(merge_in_place(m, f, |i| i == f || ids.get(i).is_none_or(|id| *id == 0 || !before.contains(id))))
 }
 
 /// The openings the instances `ids` of the open context cut, taken away (they are being erased).
@@ -2101,7 +2107,7 @@ impl Model {
     pub fn merge_coplanar(&mut self) -> Result<usize, TopologyError> {
         let before = self.mesh.face_count();
         let n = self.edit(|m| {
-            merge_in_place(m, 0);
+            merge_in_place(m, 0, |_| true);
             Ok(before - m.face_count())
         })?;
         if n == 0 {
@@ -2363,6 +2369,36 @@ mod tests {
         // the two faces share the side: pulled together they make one closed box
         let up = m.mesh().to_mesh();
         assert_eq!(up.edges().len(), 7);
+    }
+
+    #[test]
+    fn a_push_leaves_lines_drawn_elsewhere() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        m.add_line([1.0, 0.0, 0.0], [1.0, 2.0, 0.0]).unwrap();
+        assert_eq!(m.mesh().face_count(), 2, "the line splits the rectangle");
+        let halves: Vec<crate::FaceId> = (0..2).map(|f| m.mesh().face_id(f)).collect();
+        let b = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(b, 1.0).unwrap();
+        assert_eq!(m.mesh().face_count(), 2 + 6, "the halves stay apart; the pushed rectangle is a box");
+        for id in halves {
+            assert!(m.mesh().face_index(id).is_some(), "both halves keep their identity");
+        }
+
+        // a box whose top is split by a line: pushing a side out leaves the line on the top
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        let top = m.push_pull(0, 1.0).unwrap();
+        assert_eq!(m.mesh().face_normal(top), [0.0, 0.0, 1.0]);
+        m.add_line([1.0, 0.0, 1.0], [1.0, 2.0, 1.0]).unwrap();
+        assert_eq!(m.mesh().face_count(), 7);
+        let side = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f) == [-1.0, 0.0, 0.0]).unwrap();
+        m.push_pull(side, 1.0).unwrap();
+        let ups = (0..m.mesh().face_count()).filter(|&f| m.mesh().face_normal(f) == [0.0, 0.0, 1.0]).count();
+        // the new strip joins the half beside it (as in SketchUp); the line between the halves stays
+        assert_eq!(ups, 2, "the top keeps its line: two faces, not one");
+        assert!(m.mesh().is_closed());
+        assert!((m.mesh().signed_volume() - 6.0).abs() < 1e-9);
     }
 
     #[test]
