@@ -275,9 +275,16 @@ impl Ocs {
 /// Segments in a full circle: 7.5 degrees each, and at least three to an arc, so a drawn arc is one arc again.
 const CIRCLE_SEGMENTS: f64 = 48.0;
 
-/// Points along an arc from angle `a0` turning `sweep` (radians, either way) round `centre`, ends included.
+/// How deep blocks may be placed inside blocks (INSERTs in a BLOCK): a file nested deeper is refused, as reading it would
+/// run out of stack.
+const MAX_BLOCK_DEPTH: usize = 64;
+
+/// Points along an arc from angle `a0` turning `sweep` (radians, either way, at most one whole turn) round `centre`, ends
+/// included.
 fn arc_points(centre: [f64; 3], r: f64, a0: f64, sweep: f64) -> Vec<[f64; 3]> {
-    let n = ((sweep.abs() / (std::f64::consts::TAU / CIRCLE_SEGMENTS)).ceil() as usize).max(3);
+    // more than a whole turn (or not a number) would ask for any number of points: never more than a circle's
+    let turn = sweep.abs().min(std::f64::consts::TAU);
+    let n = ((turn / (std::f64::consts::TAU / CIRCLE_SEGMENTS)).ceil() as usize).max(3);
     (0..=n)
         .map(|k| {
             let a = a0 + sweep * k as f64 / n as f64;
@@ -313,6 +320,8 @@ struct Builder<'a> {
     skipped: BTreeMap<String, usize>,
     /// The layers met besides "0", in the order met: layer `i + 1` of the scene.
     layers: Vec<String>,
+    /// How many blocks are being built inside one another now.
+    depth: usize,
 }
 
 impl<'a> Builder<'a> {
@@ -336,7 +345,7 @@ impl<'a> Builder<'a> {
         self.layers.len() as u16
     }
 
-    fn context(&mut self, ents: &[Ent]) -> Context {
+    fn context(&mut self, ents: &[Ent]) -> Result<Context, IoError> {
         let mut mesh = Mesh::new();
         let mut w = Welder::default();
         let mut instances = Vec::new();
@@ -374,8 +383,15 @@ impl<'a> Builder<'a> {
                     let (a0, sweep) = if e.name == "CIRCLE" {
                         (0.0, std::f64::consts::TAU)
                     } else {
-                        let (a0, mut a1) = (e.or(50, 0.0).to_radians(), e.or(51, 360.0).to_radians());
-                        while a1 <= a0 {
+                        let (a0, a1) = (e.or(50, 0.0).to_radians(), e.or(51, 360.0).to_radians());
+                        if !a0.is_finite() || !a1.is_finite() {
+                            self.skip("ARC with an angle that is not a finite number".into());
+                            continue;
+                        }
+                        // any number of whole turns either way is the same angle: counter-clockwise from the start to the
+                        // end, less than a turn (the same angle twice is a whole circle)
+                        let (a0, mut a1) = (a0.rem_euclid(std::f64::consts::TAU), a1.rem_euclid(std::f64::consts::TAU));
+                        if a1 <= a0 {
                             a1 += std::f64::consts::TAU;
                         }
                         (a0, a1 - a0)
@@ -434,7 +450,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 "INSERT" => {
-                    if let Some(inst) = self.insert(e) {
+                    if let Some(inst) = self.insert(e)? {
                         instances.push(Instance { layer, ..inst });
                     }
                 }
@@ -442,31 +458,38 @@ impl<'a> Builder<'a> {
             }
             put_on_layer(&mut mesh, faces_before, lines_before, layer);
         }
-        Context { mesh, instances }
+        Ok(Context { mesh, instances })
     }
 
     /// An INSERT: its block's definition (built the first time it is needed) placed with the insertion point, scale and
-    /// rotation. A block that places itself, or one that is missing, is named in the skipped list.
-    fn insert(&mut self, e: &Ent) -> Option<Instance> {
+    /// rotation. A block that places itself, or one that is missing, is named in the skipped list; blocks nested deeper than
+    /// [`MAX_BLOCK_DEPTH`] refuse the file.
+    fn insert(&mut self, e: &Ent) -> Result<Option<Instance>, IoError> {
         let name = e.s(2).unwrap_or_default().to_string();
         if e.f(70).is_some_and(|c| c > 1.0) || e.f(71).is_some_and(|r| r > 1.0) {
             self.skip("MINSERT (an array of a block)".into());
-            return None;
+            return Ok(None);
         }
         let blocks: &'a HashMap<String, Block> = self.blocks;
         let Some(block) = blocks.get(&name) else {
             self.skip(format!("INSERT of the missing block {name}"));
-            return None;
+            return Ok(None);
         };
         let def = match self.built.get(&name) {
             Some(Some(d)) => *d,
             Some(None) => {
                 self.skip(format!("INSERT of block {name} inside itself"));
-                return None;
+                return Ok(None);
             }
             None => {
+                if self.depth >= MAX_BLOCK_DEPTH {
+                    return Err(IoError::Parse(format!("DXF blocks are placed inside each other more than {MAX_BLOCK_DEPTH} deep")));
+                }
                 self.built.insert(name.clone(), None);
+                self.depth += 1;
                 let ctx = self.context(&block.ents);
+                self.depth -= 1;
+                let ctx = ctx?;
                 self.defs.push(Definition {
                     name: name.clone(),
                     component: true,
@@ -492,7 +515,7 @@ impl<'a> Builder<'a> {
             let ins = e.point(10);
             ocs.world([r[0] + ins[0], r[1] + ins[1], r[2] + ins[2]])
         });
-        Some(Instance { def, xf: to, hidden: false, layer: 0 })
+        Ok(Some(Instance { def, xf: to, hidden: false, layer: 0 }))
     }
 }
 
@@ -601,8 +624,9 @@ fn scale_context(c: &mut Context, k: f64) {
 pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     let pairs = if bytes.starts_with(BINARY_SENTINEL) { binary_pairs(bytes)? } else { ascii_pairs(bytes) };
     let file = sections(pairs);
-    let mut b = Builder { blocks: &file.blocks, built: HashMap::new(), defs: Vec::new(), skipped: BTreeMap::new(), layers: Vec::new() };
-    let root = b.context(&file.model);
+    let mut b =
+        Builder { blocks: &file.blocks, built: HashMap::new(), defs: Vec::new(), skipped: BTreeMap::new(), layers: Vec::new(), depth: 0 };
+    let root = b.context(&file.model)?;
     let mut scene = Scene { root, defs: b.defs, ..Scene::default() };
     scene.layers.extend(b.layers.iter().map(|name| Layer { name: name.clone(), visible: !file.off.contains(&name.to_lowercase()) }));
     scene.layers[0].visible = !(file.off.contains("0") || file.off.contains(&LAYER0.to_lowercase()));
@@ -613,6 +637,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
         let said = if skipped.is_empty() { String::new() } else { format!(" (not read: {})", skipped.join(", ")) };
         return Err(IoError::Parse(format!("DXF contains no geometry Daedalus reads{said}")));
     }
+    scene.check_placed().map_err(IoError::Parse)?;
     let k = unit_metres(file.insunits);
     if k != 1.0 {
         scale_context(&mut scene.root, k);
@@ -822,6 +847,83 @@ mod tests {
         let r = read(src.as_bytes()).unwrap();
         assert_eq!(r.skipped, vec!["1 INSERT of block LOOP inside itself", "1 INSERT of the missing block GONE"]);
         assert_eq!(r.scene.flatten().lines.len(), 1);
+    }
+
+    #[test]
+    fn a_dxf_arc_with_a_huge_angle_is_read_or_refused() {
+        let arc = |a0: &str, a1: &str| format!("0\nARC\n10\n0\n20\n0\n30\n0\n40\n1\n50\n{a0}\n51\n{a1}\n");
+        // whole turns either way are the same angle: one arc of at most a circle's segments, not an endless count
+        for (a0, a1) in [("1e300", "90"), ("0", "1e300"), ("-1e300", "1e300"), ("1e308", "-1e308"), ("-720", "90")] {
+            let r = read(entities(&arc(a0, a1)).as_bytes()).unwrap();
+            let m = &r.scene.root.mesh;
+            assert!(m.lines.len() <= 48, "{a0} to {a1}: {} lines", m.lines.len());
+            assert!(m.positions.iter().all(|p| p.iter().all(|c| c.is_finite())));
+        }
+        // -720 to 90 degrees is 0 to 90: a quarter
+        assert_eq!(read(entities(&arc("-720", "90")).as_bytes()).unwrap().scene.root.mesh.lines.len(), 12);
+        // an angle that is not a finite number is named, and the rest still read
+        let line = "0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n";
+        for (a0, a1) in [("inf", "90"), ("0", "nan"), ("1e400", "0")] {
+            let r = read(entities(&format!("{}{line}", arc(a0, a1))).as_bytes()).unwrap();
+            assert_eq!(r.skipped, vec!["1 ARC with an angle that is not a finite number"]);
+            assert_eq!(r.scene.root.mesh.lines.len(), 1);
+        }
+        // and alone, the file is refused naming it
+        let Err(IoError::Parse(e)) = read(entities(&arc("inf", "90")).as_bytes()) else { panic!("nothing to read") };
+        assert!(e.contains("ARC with an angle that is not a finite number"), "{e}");
+        // a polyline bulge that is not a finite number is no endless arc either
+        for bulge in ["inf", "nan", "1e308"] {
+            let src = format!("0\nLWPOLYLINE\n90\n2\n10\n0\n20\n0\n42\n{bulge}\n10\n1\n20\n0\n");
+            let r = read(entities(&src).as_bytes()).unwrap();
+            assert!(r.scene.root.mesh.lines.len() <= 48);
+        }
+    }
+
+    /// Blocks B0 .. B(n - 1), each placing the next `copies` times, the last holding one line; the model places B0.
+    fn nested_blocks(n: usize, copies: usize) -> String {
+        let mut s = String::from("0\nSECTION\n2\nBLOCKS\n");
+        for k in 0..n {
+            let _ = write!(s, "0\nBLOCK\n2\nB{k}\n10\n0\n20\n0\n30\n0\n");
+            if k + 1 == n {
+                s.push_str("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n");
+            } else {
+                for c in 0..copies {
+                    let _ = write!(s, "0\nINSERT\n2\nB{}\n10\n{c}\n20\n0\n30\n0\n", k + 1);
+                }
+            }
+            s.push_str("0\nENDBLK\n");
+        }
+        s.push_str("0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB0\n10\n0\n20\n0\n30\n0\n0\nENDSEC\n0\nEOF\n");
+        s
+    }
+
+    #[test]
+    fn a_deep_chain_of_dxf_blocks_is_refused_without_overflowing_the_stack() {
+        // on a small stack (1 MiB): blocks as deep as allowed are read, deeper ones refused, neither runs out of stack
+        let on_small_stack = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let r = read(nested_blocks(MAX_BLOCK_DEPTH, 1).as_bytes()).unwrap();
+                assert_eq!(r.scene.defs.len(), MAX_BLOCK_DEPTH);
+                assert_eq!(r.scene.flatten().lines.len(), 1);
+                let Err(IoError::Parse(e)) = read(nested_blocks(MAX_BLOCK_DEPTH + 1, 1).as_bytes()) else {
+                    panic!("one deeper is refused");
+                };
+                assert!(e.contains("deep"), "{e}");
+                let Err(IoError::Parse(e)) = read(nested_blocks(10_000, 1).as_bytes()) else { panic!("far deeper is refused") };
+                assert!(e.contains("deep"), "{e}");
+            })
+            .unwrap();
+        on_small_stack.join().unwrap();
+    }
+
+    #[test]
+    fn dxf_blocks_of_copies_inside_copies_are_refused_within_the_copy_budget() {
+        let r = read(nested_blocks(8, 2).as_bytes()).unwrap();
+        assert_eq!(r.scene.flatten().lines.len(), 128);
+        // 40 levels of two copies each: 2^39 lines once placed
+        let Err(IoError::Parse(e)) = read(nested_blocks(40, 2).as_bytes()) else { panic!("2^39 copies are refused") };
+        assert!(e.contains("copies"), "{e}");
     }
 
     #[test]

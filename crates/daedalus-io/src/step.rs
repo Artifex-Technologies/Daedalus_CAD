@@ -1754,6 +1754,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     if let Some(d) = holds_itself(&scene) {
         return Err(IoError::Parse(format!("the assembly is a loop: {:?} holds itself", scene.defs[d].name)));
     }
+    scene.check_placed().map_err(IoError::Parse)?;
     let lines = |m: &BTreeMap<String, usize>| m.iter().map(|(what, &n)| counted(n, what)).collect::<Vec<_>>();
     Ok(Read { units: r.first_scale.and_then(Scale::units), skipped: lines(&r.skipped), notes: lines(&r.notes), scene })
 }

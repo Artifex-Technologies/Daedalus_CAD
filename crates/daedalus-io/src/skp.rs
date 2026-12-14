@@ -140,9 +140,18 @@ pub fn read(bytes: &[u8]) -> Result<Scene, IoError> {
                 let loops: usize = num(w.get(5), n)?;
                 let mut at = 6;
                 let mut rings = Vec::new();
+                if loops == 0 {
+                    return Err(IoError::Parse(format!("line {n}: a face has no outline")));
+                }
                 for _ in 0..loops {
                     let len: usize = num(w.get(at), n)?;
                     at += 1;
+                    if len == 0 {
+                        return Err(IoError::Parse(format!("line {n}: a face has an empty loop")));
+                    }
+                    if len > w.len() - at {
+                        return Err(IoError::Parse(format!("line {n}: a loop names more corners than the line holds")));
+                    }
                     let ring: Vec<u32> = (at..at + len).map(|i| num::<u32>(w.get(i), n)).collect::<Result<_, _>>()?;
                     at += len;
                     if ring.iter().any(|&i| i as usize >= b.positions.len()) {
@@ -175,7 +184,9 @@ pub fn read(bytes: &[u8]) -> Result<Scene, IoError> {
         }
     }
     let top = top.ok_or_else(|| IoError::Parse("the file has no top level".into()))?;
-    Ok(assemble(defs, top, &colors))
+    let scene = assemble(defs, top, &colors);
+    scene.check_placed().map_err(IoError::Parse)?;
+    Ok(scene)
 }
 
 /// Polygons ready to add: vertex positions (indices into a shared list), each with its colour.
@@ -639,6 +650,46 @@ end
         assert!(read(b"daedalus-skp 1\ntop\nf -1 0 0 1 1 3 0 1 2\nend\n").unwrap_err().to_string().contains("vertex not defined"));
         assert!(read(b"daedalus-skp 2\n").is_err());
         assert!(read(b"daedalus-skp 1\n").unwrap_err().to_string().contains("no top level"));
+    }
+
+    #[test]
+    fn a_dskp_face_with_no_loops_or_an_empty_loop_is_refused() {
+        let with_face = |f: &str| format!("daedalus-skp 1\ntop\nv 0 0 0\nv 1 0 0\nv 1 1 0\nf -1 0 0 1 {f}\nend\n");
+        let refused = |f: &str, why: &str| {
+            let e = read(with_face(f).as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(why), "{f}: {e}");
+        };
+        refused("0", "no outline");
+        refused("1 0", "empty loop");
+        refused("2 0 3 0 1 2", "empty loop");
+        refused("2 3 0 1 2 0", "empty loop");
+        refused(&format!("1 {} 0 1 2", usize::MAX), "more corners than the line holds");
+        // and a face with its loop is read
+        assert_eq!(read(with_face("1 3 0 1 2").as_bytes()).unwrap().root.mesh.faces.len(), 1);
+    }
+
+    #[test]
+    fn dskp_copies_inside_copies_are_refused_within_the_copy_budget() {
+        // definitions 0 .. n - 1, each placing the next twice, the last a triangle; the top level places definition 0
+        let file = |n: usize| {
+            let mut s = String::from("daedalus-skp 1\n");
+            for k in 0..n {
+                s.push_str(&format!("def {k} component \"Level{k}\"\n"));
+                if k + 1 == n {
+                    s.push_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -1 0 0 1 1 3 0 1 2\n");
+                } else {
+                    for x in [0, 2] {
+                        s.push_str(&format!("i {} 1 0 0 {x} 0 1 0 0 0 0 1 0\n", k + 1));
+                    }
+                }
+                s.push_str("end\n");
+            }
+            s.push_str("top\ni 0 1 0 0 0 0 1 0 0 0 0 1 0\nend\n");
+            s
+        };
+        assert_eq!(read(file(8).as_bytes()).unwrap().flatten().faces.len(), 128);
+        let e = read(file(40).as_bytes()).unwrap_err().to_string();
+        assert!(e.contains("copies"), "{e}");
     }
 }
 

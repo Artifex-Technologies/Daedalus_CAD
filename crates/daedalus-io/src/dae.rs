@@ -1,4 +1,5 @@
 use crate::{IoError, MeshExporter, MeshImporter};
+use daedalus_core::scene::{MAX_PLACED_COPIES, MAX_PLACED_VERTICES};
 use daedalus_core::{mesh::Paint, Mesh};
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
@@ -140,7 +141,11 @@ fn parse_geometry(mesh: Node) -> Result<Geo, IoError> {
 
     for prim in mesh.children().filter(|c| c.is_element() && matches!(c.tag_name().name(), "triangles" | "polylist" | "polygons")) {
         let inputs: Vec<Node> = children(prim, "input").collect();
-        let stride = inputs.iter().filter_map(|i| i.attribute("offset").and_then(|o| o.parse::<usize>().ok())).max().map_or(1, |m| m + 1);
+        let max_offset = inputs.iter().filter_map(|i| i.attribute("offset").and_then(|o| o.parse::<usize>().ok())).max().unwrap_or(0);
+        // a corner's indices, and a triangle's: an offset so large these do not fit a number is a damaged file
+        let too_large = || IoError::Parse(format!("an input's offset ({max_offset}) is too large"));
+        let stride = max_offset.checked_add(1).ok_or_else(too_large)?;
+        let triangle = stride.checked_mul(3).ok_or_else(too_large)?;
         let Some(vin) = inputs.iter().find(|i| i.attribute("semantic") == Some("VERTEX")) else {
             continue;
         };
@@ -156,8 +161,8 @@ fn parse_geometry(mesh: Node) -> Result<Geo, IoError> {
             if let Some(&v) = remap.get(&(src_id, index)) {
                 return Some(v);
             }
-            let o = index * pstride;
-            let p = pos.get(o..o + 3)?;
+            let o = index.checked_mul(*pstride)?;
+            let p = pos.get(o..o.checked_add(3)?)?;
             geo.positions.push([p[0], p[1], p[2]]);
             let v = (geo.positions.len() - 1) as u32;
             remap.insert((src_id, index), v);
@@ -169,7 +174,7 @@ fn parse_geometry(mesh: Node) -> Result<Geo, IoError> {
         match prim.tag_name().name() {
             "triangles" => {
                 if let Some(p) = children(prim, "p").next() {
-                    for tri in ints(p).chunks_exact(stride * 3) {
+                    for tri in ints(p).chunks_exact(triangle) {
                         face_lists.push(tri.to_vec());
                     }
                 }
@@ -180,7 +185,7 @@ fn parse_geometry(mesh: Node) -> Result<Geo, IoError> {
                     let all = ints(p);
                     let mut at = 0;
                     for n in vcount {
-                        let end = at + n * stride;
+                        let end = n.checked_mul(stride).and_then(|k| k.checked_add(at)).unwrap_or(usize::MAX);
                         if end > all.len() {
                             return Err(IoError::Parse("polylist <p> shorter than <vcount>".into()));
                         }
@@ -229,6 +234,8 @@ struct Scene<'a, 'b> {
     ids: HashMap<&'a str, Node<'a, 'b>>,
     geos: HashMap<&'a str, std::rc::Rc<Geo>>,
     out: Mesh,
+    /// The nodes and geometries placed so far, counted against the budget every format shares (`MAX_PLACED_COPIES`).
+    copies: usize,
 }
 
 impl<'a, 'b> Scene<'a, 'b> {
@@ -247,8 +254,26 @@ impl<'a, 'b> Scene<'a, 'b> {
                 g
             }
         };
+        self.count_copy()?;
+        if self.out.positions.len().saturating_add(geo.positions.len()) > MAX_PLACED_VERTICES {
+            return Err(IoError::Parse(format!(
+                "the model holds more than {MAX_PLACED_VERTICES} vertices once every copy is put in place"
+            )));
+        }
         let bound = self.bindings(instance);
         self.add(&geo, &bound, m);
+        Ok(())
+    }
+
+    /// One more node or geometry placed: an error once past the budget (nodes placing nodes twice over, level after level,
+    /// would place them 2^levels times).
+    fn count_copy(&mut self) -> Result<(), IoError> {
+        self.copies += 1;
+        if self.copies > MAX_PLACED_COPIES {
+            return Err(IoError::Parse(format!(
+                "the model places more than {MAX_PLACED_COPIES} copies of its nodes (copies nested inside copies multiply)"
+            )));
+        }
         Ok(())
     }
 
@@ -293,6 +318,7 @@ impl<'a, 'b> Scene<'a, 'b> {
         if depth > MAX_DEPTH {
             return Err(IoError::Parse("DAE nodes nest too deep".into()));
         }
+        self.count_copy()?;
         let m = mul(parent, &local_transform(node));
         for c in node.children().filter(|c| c.is_element()) {
             match c.tag_name().name() {
@@ -332,7 +358,7 @@ impl MeshImporter for Dae {
         let base = mul(&up_matrix(up), &scale);
 
         let ids: HashMap<&str, Node> = elements().filter_map(|n| n.attribute("id").map(|id| (id, n))).collect();
-        let mut scene = Scene { ids, geos: HashMap::new(), out: Mesh::new() };
+        let mut scene = Scene { ids, geos: HashMap::new(), out: Mesh::new(), copies: 0 };
 
         let visual = elements()
             .find(|n| n.tag_name().name() == "instance_visual_scene")
@@ -443,6 +469,76 @@ mod tests {
 <p>0 0 1 0 2 0</p></triangles></mesh></geometry></library_geometries></COLLADA>"##;
         let m = Dae.import(src.as_bytes()).unwrap();
         assert_eq!(m.faces, vec![vec![0, 1, 2]]);
+    }
+
+    /// A triangle's geometry with `prim` as its primitive and `stride` as its positions' accessor stride.
+    fn one_geometry(prim: &str, stride: &str) -> String {
+        format!(
+            r##"<COLLADA><library_geometries><geometry id="g"><mesh>
+<source id="p"><float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+<technique_common><accessor source="#pa" count="3" stride="{stride}"/></technique_common></source>
+<vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+{prim}</mesh></geometry></library_geometries></COLLADA>"##
+        )
+    }
+
+    #[test]
+    fn a_dae_offset_or_vcount_too_large_is_refused() {
+        let huge = usize::MAX;
+        // an offset at the largest number: a corner's indices would not fit a number
+        let prim = format!(r##"<triangles count="1"><input semantic="VERTEX" source="#v" offset="{huge}"/><p>0 1 2</p></triangles>"##);
+        let Err(IoError::Parse(e)) = Dae.import(one_geometry(&prim, "3").as_bytes()) else { panic!("refused") };
+        assert!(e.contains("offset"), "{e}");
+        // an offset so large a triangle's indices would not fit
+        let prim =
+            format!(r##"<triangles count="1"><input semantic="VERTEX" source="#v" offset="{}"/><p>0 1 2</p></triangles>"##, huge / 2);
+        let Err(IoError::Parse(e)) = Dae.import(one_geometry(&prim, "3").as_bytes()) else { panic!("refused") };
+        assert!(e.contains("offset"), "{e}");
+        // a vcount far past the indices given
+        let prim = format!(
+            r##"<polylist count="1"><input semantic="VERTEX" source="#v" offset="0"/><vcount>{huge}</vcount><p>0 1 2</p></polylist>"##
+        );
+        let Err(IoError::Parse(e)) = Dae.import(one_geometry(&prim, "3").as_bytes()) else { panic!("refused") };
+        assert!(e.contains("vcount"), "{e}");
+        // an index or a stride so large their product does not fit: that corner is not there, so no face is
+        let prim = format!(r##"<triangles count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 {huge}</p></triangles>"##);
+        assert!(Dae.import(one_geometry(&prim, "3").as_bytes()).is_err());
+        let prim = r##"<triangles count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles>"##;
+        assert!(Dae.import(one_geometry(prim, &huge.to_string()).as_bytes()).is_err());
+        // and the same file with sane numbers reads
+        assert_eq!(Dae.import(one_geometry(prim, "3").as_bytes()).unwrap().faces.len(), 1);
+    }
+
+    /// Nodes N0 .. N(n - 1), each placing the next twice, the last the triangle; the visual scene places N0.
+    fn nodes_of_copies_inside_copies(n: usize) -> String {
+        let mut nodes = String::new();
+        for k in 0..n {
+            let _ = write!(nodes, r##"<node id="N{k}">"##);
+            if k + 1 == n {
+                nodes.push_str(r##"<instance_geometry url="#g"/>"##);
+            } else {
+                let _ = write!(nodes, r##"<instance_node url="#N{0}"/><instance_node url="#N{0}"/>"##, k + 1);
+            }
+            nodes.push_str("</node>");
+        }
+        format!(
+            r##"<COLLADA><asset><up_axis>Z_UP</up_axis></asset><library_geometries><geometry id="g"><mesh>
+<source id="p"><float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+<technique_common><accessor source="#pa" count="3" stride="3"/></technique_common></source>
+<vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+<triangles count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles></mesh></geometry></library_geometries>
+<library_nodes>{nodes}</library_nodes>
+<library_visual_scenes><visual_scene id="s"><node id="top"><instance_node url="#N0"/></node></visual_scene></library_visual_scenes>
+<scene><instance_visual_scene url="#s"/></scene></COLLADA>"##
+        )
+    }
+
+    #[test]
+    fn dae_nodes_of_copies_inside_copies_are_refused_within_the_copy_budget() {
+        assert_eq!(Dae.import(nodes_of_copies_inside_copies(8).as_bytes()).unwrap().faces.len(), 128);
+        // 40 levels of two copies each: 2^39 triangles once placed
+        let Err(IoError::Parse(e)) = Dae.import(nodes_of_copies_inside_copies(40).as_bytes()) else { panic!("refused") };
+        assert!(e.contains("copies"), "{e}");
     }
 
     /// A one-triangle file: the asset header, extra library text, and the scene body, around geometry "g" (0 0 0, 1 0 0, 0 1 0

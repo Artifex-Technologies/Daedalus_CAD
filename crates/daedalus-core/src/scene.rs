@@ -301,6 +301,13 @@ pub struct Page {
     pub back_edges: bool,
 }
 
+/// The most copies of groups and components a model may place in all, every instance at every level counted (and the
+/// copies a Dynamic Component's Copies adds). A file past it is refused on reading ([`Scene::check_placed`]): a definition
+/// holding two copies of one holding two copies, 40 levels deep, would place 2^40 copies and never finish drawing.
+pub const MAX_PLACED_COPIES: usize = 1_000_000;
+/// The most vertices a model may hold in all once every copy is put in place, its loose geometry at the top included.
+pub const MAX_PLACED_VERTICES: usize = 20_000_000;
+
 /// A whole model: the top level, the definitions placed in it, and the notes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
@@ -529,6 +536,36 @@ impl Scene {
         out
     }
 
+    /// Whether putting every copy in place stays within [`MAX_PLACED_COPIES`] and [`MAX_PLACED_VERTICES`]: an error naming
+    /// the budget passed when it does not. Hidden copies and copies on layers switched off count too, since they can be shown
+    /// again. Counting stops at the budget, so a model far past it is found as quickly as one just past it.
+    pub fn check_placed(&self) -> Result<(), String> {
+        let mut tally = Tally { copies: 0, vertices: self.root.mesh.positions.len() };
+        for i in &self.root.instances {
+            self.tally(i, 0, &HashMap::new(), &mut tally)?;
+        }
+        tally.check()
+    }
+
+    /// Counts instance `inst`, the copies its attributes add and everything nested in them into `tally`, as [`Scene::place`]
+    /// would place them (no deeper than it goes), stopping with an error once past the budget.
+    fn tally(&self, inst: &Instance, depth: usize, parent: &HashMap<String, f64>, tally: &mut Tally) -> Result<(), String> {
+        let Some(d) = self.defs.get(inst.def) else { return Ok(()) };
+        if depth > 64 {
+            return Ok(());
+        }
+        let Some(view) = crate::model::dc_view(self, inst, parent) else { return Ok(()) };
+        for _ in &view.xfs {
+            tally.copies += 1;
+            tally.vertices = tally.vertices.saturating_add(d.ctx.mesh.positions.len());
+            tally.check()?;
+            for i in &d.ctx.instances {
+                self.tally(i, depth + 1, &view.values, tally)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A copy without what is hidden: the hidden faces and edges, and the hidden groups and components (and the definitions
     /// nothing else places). What an export writes.
     pub fn without_hidden(&self) -> Scene {
@@ -638,6 +675,26 @@ impl Scene {
     }
 }
 
+/// What [`Scene::check_placed`] has counted so far.
+struct Tally {
+    copies: usize,
+    vertices: usize,
+}
+
+impl Tally {
+    fn check(&self) -> Result<(), String> {
+        if self.copies > MAX_PLACED_COPIES {
+            return Err(format!(
+                "the model places more than {MAX_PLACED_COPIES} copies of its groups and components (copies nested inside copies multiply)"
+            ));
+        }
+        if self.vertices > MAX_PLACED_VERTICES {
+            return Err(format!("the model holds more than {MAX_PLACED_VERTICES} vertices once every copy is put in place"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,5 +779,43 @@ mod tests {
         s.root.instances.clear();
         s.purge();
         assert!(s.defs.is_empty());
+    }
+
+    #[test]
+    fn copies_nested_inside_copies_are_refused_past_the_budget() {
+        // a definition holding two copies of the next, `levels` deep, the last a lone vertex: 2^levels - 1 copies placed
+        let chain = |levels: usize, hidden: bool| {
+            let mut s = Scene::default();
+            for k in 0..levels {
+                let last = k + 1 == levels;
+                let mut mesh = Mesh::new();
+                if last {
+                    mesh.add_vertex([0.0; 3]);
+                }
+                let inst = Instance { def: k + 1, xf: Xform::translation([1.0, 0.0, 0.0]), hidden, layer: 0 };
+                s.defs.push(Definition {
+                    name: format!("Level{k}"),
+                    component: true,
+                    glue: false,
+                    cut: false,
+                    attributes: Vec::new(),
+                    part: None,
+                    ctx: Context { mesh, instances: if last { Vec::new() } else { vec![inst, inst] } },
+                });
+            }
+            s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+            s
+        };
+        assert_eq!(chain(10, false).check_placed(), Ok(()));
+        assert_eq!(chain(10, false).flatten().positions.len(), 512);
+        let e = chain(40, false).check_placed().unwrap_err();
+        assert!(e.contains(&MAX_PLACED_COPIES.to_string()) && e.contains("copies"), "{e}");
+        // hidden copies count too: they can be shown again
+        assert!(chain(40, true).check_placed().is_err());
+        // so do vertices: fewer copies than the budget, but of a mesh large enough to pass the vertices' one
+        let mut big = chain(1, false);
+        big.defs[0].ctx.mesh.positions = vec![[0.0; 3]; 100];
+        big.root.instances = vec![big.root.instances[0]; MAX_PLACED_VERTICES / 100 + 1];
+        assert!(big.check_placed().unwrap_err().contains("vertices"));
     }
 }
