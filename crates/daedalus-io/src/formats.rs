@@ -8,8 +8,8 @@
 //!   name and `.step`: the file it came from is never written over. Once saved, Save goes to the file chosen;
 //! - so does a file Daedalus read only in part (a STEP file with curved faces), so what it did not read stays in that file.
 //!
-//! After a save to a format that cannot hold everything, the person is told what was left out ([`left_out`], and STEP's own
-//! list from [`crate::step::write`]).
+//! After a save to a format that cannot hold everything, the person is told what was left out ([`left_out`], and the lists
+//! [`crate::step::write`] and [`crate::dxf::write_scene`] make as they write).
 
 use daedalus_core::scene::Scene;
 use std::path::{Path, PathBuf};
@@ -101,7 +101,7 @@ pub fn save_target(file: Option<&Path>, whole: bool, save_as: bool) -> SaveTo {
     }
 }
 
-fn count(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
@@ -109,17 +109,19 @@ fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// What a file in `format` cannot hold of `scene`, one line each in plain words; empty when nothing is lost. For STEP use
-/// the list [`crate::step::write`] makes as it writes (this one writes the file to find out); `.ddls` loses nothing.
+/// What a file in `format` cannot hold of `scene`, one line each in plain words; empty when nothing is lost. For STEP and DXF
+/// use the list [`crate::step::write`] or [`crate::dxf::write_scene`] makes as it writes (this one writes the file to find
+/// out); `.ddls` loses nothing.
 pub fn left_out(format: Format, scene: &Scene) -> Vec<String> {
     match format {
         Format::Native => Vec::new(),
         Format::Step => crate::step::write(scene, &crate::step::WriteOptions::default()).map(|w| w.left_out).unwrap_or_default(),
+        Format::Dxf => crate::dxf::write_scene(scene, daedalus_core::units::Units::Metres).left_out,
         _ => mesh_left_out(format, scene),
     }
 }
 
-/// OBJ, STL, DAE, DXF and GLB as Daedalus writes them: the model as one mesh of faces, in metres.
+/// OBJ, STL, DAE and GLB as Daedalus writes them: the model as one mesh of faces, in metres.
 fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     let mut out = Vec::new();
     let flat = scene.flatten();
@@ -141,7 +143,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if !n.axes.is_default() {
         out.push("the drawing axes".into());
     }
-    if format != Format::Dxf && scene.has_layers() {
+    if scene.has_layers() {
         out.push(format!("layers ({}, everything is written together)", count(scene.layers.len(), "layer", "layers")));
     }
     if !scene.pages.is_empty() {
@@ -156,7 +158,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if !scene.textures.is_empty() {
         out.push(count(scene.textures.len(), "texture", "textures"));
     }
-    if !flat.lines.is_empty() && !matches!(format, Format::Gltf | Format::Dxf) {
+    if !flat.lines.is_empty() && format != Format::Gltf {
         out.push(count(flat.lines.len(), "loose line", "loose lines"));
     }
     let edges: std::collections::HashSet<(u32, u32)> = flat.edges().into_iter().collect();
@@ -165,10 +167,10 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if !soft.is_empty() && format != Format::Gltf {
         out.push(format!("{} (every edge is drawn)", count(soft.len(), "soft edge", "soft edges")));
     }
-    // OBJ and COLLADA keep faces of any shape but no holes; STL, DXF and glTF only triangles
+    // OBJ and COLLADA keep faces of any shape but no holes; STL and glTF only triangles
     let holed = (0..flat.faces.len()).filter(|&f| !flat.holes_of(f).is_empty()).count();
     match format {
-        Format::Stl | Format::Dxf | Format::Gltf => {
+        Format::Stl | Format::Gltf => {
             let shaped = (0..flat.faces.len()).filter(|&f| flat.faces[f].len() > 3 || !flat.holes_of(f).is_empty()).count();
             if shaped > 0 {
                 out.push(format!("the faces' shapes ({} written as triangles)", count(shaped, "face", "faces")));
