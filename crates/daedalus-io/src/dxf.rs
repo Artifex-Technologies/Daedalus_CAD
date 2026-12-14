@@ -42,8 +42,9 @@ fn ascii_pairs(bytes: &[u8]) -> Pairs {
     out
 }
 
-/// The (group code, value) pairs of a binary file: a code (one byte, or 255 and two more), then a value whose type the code
-/// gives: text ending in a zero byte, a 64-bit float, a 16, 32 or 64-bit integer, a flag byte, or a counted chunk of bytes.
+/// The (group code, value) pairs of a binary file: a code (one byte, or 255 and two more, up to R12; always two bytes from
+/// R13 on), then a value whose type the code gives: text ending in a zero byte, a 64-bit float, a 16, 32 or 64-bit integer,
+/// a flag byte, or a counted chunk of bytes.
 fn binary_pairs(bytes: &[u8]) -> Result<Pairs, IoError> {
     let cut = || IoError::Parse("binary DXF ends in the middle of a value".into());
     let mut at = BINARY_SENTINEL.len();
@@ -51,11 +52,17 @@ fn binary_pairs(bytes: &[u8]) -> Result<Pairs, IoError> {
         at += 1; // the rest of the sentinel line (CR LF, then Ctrl-Z)
     }
     at += 1;
+    // the file starts with code 0 (SECTION): one zero byte and then the text up to R12, two zero bytes from R13 on
+    let wide = bytes.get(at..at + 2) == Some(&[0, 0]);
     let mut out = Vec::new();
     while at < bytes.len() {
         let mut code = bytes[at] as i32;
         at += 1;
-        if code == 255 {
+        if wide {
+            let b = *bytes.get(at).ok_or_else(cut)?;
+            code = u16::from_le_bytes([bytes[at - 1], b]) as i32;
+            at += 1;
+        } else if code == 255 {
             let b = bytes.get(at..at + 2).ok_or_else(cut)?;
             code = u16::from_le_bytes([b[0], b[1]]) as i32;
             at += 2;
@@ -1022,42 +1029,49 @@ mod tests {
         assert!(e.contains("1 HATCH"), "{e}");
     }
 
-    /// One record of a binary file.
-    fn rec(out: &mut Vec<u8>, code: u8, value: &[u8]) {
+    /// One record of a binary file: its code in one byte (up to R12) or two (R13 on).
+    fn rec(out: &mut Vec<u8>, code: u8, value: &[u8], wide: bool) {
         out.push(code);
+        if wide {
+            out.push(0);
+        }
         out.extend_from_slice(value);
     }
 
-    fn text(out: &mut Vec<u8>, code: u8, s: &str) {
+    fn text(out: &mut Vec<u8>, code: u8, s: &str, wide: bool) {
         let mut v = s.as_bytes().to_vec();
         v.push(0);
-        rec(out, code, &v);
+        rec(out, code, &v, wide);
     }
 
     #[test]
     fn binary_dxf() {
-        let mut b = b"AutoCAD Binary DXF\r\n\x1a\0".to_vec();
-        text(&mut b, 0, "SECTION");
-        text(&mut b, 2, "HEADER");
-        text(&mut b, 9, "$INSUNITS");
-        rec(&mut b, 70, &4i16.to_le_bytes());
-        text(&mut b, 0, "ENDSEC");
-        text(&mut b, 0, "SECTION");
-        text(&mut b, 2, "ENTITIES");
-        text(&mut b, 0, "LINE");
-        text(&mut b, 8, "0");
-        for (c, v) in [(10u8, 0.0f64), (20, 0.0), (30, 0.0), (11, 250.0), (21, 0.0), (31, 0.0)] {
-            rec(&mut b, c, &v.to_le_bytes());
+        // R12 (one-byte codes) and R13 on (two-byte codes) read alike
+        for wide in [false, true] {
+            let mut b = b"AutoCAD Binary DXF\r\n\x1a\0".to_vec();
+            let text = |b: &mut Vec<u8>, c: u8, s: &str| text(b, c, s, wide);
+            text(&mut b, 0, "SECTION");
+            text(&mut b, 2, "HEADER");
+            text(&mut b, 9, "$INSUNITS");
+            rec(&mut b, 70, &4i16.to_le_bytes(), wide);
+            text(&mut b, 0, "ENDSEC");
+            text(&mut b, 0, "SECTION");
+            text(&mut b, 2, "ENTITIES");
+            text(&mut b, 0, "LINE");
+            text(&mut b, 8, "0");
+            for (c, v) in [(10u8, 0.0f64), (20, 0.0), (30, 0.0), (11, 250.0), (21, 0.0), (31, 0.0)] {
+                rec(&mut b, c, &v.to_le_bytes(), wide);
+            }
+            text(&mut b, 0, "ENDSEC");
+            text(&mut b, 0, "EOF");
+            let r = read(&b).unwrap();
+            assert_eq!(r.units, Some(Units::Millimetres), "wide codes: {wide}");
+            assert!(near(r.scene.root.mesh.positions[1], [0.25, 0.0, 0.0]), "wide codes: {wide}");
         }
-        text(&mut b, 0, "ENDSEC");
-        text(&mut b, 0, "EOF");
-        let r = read(&b).unwrap();
-        assert_eq!(r.units, Some(Units::Millimetres));
-        assert!(near(r.scene.root.mesh.positions[1], [0.25, 0.0, 0.0]));
         // a value cut short
         let mut cut = b"AutoCAD Binary DXF\r\n\x1a\0".to_vec();
-        text(&mut cut, 0, "LINE");
-        rec(&mut cut, 10, &[0, 0, 0, 0]);
+        text(&mut cut, 0, "LINE", false);
+        rec(&mut cut, 10, &[0, 0, 0, 0], false);
         assert!(read(&cut).is_err());
     }
 
