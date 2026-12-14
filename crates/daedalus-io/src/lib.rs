@@ -312,6 +312,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A triangle in a definition placed twice in one placed twice in one ... `levels` deep: 2^levels triangles once flattened.
+    fn copies_inside_copies(levels: usize) -> daedalus_core::scene::Scene {
+        use daedalus_core::scene::{Context, Definition, Instance, Scene, Xform};
+        let mut leaf = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            leaf.add_vertex(p);
+        }
+        leaf.add_face(vec![0, 1, 2]);
+        let mut s = Scene::default();
+        for k in 0..levels {
+            let last = k + 1 == levels;
+            let instances = if last {
+                Vec::new()
+            } else {
+                [0.0, 2.0].map(|x| Instance { def: k + 1, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0 }).to_vec()
+            };
+            s.defs.push(Definition {
+                name: format!("Level{k}"),
+                component: true,
+                glue: false,
+                cut: false,
+                attributes: Vec::new(),
+                part: None,
+                ctx: Context { mesh: if last { leaf.clone() } else { Mesh::new() }, instances },
+            });
+        }
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        s
+    }
+
+    #[test]
+    fn a_ddls_file_of_copies_inside_copies_is_refused_within_the_copy_budget() {
+        let small = copies_inside_copies(8);
+        assert_eq!(native::read_scene(&native::write_scene(&small)).unwrap().flatten().faces.len(), 128);
+        let Err(IoError::Parse(e)) = native::read_scene(&native::write_scene(&copies_inside_copies(40))) else {
+            panic!("2^40 copies are refused");
+        };
+        assert!(e.contains("copies"), "{e}");
+    }
+
+    #[test]
+    fn a_step_file_of_copies_inside_copies_is_refused_within_the_copy_budget() {
+        let small = copies_inside_copies(8);
+        assert_eq!(step::read_scene(&step::write_scene(&small).unwrap()).unwrap().flatten().faces.len(), 128);
+        let Err(IoError::Parse(e)) = step::read(&step::write_scene(&copies_inside_copies(40)).unwrap()) else {
+            panic!("2^40 copies are refused");
+        };
+        assert!(e.contains("copies"), "{e}");
+    }
+
     #[test]
     fn a_y_up_file_saved_in_place_opens_y_up_as_it_was() {
         let dir = std::env::temp_dir().join(format!("daedalus-upsave-{}", std::process::id()));
