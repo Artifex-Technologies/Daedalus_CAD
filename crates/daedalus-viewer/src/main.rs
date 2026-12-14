@@ -189,6 +189,9 @@ struct State {
     /// The desktop's file chooser is open; and the name and place it was asked with (for the built-in one, should there be no
     /// portal).
     picking: bool,
+    /// The document as it was when a file chooser opened (its `doc` and model state): an Open or Import answered after the
+    /// model was changed in the meantime does not throw that change away unasked.
+    chooser_from: (u64, u64),
     pending_name: String,
     pending_at: Option<PathBuf>,
     /// Text being typed into: which one and the words so far.
@@ -347,6 +350,7 @@ impl State {
             label_fresh: false,
             proxy,
             picking: false,
+            chooser_from: (0, 0),
             pending_name: String::new(),
             pending_at: None,
             cut_lines: Vec::new(),
@@ -421,6 +425,9 @@ impl State {
         self.tools.units = units;
         self.flagged.clear();
         self.typed.clear();
+        // Convert's and Fold's picks were of the old document
+        self.convert = None;
+        self.fold_first = None;
         // the Stress Test the file was saved with comes back, its result drawn (marked old when the part has changed)
         self.stress = None;
         if let (Some(text), None) = (&scene.notes.stress, &self.readonly) {
@@ -633,6 +640,7 @@ impl State {
 
     /// [`State::choose`], starting in the folder `at` is in.
     fn choose_at(&mut self, purpose: Purpose, at: Option<&Path>, name: &str) {
+        self.chooser_from = (self.doc, self.model.state());
         #[cfg(target_os = "linux")]
         {
             if self.picking {
@@ -693,6 +701,11 @@ impl State {
 
     /// A file chosen in the dialog.
     fn dialog_done(&mut self, purpose: Purpose, path: PathBuf) {
+        if matches!(purpose, Purpose::Open | Purpose::Import) && self.changed() && (self.doc, self.model.state()) != self.chooser_from {
+            // the model was changed while the file was being chosen (the window still takes clicks): not thrown away unasked
+            self.message = Some(format!("{} was not opened: the model changed meanwhile. Save it, or open the file again.", short(&path)));
+            return;
+        }
         match purpose {
             Purpose::Open => self.open_file(&path, false),
             Purpose::Import => self.open_file(&path, true),
@@ -1141,10 +1154,11 @@ impl State {
             }
         }
         let units = self.tools.units;
-        let mesh = self.model.mesh().to_mesh();
+        // a read-only import's own mesh (the model is empty then; its curves are not worked out)
+        let mesh = self.display_active();
         let (faces, edges, inst) = (&self.tools.selected, &self.tools.edges, &self.tools.instances);
         let info = if faces.is_empty() && inst.is_empty() && !edges.is_empty() {
-            let curve = self.model.curve_at(edges[0][0], edges[0][1]).filter(|c| {
+            let curve = self.readonly.is_none().then(|| self.model.curve_at(edges[0][0], edges[0][1])).flatten().filter(|c| {
                 let mut ce = c.edges();
                 ce.sort_unstable();
                 ce == *edges
@@ -1160,8 +1174,12 @@ impl State {
                 }),
                 None if edges.len() == 1 => {
                     let [a, b] = edges[0];
-                    let (p, q) = (DVec3::from(mesh.positions[a as usize]), DVec3::from(mesh.positions[b as usize]));
-                    Some(ui::Info::Edge { length: daedalus_core::units::format(p.distance(q), units) })
+                    match (mesh.positions.get(a as usize), mesh.positions.get(b as usize)) {
+                        (Some(&p), Some(&q)) => {
+                            Some(ui::Info::Edge { length: daedalus_core::units::format(DVec3::from(p).distance(DVec3::from(q)), units) })
+                        }
+                        _ => None,
+                    }
                 }
                 None => Some(ui::Info::Many(edges.len())),
             }
@@ -2193,6 +2211,9 @@ impl State {
             self.sheet_open = true;
         }
         self.fold_first = None;
+        if tool != Tool::SheetConvert {
+            self.convert = None;
+        }
         if tool == Tool::Stress {
             self.stress_open = true;
         }
@@ -2210,6 +2231,9 @@ impl State {
         let keep = self.tools.selected_ids(&self.model);
         let changed = if undo { self.model.undo() } else { self.model.redo() };
         if changed {
+            // picks by instance or face number may mean other things now
+            self.convert = None;
+            self.fold_first = None;
             self.tools.model_changed();
             self.tools.reselect(&self.model, &keep);
             self.after_edit();
