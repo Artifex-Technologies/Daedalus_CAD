@@ -634,6 +634,8 @@ impl Tools {
         }
         self.op = Op::Idle;
         self.copy = false;
+        // a Solid Tool's, Stamp's or Drape's first pick is let go too: the next click starts again
+        self.solid_first = None;
     }
 
     /// Call after anything outside the tools changed the mesh (undo, repair):
@@ -647,6 +649,8 @@ impl Tools {
         self.hover_instance = None;
         self.last_push = None;
         self.last_copy = None;
+        // an instance number may mean another group now
+        self.solid_first = None;
     }
 
     /// The identities of the selected faces, to find them again after an edit (see [`Tools::reselect`]).
@@ -3129,6 +3133,19 @@ mod tests {
         let (lo, hi) = m.flatten().bounds().unwrap();
         assert_eq!((lo[1], hi[1]), (5.0, 7.0));
         assert_eq!(t.instances, vec![0], "it stays selected");
+    }
+
+    #[test]
+    fn a_solid_tool_s_first_pick_is_let_go_by_esc_and_by_a_model_change() {
+        let (mut t, mut m) = grouped_box();
+        t.set_tool(Tool::SolidSubtract);
+        t.solid_first = Some(0);
+        t.cancel();
+        assert!(t.solid_first.is_none(), "Esc lets the first pick go");
+        t.solid_first = Some(0);
+        m.undo();
+        t.model_changed();
+        assert!(t.solid_first.is_none(), "after an undo the number may mean another group");
     }
 
     #[test]
