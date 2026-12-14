@@ -1748,8 +1748,11 @@ impl State {
         self.window.request_redraw();
     }
 
-    /// Starts typing into text `i`.
+    /// Starts typing into text `i`. Text still being typed into is finished first, so its words are kept (and when it was
+    /// emptied, and so taken out, `i` still means the same text).
     fn edit_label(&mut self, i: TextRef) {
+        let gone = self.finish_label();
+        let Some(i) = i.after_taking_out(gone) else { return };
         let notes = self.model.notes();
         let text = match i {
             TextRef::Model(i) => notes.labels.get(i).map(|l| l.text.clone()),
@@ -1761,9 +1764,10 @@ impl State {
         }
     }
 
-    /// Typing into text is done: the words go in (no words: the text goes).
-    fn finish_label(&mut self) {
-        let Some((i, text)) = self.label_edit.take() else { return };
+    /// Typing into text is done: the words go in (no words: the text goes, and which text went comes back).
+    fn finish_label(&mut self) -> Option<TextRef> {
+        let (i, text) = self.label_edit.take()?;
+        let mut gone = None;
         let text = text.trim().to_string();
         let notes = self.model.notes();
         let unchanged = match i {
@@ -1772,24 +1776,27 @@ impl State {
         };
         if !unchanged {
             self.model.edit_notes(|n| match i {
-                TextRef::Model(i) if i < n.labels.len() => {
+                TextRef::Model(j) if j < n.labels.len() => {
                     if text.is_empty() {
-                        n.labels.remove(i);
+                        n.labels.remove(j);
+                        gone = Some(i);
                     } else {
-                        n.labels[i].text = text;
+                        n.labels[j].text = text;
                     }
                 }
-                TextRef::Screen(i) if i < n.screen_texts.len() => {
+                TextRef::Screen(j) if j < n.screen_texts.len() => {
                     if text.is_empty() {
-                        n.screen_texts.remove(i);
+                        n.screen_texts.remove(j);
+                        gone = Some(i);
                     } else {
-                        n.screen_texts[i].text = text;
+                        n.screen_texts[j].text = text;
                     }
                 }
                 _ => {}
             });
         }
         self.window.request_redraw();
+        gone
     }
 
     fn mouse_moved(&mut self) {
@@ -3040,10 +3047,7 @@ impl State {
                 self.typed.push_str(c);
             }
             // once a value is being typed, units and fractions go to it too, not to the tool shortcuts (as in SketchUp)
-            Key::Character(c) if !self.typed.is_empty() && c.chars().all(|ch| "smcikft'\"/".contains(ch.to_ascii_lowercase())) => {
-                self.typed.push_str(c)
-            }
-            Key::Character(c) if c.eq_ignore_ascii_case("s") && !self.typed.is_empty() => self.typed.push('s'),
+            Key::Character(c) if !self.typed.is_empty() && continues_a_value(c) => self.typed.push_str(c),
             Key::Character(c) if c.eq_ignore_ascii_case("i") => self.inspect(),
             Key::Character(c) => {
                 if let Some(t) = Tool::from_key(c) {
@@ -3437,7 +3441,11 @@ impl State {
                                 st.store(ui.ctx(), out.response.id);
                             }
                             let r = out.response;
-                            r.request_focus();
+                            // focus is asked for once: asked every frame, a click elsewhere could never take it, and the
+                            // edit would never finish
+                            if label_fresh {
+                                r.request_focus();
+                            }
                             if r.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)) {
                                 label_done = true;
                             }
@@ -3482,7 +3490,7 @@ impl State {
         }
         self.label_edit = label_edit;
         if label_done {
-            self.finish_label();
+            let _ = self.finish_label();
         }
         if let Some(f) = form {
             self.text3d = f;
@@ -3695,8 +3703,34 @@ fn saved_notice(path: &Path, left_out: &[String]) -> Option<Notice> {
     })
 }
 
+/// Whether a key typed after a number belongs to the value: the units (mm, cm, m, km, in, ft, ' and "), a fraction's
+/// slash, and the s of a segment count (24s).
+fn continues_a_value(c: &str) -> bool {
+    !c.is_empty() && c.chars().all(|ch| "smcikfnt'\"/".contains(ch.to_ascii_lowercase()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_emptied_before_another_is_typed_into_keeps_the_other_s_number_right() {
+        use TextRef::{Model, Screen};
+        assert_eq!(Model(3).after_taking_out(Some(Model(1))), Some(Model(2)));
+        assert_eq!(Model(1).after_taking_out(Some(Model(3))), Some(Model(1)));
+        assert_eq!(Screen(2).after_taking_out(Some(Model(0))), Some(Screen(2)), "the other list is not moved");
+        assert_eq!(Screen(2).after_taking_out(Some(Screen(2))), None, "the text itself was taken out");
+        assert_eq!(Model(0).after_taking_out(None), Some(Model(0)));
+    }
+
+    #[test]
+    fn every_unit_letter_can_be_typed_after_a_number() {
+        let typed = |text: &str| text.chars().all(|ch| ch.is_ascii_digit() || continues_a_value(&ch.to_string()));
+        for t in ["6in", "6IN", "2ft", "300mm", "30cm", "1km", "4'", "6\"", "1/2", "24s"] {
+            assert!(typed(t), "{t}");
+        }
+        assert!(!continues_a_value("r"), "a tool's letter is not part of a value");
+        assert!(!continues_a_value(""));
+    }
+
     use super::*;
 
     #[test]
@@ -3724,6 +3758,19 @@ enum AppEvent {
 enum TextRef {
     Model(usize),
     Screen(usize),
+}
+
+impl TextRef {
+    /// The same text once text `gone` was taken out of the notes: one number lower when it came after it in the same
+    /// list, nothing when it was that text.
+    fn after_taking_out(self, gone: Option<TextRef>) -> Option<TextRef> {
+        match (gone, self) {
+            (Some(g), _) if g == self => None,
+            (Some(TextRef::Model(g)), TextRef::Model(j)) if g < j => Some(TextRef::Model(j - 1)),
+            (Some(TextRef::Screen(g)), TextRef::Screen(j)) if g < j => Some(TextRef::Screen(j - 1)),
+            _ => Some(self),
+        }
+    }
 }
 
 struct App {
