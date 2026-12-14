@@ -518,7 +518,8 @@ impl State {
 
     /// Writes the whole document to a `.ddls` file; the document's own file and its saved state stay as they are.
     fn save_copy(&mut self, path: &Path) {
-        match std::fs::write(path, daedalus_io::native::write_scene(&self.document_with_stress())) {
+        let doc = self.document_with_stress();
+        match daedalus_io::finite_write(&doc).and_then(|()| Ok(std::fs::write(path, daedalus_io::native::write_scene(&doc))?)) {
             Ok(()) => {
                 self.message = Some(format!("Saved a full copy as {}.", short(path)));
                 self.notice = None;

@@ -541,6 +541,15 @@ impl Scene {
         s
     }
 
+    /// Whether every point and every placement is a finite number. A file that held NaN or an infinity (some programs write
+    /// them, and `1E400` reads as one) gives a model that cannot be drawn, measured or saved: the readers refuse it.
+    pub fn is_finite(&self) -> bool {
+        std::iter::once(&self.root).chain(self.defs.iter().map(|d| &d.ctx)).all(|c| {
+            c.mesh.positions.iter().flatten().all(|v| v.is_finite())
+                && c.instances.iter().all(|i| i.xf.0.iter().flatten().all(|v| v.is_finite()))
+        })
+    }
+
     /// Whether anything is hidden, anywhere.
     pub fn has_hidden(&self) -> bool {
         std::iter::once(&self.root)

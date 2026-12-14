@@ -65,11 +65,38 @@ fn extension(path: &Path) -> Option<String> {
     path.extension().map(|e| e.to_string_lossy().to_lowercase())
 }
 
+/// A model read from a file: refused when a number in it is not finite (NaN or an infinity), which no part of Daedalus can
+/// draw, measure or save.
+pub fn finite_read(scene: &daedalus_core::scene::Scene) -> Result<(), IoError> {
+    if scene.is_finite() {
+        Ok(())
+    } else {
+        Err(IoError::Parse("a point or placement in the file is not a finite number (NaN or an infinity)".into()))
+    }
+}
+
+/// A model about to be written: refused when a number in it is not finite, so no file is written that cannot be read again.
+pub fn finite_write(scene: &daedalus_core::scene::Scene) -> Result<(), IoError> {
+    if scene.is_finite() {
+        Ok(())
+    } else {
+        Err(IoError::Unsupported("a point or placement in the model is not a finite number (NaN or an infinity)".into()))
+    }
+}
+
+fn finite_mesh(mesh: Mesh) -> Result<Mesh, IoError> {
+    if mesh.positions.iter().flatten().all(|v| v.is_finite()) {
+        Ok(mesh)
+    } else {
+        Err(IoError::Parse("a point in the file is not a finite number (NaN or an infinity)".into()))
+    }
+}
+
 /// Imports a mesh, choosing the importer from the file extension.
 pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
     let ext = extension(path).ok_or_else(|| IoError::Unsupported("no file extension".into()))?;
     if ext == "dskp" {
-        return Ok(skp::read(&std::fs::read(path)?)?.flatten());
+        return finite_mesh(skp::read(&std::fs::read(path)?)?.flatten());
     }
     #[cfg_attr(not(feature = "fbx"), allow(unused_mut))]
     let mut importers: Vec<&dyn MeshImporter> = vec![&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &step::Step];
@@ -77,7 +104,7 @@ pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
     importers.push(&fbx::Fbx);
     let importer =
         importers.iter().find(|i| i.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
-    importer.import(&std::fs::read(path)?)
+    finite_mesh(importer.import(&std::fs::read(path)?)?)
 }
 
 /// Opens a model: a `.ddls` or `.daedalus` file whole (groups, components, notes), a STEP file whole (its assembly as groups
@@ -126,6 +153,12 @@ impl UpAxis {
 
 /// [`open_scene_units`] for a file whose ending says nothing of its up axis (see [`UpAxis::applies_to`]) drawn with `up` up.
 pub fn open_scene_units_up(path: &Path, up: UpAxis) -> Result<(daedalus_core::scene::Scene, Option<daedalus_core::units::Units>), IoError> {
+    let (scene, units) = open_any(path, up)?;
+    finite_read(&scene)?;
+    Ok((scene, units))
+}
+
+fn open_any(path: &Path, up: UpAxis) -> Result<(daedalus_core::scene::Scene, Option<daedalus_core::units::Units>), IoError> {
     if let Some("ddls" | "daedalus") = extension(path).as_deref() {
         return native::read_scene_units(&std::fs::read(path)?);
     }
@@ -189,6 +222,7 @@ impl Default for SaveOptions {
 /// is refused, the file left as it was.
 pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &SaveOptions) -> Result<Vec<String>, IoError> {
     use formats::Format;
+    finite_write(scene)?;
     // only a .ddls keeps what is hidden; every other format is written without it
     let shown;
     let scene = if scene.has_hidden() && Format::of(path) != Some(Format::Native) {
@@ -233,6 +267,9 @@ pub fn export_mesh(mesh: &Mesh, path: &Path) -> Result<(), IoError> {
         [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &gltf::Gltf, &gltf::GltfText, &step::Step];
     let exporter =
         exporters.iter().find(|e| e.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
+    if !mesh.positions.iter().flatten().all(|v| v.is_finite()) {
+        return Err(IoError::Unsupported("a point in the model is not a finite number (NaN or an infinity)".into()));
+    }
     std::fs::write(path, exporter.export(mesh)?)?;
     Ok(())
 }
@@ -256,6 +293,52 @@ mod tests {
         assert_eq!(top(UpAxis::Y), [0.0, 0.0, 2.0]);
         assert!(UpAxis::applies_to(&obj) && UpAxis::applies_to(Path::new("A.STL")));
         assert!(!UpAxis::applies_to(Path::new("a.dae")) && !UpAxis::applies_to(Path::new("a.step")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_a_number_that_is_not_finite_is_refused() {
+        let dir = std::env::temp_dir().join(format!("daedalus-finite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            (
+                "m.stl",
+                "solid t\nfacet normal 0 0 1\nouter loop\nvertex nan 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n",
+            ),
+            ("m.obj", "v 0 0 0\nv 1 0 0\nv 0 inf 0\nf 1 2 3\n"),
+            ("m.dxf", "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\nnan\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n0\nENDSEC\n0\nEOF\n"),
+        ];
+        for (name, text) in files {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            for up in [UpAxis::File, UpAxis::Y] {
+                let e = open_scene_units_up(&p, up).expect_err(name).to_string();
+                assert!(e.contains("not a finite number"), "{name}: {e}");
+            }
+            assert!(import_mesh(&p).is_err(), "{name}");
+        }
+        let e = dxf::read(files[2].1.as_bytes()).err().expect("the DXF reader the viewer calls refuses it").to_string();
+        assert!(e.contains("not a finite number"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_model_with_a_number_that_is_not_finite_is_not_written() {
+        let dir = std::env::temp_dir().join(format!("daedalus-finite-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2]);
+        let scene = daedalus_core::scene::Scene::from_mesh(m.clone());
+        for name in ["m.ddls", "m.stl", "m.obj", "m.step", "m.dxf"] {
+            let p = dir.join(name);
+            assert!(save_scene(&scene, &p).is_err(), "{name}");
+            assert!(!p.exists(), "{name}: no file is written that cannot be read again");
+            assert!(export_mesh(&m, &p).is_err(), "{name}");
+        }
+        assert!(native::Native.export(&m).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

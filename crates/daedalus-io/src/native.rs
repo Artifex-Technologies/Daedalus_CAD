@@ -734,7 +734,9 @@ impl MeshExporter for Native {
     }
 
     fn export(&self, mesh: &Mesh) -> Result<Vec<u8>, IoError> {
-        Ok(write_scene(&Scene::from_mesh(mesh.clone())))
+        let scene = Scene::from_mesh(mesh.clone());
+        crate::finite_write(&scene)?;
+        Ok(write_scene(&scene))
     }
 }
 
