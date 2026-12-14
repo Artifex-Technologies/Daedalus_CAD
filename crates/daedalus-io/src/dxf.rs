@@ -1,14 +1,19 @@
 use crate::weld::Welder;
 use crate::{IoError, MeshExporter, MeshImporter};
-use daedalus_core::scene::{Context, Definition, Instance, Layer, Scene, Xform, LAYER0};
+use daedalus_core::scene::{Context, Definition, Dimension, Guide, Instance, Label, Layer, Scene, Xform, LAYER0, MAX_PLACED_COPIES};
 use daedalus_core::units::Units;
 use daedalus_core::Mesh;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
-/// DXF, ASCII or binary. Reads `3DFACE`, polyface meshes, `LINE`, `ARC`, `CIRCLE`, `LWPOLYLINE` and `POLYLINE` (2D and 3D,
-/// with bulges), and `BLOCK`s placed by `INSERT` (with scale and rotation) as components; the `$INSUNITS` header gives the
-/// units. Arcs and circles are drawn as straight segments, which `daedalus_core::curve` takes for one arc or circle again.
+mod shapes;
+
+/// DXF, ASCII or binary. Reads `3DFACE`, polyface and polygon meshes, `SOLID` and `TRACE`, `HATCH` boundaries (as faces, with
+/// their islands as holes), `LINE`, `ARC`, `CIRCLE`, `ELLIPSE`, `SPLINE`, `LWPOLYLINE` and `POLYLINE` (2D and 3D, with bulges),
+/// and `BLOCK`s placed by `INSERT` (with scale and rotation, and as a grid of copies) as components; `TEXT`, `MTEXT` and
+/// `ATTRIB` as text, linear and aligned `DIMENSION`s as dimensions (other kinds drawn from their block), `POINT` as a guide
+/// point and `XLINE` and `RAY` as guide lines; the `$INSUNITS` header gives the units. Curves are drawn as straight segments,
+/// which `daedalus_core::curve` takes for one arc or circle again where they are one.
 /// Every entity goes on the layer it names (the scene's layers; `0`, or `Layer0` in any case, is Layer0), and an `INSERT` too;
 /// a layer the LAYER table freezes or switches off (negative colour) comes in switched off. Every other entity is named in
 /// [`Read::skipped`]. Writes `3DFACE` entities, each on its face's layer, and loose lines as `LINE`s (see [`write`]).
@@ -21,7 +26,7 @@ pub struct Read {
     pub units: Option<Units>,
     /// What is in the file but was not read, with how many ("3 SPLINE"); empty when all was.
     pub skipped: Vec<String>,
-    /// What was noted on the way; none now (layers are kept as layers).
+    /// What was noted on the way: lines on top of lines on another layer, read once.
     pub notes: Vec<String>,
 }
 
@@ -318,6 +323,62 @@ fn bulge_points(p: [f64; 3], q: [f64; 3], bulge: f64) -> Vec<[f64; 3]> {
     pts
 }
 
+/// The most text, dimensions and guide points and lines read from one file, copies placed by blocks included: a block of
+/// text placed in a grid of blocks would otherwise make any number of them.
+const MAX_MARKS: usize = 100_000;
+
+/// What a context holds besides geometry: text, dimensions and guides, in its own coordinates. The scene keeps these for the
+/// whole model only, so a block's are placed with each copy of it.
+#[derive(Default, Clone)]
+struct Marks {
+    labels: Vec<Label>,
+    dims: Vec<Dimension>,
+    guides: Vec<Guide>,
+}
+
+impl Marks {
+    fn len(&self) -> usize {
+        self.labels.len() + self.dims.len() + self.guides.len()
+    }
+
+    /// Each moved by `f` (a point) and `v` (a direction or an offset).
+    fn map(&self, f: impl Fn([f64; 3]) -> [f64; 3], v: impl Fn([f64; 3]) -> [f64; 3]) -> Marks {
+        Marks {
+            labels: self.labels.iter().map(|l| Label { point: f(l.point), at: f(l.at), text: l.text.clone() }).collect(),
+            dims: self.dims.iter().map(|d| Dimension { a: f(d.a), b: f(d.b), offset: v(d.offset) }).collect(),
+            guides: self
+                .guides
+                .iter()
+                .map(|g| match *g {
+                    Guide::Point(p) => Guide::Point(f(p)),
+                    Guide::Line(p, d) => Guide::Line(f(p), unit(v(d))),
+                })
+                .collect(),
+        }
+    }
+
+    fn placed(&self, xf: &Xform) -> Marks {
+        let o = xf.apply([0.0; 3]);
+        self.map(
+            |p| xf.apply(p),
+            |d| {
+                let q = xf.apply(d);
+                [q[0] - o[0], q[1] - o[1], q[2] - o[2]]
+            },
+        )
+    }
+
+    fn append(&mut self, other: Marks) {
+        self.labels.extend(other.labels);
+        self.dims.extend(other.dims);
+        self.guides.extend(other.guides);
+    }
+}
+
+fn finite(p: [f64; 3]) -> bool {
+    p.iter().all(|c| c.is_finite())
+}
+
 /// Reads blocks and entities into a scene.
 struct Builder<'a> {
     blocks: &'a HashMap<String, Block>,
@@ -329,11 +390,112 @@ struct Builder<'a> {
     layers: Vec<String>,
     /// How many blocks are being built inside one another now.
     depth: usize,
+    /// The text, dimensions and guides of each definition (by number, as `defs`), in its own coordinates.
+    def_marks: Vec<Marks>,
+    /// How many text, dimensions and guides have been made, copies included (at most [`MAX_MARKS`]).
+    marks_made: usize,
+    /// Lines that lay on a line already read on another layer: read once, on the first one's layer.
+    overlaps: usize,
+    /// How many INSERT copies have been made in all, so a file of many large grids is refused before they are all made
+    /// (copies inside copies are counted once the scene is built, by `Scene::check_placed`).
+    copies: usize,
 }
 
 impl<'a> Builder<'a> {
     fn skip(&mut self, what: String) {
         *self.skipped.entry(what).or_default() += 1;
+    }
+
+    /// Adds `more` to `marks`, within [`MAX_MARKS`] for the whole file; what is past it is named.
+    fn add_marks(&mut self, marks: &mut Marks, more: Marks) {
+        let n = more.len();
+        if n == 0 {
+            return;
+        }
+        if self.marks_made + n > MAX_MARKS {
+            *self.skipped.entry(format!("text, dimensions and guides past the first {MAX_MARKS}")).or_default() += n;
+            return;
+        }
+        self.marks_made += n;
+        marks.append(more);
+    }
+
+    /// The text, dimensions and guides of definition `def`, placed by `xf`, added to `marks`; counted before they are copied,
+    /// so a block of text placed many times is never copied past [`MAX_MARKS`].
+    fn place_marks(&mut self, marks: &mut Marks, def: usize, xf: &Xform) {
+        let n = self.def_marks[def].len();
+        if n == 0 {
+            return;
+        }
+        if self.marks_made + n > MAX_MARKS {
+            *self.skipped.entry(format!("text, dimensions and guides past the first {MAX_MARKS}")).or_default() += n;
+            return;
+        }
+        let placed = self.def_marks[def].placed(xf);
+        self.add_marks(marks, placed);
+    }
+
+    /// Text at `at` (if it is a finite point and the text not empty after cleaning).
+    fn label(&mut self, marks: &mut Marks, name: &str, at: [f64; 3], text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if !finite(at) {
+            self.skip(format!("{name} at a point that is not a finite number"));
+            return;
+        }
+        self.add_marks(marks, Marks { labels: vec![Label { point: at, at, text }], ..Marks::default() });
+    }
+
+    fn guide(&mut self, marks: &mut Marks, name: &str, g: Guide) {
+        let ok = match g {
+            Guide::Point(p) => finite(p),
+            Guide::Line(p, d) => finite(p) && finite(d) && d != [0.0; 3],
+        };
+        if !ok {
+            self.skip(format!("{name} that is not a finite point or direction"));
+            return;
+        }
+        let g = match g {
+            Guide::Line(p, d) => Guide::Line(p, unit(d)),
+            point => point,
+        };
+        self.add_marks(marks, Marks { guides: vec![g], ..Marks::default() });
+    }
+
+    /// A DIMENSION: linear ones measured along the line between their points (aligned, or rotated to that line) become
+    /// dimensions; any other kind, and one with its own text, is drawn from the block the file draws it with.
+    fn dimension(&mut self, marks: &mut Marks, e: &Ent) -> Result<Option<Instance>, IoError> {
+        const KINDS: [&str; 7] = ["rotated", "aligned", "angular", "diameter", "radius", "angular", "ordinate"];
+        let kind = (e.flags() & 7) as usize;
+        let (a, b, line) = (e.point(13), e.point(14), e.point(10));
+        let own_text = e.s(1).map(str::trim).is_some_and(|t| !t.is_empty() && t != "<>");
+        let along = sub(b, a);
+        let len = dot(along, along).sqrt();
+        let measured_between = match kind {
+            1 => true,
+            0 => {
+                // rotated: measured along its angle (in its own system); a dimension when that is the line between the points
+                let (s, c) = e.or(50, 0.0).to_radians().sin_cos();
+                let dir = Ocs::of(e.normal()).world([c, s, 0.0]);
+                len > 0.0 && (dot(along, dir).abs() / len - 1.0).abs() < 1e-9
+            }
+            _ => false,
+        };
+        if measured_between && !own_text && len > 0.0 && finite(a) && finite(b) && finite(line) {
+            let d = [along[0] / len, along[1] / len, along[2] / len];
+            let v = sub(line, a);
+            let offset = sub(v, d.map(|x| x * dot(v, d)));
+            self.add_marks(marks, Marks { dims: vec![Dimension { a, b, offset }], ..Marks::default() });
+            return Ok(None);
+        }
+        let name = e.s(2).unwrap_or_default().trim().to_string();
+        if name.is_empty() || !self.blocks.contains_key(&name) {
+            self.skip(format!("DIMENSION ({}) without its block", KINDS.get(kind).unwrap_or(&"of no known kind")));
+            return Ok(None);
+        }
+        let Some(def) = self.definition(&name)? else { return Ok(None) };
+        Ok(Some(Instance { def, xf: Xform::IDENTITY, hidden: false, layer: 0 }))
     }
 
     /// The scene's layer for the layer an entity names (group code 8): "0" (or none), or "Layer0" in any case, is the model's
@@ -352,10 +514,13 @@ impl<'a> Builder<'a> {
         self.layers.len() as u16
     }
 
-    fn context(&mut self, ents: &[Ent]) -> Result<Context, IoError> {
+    fn context(&mut self, ents: &[Ent]) -> Result<(Context, Marks), IoError> {
         let mut mesh = Mesh::new();
         let mut w = Welder::default();
         let mut instances = Vec::new();
+        let mut marks = Marks::default();
+        // each loose line read so far, by its ends, with its layer
+        let mut seen: HashMap<[u32; 2], u16> = HashMap::new();
         let mut i = 0;
         while i < ents.len() {
             let e = &ents[i];
@@ -370,7 +535,13 @@ impl<'a> Builder<'a> {
                     i += 1;
                 }
             }
-            if matches!(e.name.as_str(), "VERTEX" | "SEQEND") {
+            // VERTEX and SEQEND belong to the POLYLINE or INSERT before them; ATTDEF is a block's attribute template, shown
+            // through the ATTRIB of each INSERT, unless it is constant (the same in every copy)
+            if matches!(e.name.as_str(), "VERTEX" | "SEQEND") || (e.name == "ATTDEF" && e.flags() & 2 == 0) {
+                continue;
+            }
+            // an attribute that is not shown
+            if matches!(e.name.as_str(), "ATTRIB" | "ATTDEF") && e.flags() & 1 != 0 {
                 continue;
             }
             if e.or(67, 0.0) == 1.0 {
@@ -390,18 +561,13 @@ impl<'a> Builder<'a> {
                     let (a0, sweep) = if e.name == "CIRCLE" {
                         (0.0, std::f64::consts::TAU)
                     } else {
-                        let (a0, a1) = (e.or(50, 0.0).to_radians(), e.or(51, 360.0).to_radians());
-                        if !a0.is_finite() || !a1.is_finite() {
-                            self.skip("ARC with an angle that is not a finite number".into());
-                            continue;
-                        }
                         // any number of whole turns either way is the same angle: counter-clockwise from the start to the
                         // end, less than a turn (the same angle twice is a whole circle)
-                        let (a0, mut a1) = (a0.rem_euclid(std::f64::consts::TAU), a1.rem_euclid(std::f64::consts::TAU));
-                        if a1 <= a0 {
-                            a1 += std::f64::consts::TAU;
-                        }
-                        (a0, a1 - a0)
+                        let Some(s) = shapes::sweep(e.or(50, 0.0).to_radians(), e.or(51, 360.0).to_radians()) else {
+                            self.skip("ARC with an angle that is not a finite number".into());
+                            continue;
+                        };
+                        s
                     };
                     let mut pts = arc_points(c, r, a0, sweep);
                     if e.name == "CIRCLE" {
@@ -437,7 +603,9 @@ impl<'a> Builder<'a> {
                     if flags & 64 != 0 {
                         polyface(&mut mesh, &mut w, verts);
                     } else if flags & 16 != 0 {
-                        self.skip("POLYLINE (polygon mesh)".into());
+                        if !polygon_mesh(&mut mesh, &mut w, e, verts) {
+                            self.skip("POLYLINE (polygon mesh) whose vertices do not fill its rows and columns".into());
+                        }
                     } else {
                         let three_d = flags & 8 != 0;
                         let elevation = e.or(30, 0.0);
@@ -457,72 +625,155 @@ impl<'a> Builder<'a> {
                     }
                 }
                 "INSERT" => {
-                    if let Some(inst) = self.insert(e)? {
+                    for inst in self.insert(e)? {
+                        self.place_marks(&mut marks, inst.def, &inst.xf);
                         instances.push(Instance { layer, ..inst });
                     }
                 }
+                "DIMENSION" => {
+                    if let Some(inst) = self.dimension(&mut marks, e)? {
+                        self.place_marks(&mut marks, inst.def, &inst.xf);
+                        instances.push(Instance { layer, ..inst });
+                    }
+                }
+                "ELLIPSE" => match shapes::ellipse(e) {
+                    Some((pts, whole)) => {
+                        let ids: Vec<u32> = pts.iter().map(|&p| w.vertex(&mut mesh, p)).collect();
+                        chain(&mut mesh, &ids, whole);
+                    }
+                    None => self.skip("ELLIPSE with no size or an angle that is not a finite number".into()),
+                },
+                "SPLINE" => match shapes::spline(e) {
+                    Some((pts, closed)) => {
+                        let ids: Vec<u32> = pts.iter().map(|&p| w.vertex(&mut mesh, p)).collect();
+                        chain(&mut mesh, &ids, closed && ids.first() != ids.last());
+                    }
+                    None => self.skip("SPLINE whose knots, control points or fit points make no curve".into()),
+                },
+                "SOLID" | "TRACE" => {
+                    // corners 1, 2, 4, 3 in order round (a triangle when the fourth is the third), in its own system
+                    let ocs = Ocs::of(e.normal());
+                    let corners = [10, 11, 13, 12].map(|c| ocs.world(e.point(c)));
+                    add_corners(&mut mesh, &mut w, &corners);
+                }
+                "HATCH" => match shapes::hatch_loops(e) {
+                    Some(loops) => hatch(&mut mesh, &mut w, e, loops),
+                    None => self.skip("HATCH whose boundary cannot be read".into()),
+                },
+                "TEXT" | "ATTRIB" | "ATTDEF" => {
+                    // aligned or fitted text is placed by its second point
+                    let justified = e.or(72, 0.0) != 0.0 || e.or(73, 0.0) != 0.0 || (e.name != "TEXT" && e.or(74, 0.0) != 0.0);
+                    let at = if justified && e.f(11).is_some() { e.point(11) } else { e.point(10) };
+                    let at = Ocs::of(e.normal()).world(at);
+                    let text = shapes::plain_text(e.s(1).unwrap_or_default());
+                    let name = e.name.clone();
+                    self.label(&mut marks, &name, at, text);
+                }
+                "MTEXT" => {
+                    let raw: String = e.data.iter().filter(|d| d.0 == 3 || d.0 == 1).map(|d| d.1.as_str()).collect();
+                    self.label(&mut marks, "MTEXT", e.point(10), shapes::mtext(&raw));
+                }
+                "POINT" => self.guide(&mut marks, "POINT", Guide::Point(e.point(10))),
+                "XLINE" | "RAY" => {
+                    let name = e.name.clone();
+                    self.guide(&mut marks, &name, Guide::Line(e.point(10), e.point(11)))
+                }
                 other => self.skip(other.to_string()),
             }
+            self.overlaps += drop_repeated_lines(&mut mesh, lines_before, layer, &mut seen);
             put_on_layer(&mut mesh, faces_before, lines_before, layer);
         }
-        Ok(Context { mesh, instances })
+        Ok((Context { mesh, instances }, marks))
     }
 
-    /// An INSERT: its block's definition (built the first time it is needed) placed with the insertion point, scale and
-    /// rotation. A block that places itself, or one that is missing, is named in the skipped list; blocks nested deeper than
-    /// [`MAX_BLOCK_DEPTH`] refuse the file.
-    fn insert(&mut self, e: &Ent) -> Result<Option<Instance>, IoError> {
-        let name = e.s(2).unwrap_or_default().to_string();
-        if e.f(70).is_some_and(|c| c > 1.0) || e.f(71).is_some_and(|r| r > 1.0) {
-            self.skip("MINSERT (an array of a block)".into());
-            return Ok(None);
-        }
+    /// The definition of block `name`, built the first time it is needed; `None` (and named in the skipped list) when the
+    /// block is missing or places itself. Blocks nested deeper than [`MAX_BLOCK_DEPTH`] refuse the file.
+    fn definition(&mut self, name: &str) -> Result<Option<usize>, IoError> {
         let blocks: &'a HashMap<String, Block> = self.blocks;
-        let Some(block) = blocks.get(&name) else {
+        let Some(block) = blocks.get(name) else {
             self.skip(format!("INSERT of the missing block {name}"));
             return Ok(None);
         };
-        let def = match self.built.get(&name) {
-            Some(Some(d)) => *d,
+        match self.built.get(name) {
+            Some(Some(d)) => Ok(Some(*d)),
             Some(None) => {
                 self.skip(format!("INSERT of block {name} inside itself"));
-                return Ok(None);
+                Ok(None)
             }
             None => {
                 if self.depth >= MAX_BLOCK_DEPTH {
                     return Err(IoError::Parse(format!("DXF blocks are placed inside each other more than {MAX_BLOCK_DEPTH} deep")));
                 }
-                self.built.insert(name.clone(), None);
+                self.built.insert(name.to_string(), None);
                 self.depth += 1;
-                let ctx = self.context(&block.ents);
+                let built = self.context(&block.ents);
                 self.depth -= 1;
-                let ctx = ctx?;
+                let (ctx, marks) = built?;
                 self.defs.push(Definition {
-                    name: name.clone(),
-                    component: true,
+                    name: name.to_string(),
+                    // an anonymous block (a name starting with *: a dimension's or a hatch's drawing, a dynamic block's copy) is
+                    // one thing drawn, not a part to reuse: a group
+                    component: !name.starts_with('*'),
                     glue: false,
                     cut: false,
                     attributes: Vec::new(),
                     part: None,
                     ctx,
                 });
+                self.def_marks.push(marks);
                 let d = self.defs.len() - 1;
-                self.built.insert(name, Some(d));
-                d
+                self.built.insert(name.to_string(), Some(d));
+                Ok(Some(d))
+            }
+        }
+    }
+
+    /// An INSERT: its block's definition placed with the insertion point, scale and rotation; with columns and rows (what
+    /// AutoCAD calls MINSERT), one copy in each place of the grid, the grid turned with the block. A block that places itself,
+    /// or one that is missing, is named in the skipped list; a grid of more copies than a model may hold refuses the file.
+    fn insert(&mut self, e: &Ent) -> Result<Vec<Instance>, IoError> {
+        let count = |code: i32| {
+            let n = e.or(code, 1.0);
+            if n.is_finite() && n >= 1.0 {
+                n.min(1e12) as usize
+            } else {
+                1
             }
         };
+        let (cols, rows) = (count(70), count(71));
+        let grid = cols.saturating_mul(rows);
+        if grid > MAX_PLACED_COPIES {
+            return Err(IoError::Parse(format!(
+                "a DXF INSERT asks for {cols} x {rows} copies of a block, more than the {MAX_PLACED_COPIES} a model may hold"
+            )));
+        }
+        self.copies += grid;
+        if self.copies > MAX_PLACED_COPIES {
+            return Err(IoError::Parse(format!("the DXF places more than the {MAX_PLACED_COPIES} copies of blocks a model may hold")));
+        }
+        let name = e.s(2).unwrap_or_default().to_string();
+        let Some(def) = self.definition(&name)? else { return Ok(Vec::new()) };
+        let base = self.blocks[&name].base;
         let (sx, sy, sz) = (e.or(41, 1.0), e.or(42, 1.0), e.or(43, 1.0));
         let (sin, cos) = e.or(50, 0.0).to_radians().sin_cos();
-        let ocs = Ocs::of(e.normal());
-        let base = block.base;
-        // p' = OCS * (Rz * S * (p - base) + insertion)
-        let to = Xform::from_fn(|p| {
-            let q = [(p[0] - base[0]) * sx, (p[1] - base[1]) * sy, (p[2] - base[2]) * sz];
-            let r = [q[0] * cos - q[1] * sin, q[0] * sin + q[1] * cos, q[2]];
-            let ins = e.point(10);
-            ocs.world([r[0] + ins[0], r[1] + ins[1], r[2] + ins[2]])
-        });
-        Ok(Some(Instance { def, xf: to, hidden: false, layer: 0 }))
+        let (dx, dy) = (e.or(44, 0.0), e.or(45, 0.0));
+        let ins = e.point(10);
+        let normal = e.normal();
+        let mut out = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            for c in 0..cols {
+                let ocs = Ocs::of(normal);
+                let (gx, gy) = (c as f64 * dx, r as f64 * dy);
+                // p' = OCS * (Rz * (S * (p - base) + grid) + insertion)
+                let to = Xform::from_fn(|p| {
+                    let q = [(p[0] - base[0]) * sx + gx, (p[1] - base[1]) * sy + gy, (p[2] - base[2]) * sz];
+                    let rot = [q[0] * cos - q[1] * sin, q[0] * sin + q[1] * cos, q[2]];
+                    ocs.world([rot[0] + ins[0], rot[1] + ins[1], rot[2] + ins[2]])
+                });
+                out.push(Instance { def, xf: to, hidden: false, layer: 0 });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -545,6 +796,141 @@ fn put_on_layer(mesh: &mut Mesh, faces: usize, lines: usize, layer: u16) {
     for i in lines..mesh.lines.len() {
         let [a, b] = mesh.lines[i];
         mesh.set_edge_layer(a, b, layer);
+    }
+}
+
+/// Takes out the loose lines an entity just added (those after `lines`) that lie on a line read before, by their ends; one on
+/// another layer than the first is counted (the number returned), as it is read once, on the first one's layer.
+fn drop_repeated_lines(mesh: &mut Mesh, lines: usize, layer: u16, seen: &mut HashMap<[u32; 2], u16>) -> usize {
+    let mut overlaps = 0;
+    let new: Vec<[u32; 2]> = mesh.lines.drain(lines..).collect();
+    for l in new {
+        let key = if l[0] < l[1] { l } else { [l[1], l[0]] };
+        match seen.get(&key) {
+            Some(&first) => {
+                if first != layer {
+                    overlaps += 1;
+                }
+            }
+            None => {
+                seen.insert(key, layer);
+                mesh.lines.push(l);
+            }
+        }
+    }
+    overlaps
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// A face through `corners` (welded, a corner repeated taken out): split in two along its first diagonal when the four do
+/// not lie in one plane.
+fn add_corners(mesh: &mut Mesh, w: &mut Welder, corners: &[[f64; 3]]) {
+    let mut idx: Vec<u32> = Vec::new();
+    for &p in corners {
+        let i = w.vertex(mesh, p);
+        if idx.last() != Some(&i) && !(idx.len() >= 2 && idx[0] == i) {
+            idx.push(i);
+        }
+    }
+    if idx.len() > 1 && idx.first() == idx.last() {
+        idx.pop();
+    }
+    if idx.len() == 4 {
+        let p: [[f64; 3]; 4] = [0, 1, 2, 3].map(|k| mesh.positions[idx[k] as usize]);
+        let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+        let size = dot(sub(p[2], p[0]), sub(p[2], p[0])).sqrt().max(1e-12);
+        let nl = dot(n, n).sqrt();
+        if nl == 0.0 || (dot(sub(p[3], p[0]), n) / nl).abs() > 1e-9 * size.max(1.0) {
+            mesh.add_face(vec![idx[0], idx[1], idx[2]]);
+            mesh.add_face(vec![idx[0], idx[2], idx[3]]);
+            return;
+        }
+    }
+    if idx.len() >= 3 {
+        mesh.add_face(idx);
+    }
+}
+
+/// A polygon mesh POLYLINE: M rows of N vertices (codes 71 and 72; a smoothed one by its fitted vertices, 73 by 74), closed
+/// across its rows and columns by flags 1 and 32, as four-sided faces. Whether its vertices fill the grid.
+fn polygon_mesh(mesh: &mut Mesh, w: &mut Welder, e: &Ent, verts: &[Ent]) -> bool {
+    let dim = |c: i32| {
+        let n = e.or(c, 0.0);
+        if n.is_finite() && n >= 0.0 {
+            n.min(1e9) as usize
+        } else {
+            0
+        }
+    };
+    let (m, n) = (dim(71), dim(72));
+    let (ms, ns) = (dim(73), dim(74));
+    let fitted: Vec<&Ent> = verts.iter().filter(|v| v.flags() & 16 == 0).collect();
+    let all: Vec<&Ent> = verts.iter().collect();
+    let (pts, m, n) = if m.saturating_mul(n) == all.len() {
+        (all, m, n)
+    } else if m.saturating_mul(n) == fitted.len() {
+        (fitted, m, n)
+    } else if ms >= 2 && ns >= 2 && ms.saturating_mul(ns) == fitted.len() {
+        (fitted, ms, ns)
+    } else {
+        return false;
+    };
+    if m < 2 || n < 2 {
+        return false;
+    }
+    let flags = e.flags();
+    let (wrap_m, wrap_n) = (flags & 1 != 0, flags & 32 != 0);
+    let ids: Vec<[f64; 3]> = pts.iter().map(|v| v.point(10)).collect();
+    let at = |i: usize, j: usize| ids[(i % m) * n + (j % n)];
+    for i in 0..(if wrap_m { m } else { m - 1 }) {
+        for j in 0..(if wrap_n { n } else { n - 1 }) {
+            add_corners(mesh, w, &[at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i + 1, j)]);
+        }
+    }
+    true
+}
+
+/// A HATCH: each outline among its boundary loops a face, with the loops inside it as holes, in the hatch's own system at its
+/// elevation; outlines run counter-clockwise round its extrusion direction and holes the other way.
+fn hatch(mesh: &mut Mesh, w: &mut Welder, e: &Ent, loops: Vec<Vec<[f64; 3]>>) {
+    let loops: Vec<Vec<[f64; 3]>> = loops.into_iter().filter(|l| l.len() >= 3 && shapes::area(l).abs() > 0.0).collect();
+    let ocs = Ocs::of(e.normal());
+    let z = e.or(30, 0.0);
+    let ring = |mesh: &mut Mesh, w: &mut Welder, l: &[[f64; 3]], ccw: bool| -> Vec<u32> {
+        let mut pts = l.to_vec();
+        if (shapes::area(&pts) > 0.0) != ccw {
+            pts.reverse();
+        }
+        let mut ids: Vec<u32> = Vec::new();
+        for p in pts {
+            let i = w.vertex(mesh, ocs.world([p[0], p[1], z]));
+            if ids.last() != Some(&i) {
+                ids.push(i);
+            }
+        }
+        if ids.len() > 1 && ids.first() == ids.last() {
+            ids.pop();
+        }
+        ids
+    };
+    for (o, holes) in shapes::outlines(&loops) {
+        let outline = ring(mesh, w, &loops[o], true);
+        if outline.len() < 3 {
+            continue;
+        }
+        let holes: Vec<Vec<u32>> = holes.iter().map(|&h| ring(mesh, w, &loops[h], false)).filter(|h| h.len() >= 3).collect();
+        mesh.add_face(outline);
+        if !holes.is_empty() {
+            let f = mesh.faces.len() - 1;
+            mesh.set_holes(f, holes);
+        }
     }
 }
 
@@ -637,15 +1023,25 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
 fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     let pairs = if bytes.starts_with(BINARY_SENTINEL) { binary_pairs(bytes)? } else { ascii_pairs(bytes) };
     let file = sections(pairs);
-    let mut b =
-        Builder { blocks: &file.blocks, built: HashMap::new(), defs: Vec::new(), skipped: BTreeMap::new(), layers: Vec::new(), depth: 0 };
-    let root = b.context(&file.model)?;
+    let mut b = Builder {
+        blocks: &file.blocks,
+        built: HashMap::new(),
+        defs: Vec::new(),
+        skipped: BTreeMap::new(),
+        layers: Vec::new(),
+        depth: 0,
+        def_marks: Vec::new(),
+        marks_made: 0,
+        overlaps: 0,
+        copies: 0,
+    };
+    let (root, marks) = b.context(&file.model)?;
     let mut scene = Scene { root, defs: b.defs, ..Scene::default() };
     scene.layers.extend(b.layers.iter().map(|name| Layer { name: name.clone(), visible: !file.off.contains(&name.to_lowercase()) }));
     scene.layers[0].visible = !(file.off.contains("0") || file.off.contains(&LAYER0.to_lowercase()));
     scene.sync_layers();
     let skipped: Vec<String> = b.skipped.iter().map(|(n, k)| format!("{k} {n}")).collect();
-    let empty = scene.root.mesh.faces.is_empty() && scene.root.mesh.lines.is_empty() && scene.root.instances.is_empty();
+    let empty = scene.root.mesh.faces.is_empty() && scene.root.mesh.lines.is_empty() && scene.root.instances.is_empty() && marks.len() == 0;
     if empty {
         let said = if skipped.is_empty() { String::new() } else { format!(" (not read: {})", skipped.join(", ")) };
         return Err(IoError::Parse(format!("DXF contains no geometry Daedalus reads{said}")));
@@ -658,7 +1054,21 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
             scale_context(&mut d.ctx, k);
         }
     }
-    Ok(Read { scene, units: shown_units(file.insunits), skipped, notes: Vec::new() })
+    let scaled = |p: [f64; 3]| p.map(|x| x * k);
+    let marks = marks.map(scaled, scaled);
+    scene.notes.labels = marks.labels;
+    scene.notes.dims = marks.dims;
+    scene.notes.guides = marks.guides;
+    let mut notes = Vec::new();
+    if b.overlaps > 0 {
+        notes.push(format!(
+            "{} line{} lay on a line on another layer and {} read once, on the first one's layer",
+            b.overlaps,
+            if b.overlaps == 1 { "" } else { "s" },
+            if b.overlaps == 1 { "was" } else { "were" }
+        ));
+    }
+    Ok(Read { scene, units: shown_units(file.insunits), skipped, notes })
 }
 
 impl MeshImporter for Dxf {
@@ -1147,14 +1557,14 @@ mod tests {
 
     #[test]
     fn unsupported_entities_are_named_with_counts() {
-        let src = entities("0\nLINE\n11\n1\n0\nSPLINE\n0\nTEXT\n0\nSPLINE\n0\nLINE\n8\nWALLS\n11\n2\n0\nLINE\n11\n3\n67\n1\n");
+        let src = entities("0\nLINE\n11\n1\n0\n3DSOLID\n0\nLEADER\n0\n3DSOLID\n0\nLINE\n8\nWALLS\n11\n2\n0\nLINE\n11\n3\n67\n1\n");
         let r = read(src.as_bytes()).unwrap();
-        assert_eq!(r.skipped, vec!["1 LINE in paper space", "2 SPLINE", "1 TEXT"]);
+        assert_eq!(r.skipped, vec!["2 3DSOLID", "1 LEADER", "1 LINE in paper space"]);
         assert!(r.notes.is_empty(), "layers are kept now");
         assert_eq!(r.scene.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "WALLS"]);
         // only unsupported entities: refused, saying what
-        let e = read(entities("0\nHATCH\n").as_bytes()).err().unwrap().to_string();
-        assert!(e.contains("1 HATCH"), "{e}");
+        let e = read(entities("0\nREGION\n").as_bytes()).err().unwrap().to_string();
+        assert!(e.contains("1 REGION"), "{e}");
     }
 
     /// One record of a binary file: its code in one byte (up to R12) or two (R13 on).
@@ -1215,5 +1625,309 @@ mod tests {
         let m = Dxf.import(src.as_bytes()).unwrap();
         assert_eq!(m.positions.len(), 3);
         assert_eq!(m.faces, vec![vec![0, 1, 2]]);
+    }
+    /// The points of a context's loose lines, each once.
+    fn line_points(m: &Mesh) -> Vec<[f64; 3]> {
+        let mut used: Vec<u32> = m.lines.iter().flatten().copied().collect();
+        used.sort_unstable();
+        used.dedup();
+        used.iter().map(|&i| m.positions[i as usize]).collect()
+    }
+
+    #[test]
+    fn a_spline_is_read_from_its_control_points_knots_and_weights() {
+        // a rational quadratic: a quarter of the unit circle from (1, 0) to (0, 1)
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let src = format!(
+            "0\nSPLINE\n70\n12\n71\n2\n72\n6\n73\n3\n40\n0\n40\n0\n40\n0\n40\n1\n40\n1\n40\n1\n41\n1\n41\n{w}\n41\n1\n\
+             10\n1\n20\n0\n30\n0\n10\n1\n20\n1\n30\n0\n10\n0\n20\n1\n30\n0\n"
+        );
+        let r = read(entities(&src).as_bytes()).unwrap();
+        let m = &r.scene.root.mesh;
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        assert_eq!(m.lines.len(), 8, "one span, eight segments");
+        for p in line_points(m) {
+            assert!(((p[0] * p[0] + p[1] * p[1]).sqrt() - 1.0).abs() < 1e-12, "{p:?} is on the circle");
+        }
+        assert!(m.positions.iter().any(|&p| near(p, [1.0, 0.0, 0.0])) && m.positions.iter().any(|&p| near(p, [0.0, 1.0, 0.0])));
+        // knots that do not match the control points, with no fit points, make no curve
+        let bad = "0\nSPLINE\n71\n3\n40\n0\n40\n1\n10\n0\n20\n0\n10\n1\n20\n0\n0\nLINE\n11\n1\n";
+        let r = read(entities(bad).as_bytes()).unwrap();
+        assert_eq!(r.skipped, vec!["1 SPLINE whose knots, control points or fit points make no curve"]);
+    }
+
+    #[test]
+    fn a_spline_given_by_fit_points_passes_through_each() {
+        let fit = [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [3.0, 1.0, 0.5]];
+        let mut src = String::from("0\nSPLINE\n71\n3\n74\n4\n");
+        for p in fit {
+            src.push_str(&format!("11\n{}\n21\n{}\n31\n{}\n", p[0], p[1], p[2]));
+        }
+        let m = read(entities(&src).as_bytes()).unwrap().scene.root.mesh;
+        for p in fit {
+            assert!(m.positions.iter().any(|&q| near(q, p)), "{p:?} is on the curve");
+        }
+        assert_eq!(m.lines.len(), 3 * 8);
+        // closed: back to the first point
+        let closed = src.replacen("71\n3\n", "70\n1\n71\n3\n", 1);
+        let m = read(entities(&closed).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.lines.len(), 4 * 8);
+        assert_eq!(m.positions.len(), 4 * 8, "every point has two lines: a loop");
+    }
+
+    #[test]
+    fn an_ellipse_whole_and_half() {
+        // centre (1, 1), major axis 2 along x, minor 1
+        let whole = "0\nELLIPSE\n10\n1\n20\n1\n30\n0\n11\n2\n21\n0\n31\n0\n40\n0.5\n";
+        let m = read(entities(whole).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.lines.len(), 48);
+        assert_eq!(m.positions.len(), 48, "closed");
+        for p in &m.positions {
+            let (x, y) = ((p[0] - 1.0) / 2.0, p[1] - 1.0);
+            assert!((x * x + y * y - 1.0).abs() < 1e-12, "{p:?}");
+        }
+        // the upper half, parameters 0 to pi
+        let half = format!("{whole}41\n0\n42\n{}\n", std::f64::consts::PI);
+        let m = read(entities(&half).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.lines.len(), 24);
+        assert!(m.positions.iter().all(|p| p[1] >= 1.0 - 1e-12));
+        assert!(m.positions.iter().any(|&p| near(p, [3.0, 1.0, 0.0])) && m.positions.iter().any(|&p| near(p, [-1.0, 1.0, 0.0])));
+        // an ellipse of no size is named
+        let r = read(entities("0\nELLIPSE\n11\n0\n21\n0\n31\n0\n0\nLINE\n11\n1\n").as_bytes()).unwrap();
+        assert_eq!(r.skipped, vec!["1 ELLIPSE with no size or an angle that is not a finite number"]);
+    }
+
+    #[test]
+    fn a_polygon_mesh_is_read_as_faces() {
+        // 3 x 3 vertices on a flat grid: four squares
+        let mut src = String::from("0\nPOLYLINE\n66\n1\n70\n16\n71\n3\n72\n3\n");
+        for i in 0..3 {
+            for j in 0..3 {
+                src.push_str(&format!("0\nVERTEX\n70\n64\n10\n{i}\n20\n{j}\n30\n0\n"));
+            }
+        }
+        src.push_str("0\nSEQEND\n");
+        let m = read(entities(&src).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.faces.len(), 4);
+        assert!(m.faces.iter().all(|f| f.len() == 4));
+        // a tube: 2 rings of 4, closed round the ring (flag 32), one top corner pushed out so the two sides there bend
+        let mut src = String::from("0\nPOLYLINE\n66\n1\n70\n48\n71\n2\n72\n4\n");
+        for i in 0..2 {
+            for (j, (x, y)) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].into_iter().enumerate() {
+                let x = if i == 1 && j == 0 { 1.5 } else { x };
+                src.push_str(&format!("0\nVERTEX\n70\n64\n10\n{x}\n20\n{y}\n30\n{i}\n"));
+            }
+        }
+        src.push_str("0\nSEQEND\n");
+        let m = read(entities(&src).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.faces.iter().filter(|f| f.len() == 4).count(), 2, "the two flat sides stay four-sided");
+        assert_eq!(m.faces.iter().filter(|f| f.len() == 3).count(), 4, "the two bent ones are split in two");
+        // vertices that do not fill the grid are named
+        let r = read(entities("0\nPOLYLINE\n70\n16\n71\n3\n72\n3\n0\nVERTEX\n0\nSEQEND\n0\nLINE\n11\n1\n").as_bytes()).unwrap();
+        assert_eq!(r.skipped, vec!["1 POLYLINE (polygon mesh) whose vertices do not fill its rows and columns"]);
+    }
+
+    fn block_with(body: &str, model: &str) -> String {
+        format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n30\n0\n{body}0\nENDBLK\n0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n{model}0\nENDSEC\n0\nEOF\n"
+        )
+    }
+
+    #[test]
+    fn an_insert_with_columns_and_rows_places_a_grid_of_copies() {
+        let line = "0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n";
+        let src = block_with(line, "0\nINSERT\n2\nB\n10\n100\n20\n0\n30\n0\n70\n2\n71\n3\n44\n10\n45\n5\n");
+        let r = read(src.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let at: Vec<[f64; 3]> = r.scene.root.instances.iter().map(|i| i.xf.apply([0.0; 3])).collect();
+        assert_eq!(at.len(), 6);
+        for (k, (row, col)) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)].into_iter().enumerate() {
+            assert!(near(at[k], [100.0 + 10.0 * col as f64, 5.0 * row as f64, 0.0]), "{k}: {:?}", at[k]);
+        }
+        // turned 90 degrees, the grid turns with it: columns run up y, rows along -x
+        let src = block_with(line, "0\nINSERT\n2\nB\n50\n90\n70\n2\n71\n2\n44\n10\n45\n5\n");
+        let at: Vec<[f64; 3]> = read(src.as_bytes()).unwrap().scene.root.instances.iter().map(|i| i.xf.apply([0.0; 3])).collect();
+        assert!(near(at[1], [0.0, 10.0, 0.0]) && near(at[2], [-5.0, 0.0, 0.0]), "{at:?}");
+        // more copies than a model holds: refused before any is made
+        let src = block_with(line, "0\nINSERT\n2\nB\n70\n30000\n71\n30000\n");
+        let Err(IoError::Parse(e)) = read(src.as_bytes()) else { panic!("refused") };
+        assert!(e.contains("30000 x 30000"), "{e}");
+        // grids that each fit but together do not: refused as soon as the total passes
+        let grid = "0\nINSERT\n2\nB\n70\n1000\n71\n600\n";
+        let Err(IoError::Parse(e)) = read(block_with(line, &grid.repeat(2)).as_bytes()) else { panic!("refused") };
+        assert!(e.contains("places more than"), "{e}");
+    }
+
+    #[test]
+    fn solid_and_trace_are_faces_with_their_corners_in_order() {
+        // DXF lists a SOLID's corners 1, 2, 4, 3: round the square it is (0,0) (1,0) (1,1) (0,1)
+        let src = "0\nSOLID\n10\n0\n20\n0\n11\n1\n21\n0\n12\n0\n22\n1\n13\n1\n23\n1\n";
+        let m = read(entities(src).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.faces.len(), 1);
+        let ring: Vec<[f64; 3]> = m.faces[0].iter().map(|&i| m.positions[i as usize]).collect();
+        assert_eq!(ring.len(), 4);
+        for k in 0..4 {
+            let (p, q) = (ring[k], ring[(k + 1) % 4]);
+            let d = (p[0] - q[0]).abs() + (p[1] - q[1]).abs();
+            assert!((d - 1.0).abs() < 1e-12, "the edges are the square's sides, not its diagonals: {ring:?}");
+        }
+        // a TRACE whose fourth corner is its third is a triangle
+        let src = "0\nTRACE\n10\n0\n20\n0\n11\n1\n21\n0\n12\n0\n22\n1\n13\n0\n23\n1\n";
+        let m = read(entities(src).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.faces, vec![vec![0, 1, 2]]);
+    }
+
+    #[test]
+    fn points_and_construction_lines_are_guides() {
+        let src = "0\nPOINT\n10\n1\n20\n2\n30\n3\n0\nXLINE\n10\n0\n20\n0\n30\n0\n11\n0\n21\n2\n31\n0\n\
+                   0\nRAY\n10\n1\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n0\nXLINE\n11\n0\n21\n0\n31\n0\n";
+        let r = read(entities(src).as_bytes()).unwrap();
+        assert_eq!(
+            r.scene.notes.guides,
+            vec![Guide::Point([1.0, 2.0, 3.0]), Guide::Line([0.0; 3], [0.0, 1.0, 0.0]), Guide::Line([1.0, 0.0, 0.0], [1.0, 0.0, 0.0])]
+        );
+        assert_eq!(r.skipped, vec!["1 XLINE that is not a finite point or direction"]);
+    }
+
+    #[test]
+    fn text_and_mtext_are_read_as_text() {
+        let src = "0\nTEXT\n10\n1\n20\n2\n30\n0\n1\n45%%d %%c10 %%uon%%u\n\
+                   0\nTEXT\n10\n0\n20\n0\n30\n0\n11\n5\n21\n6\n31\n0\n72\n1\n1\nCentred\n\
+                   0\nMTEXT\n10\n3\n20\n4\n30\n0\n3\n{\\fArial|b1;Room} 1\\P\n1\n\\H2.5;Area \\S1^2; m\\U+00B2\n\
+                   0\nTEXT\n10\n0\n20\n0\n30\n0\n1\n   \n";
+        let r = read(entities(src).as_bytes()).unwrap();
+        let labels: Vec<(&str, [f64; 3])> = r.scene.notes.labels.iter().map(|l| (l.text.as_str(), l.at)).collect();
+        assert_eq!(labels, [("45° ⌀10 on", [1.0, 2.0, 0.0]), ("Centred", [5.0, 6.0, 0.0]), ("Room 1\nArea 1/2 m²", [3.0, 4.0, 0.0])]);
+        assert!(r.scene.notes.labels.iter().all(|l| l.point == l.at), "no leader");
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+    }
+
+    #[test]
+    fn text_in_a_block_comes_with_each_copy_and_in_the_file_s_units() {
+        // a block with a word one unit right of its base, placed twice; the drawing is in millimetres
+        let mut src = block_with(
+            "0\nTEXT\n10\n1\n20\n0\n30\n0\n1\nTag\n0\nATTDEF\n10\n0\n20\n0\n30\n0\n1\nnot shown\n2\nT\n70\n0\n",
+            "0\nINSERT\n2\nB\n10\n10\n20\n0\n30\n0\n0\nINSERT\n2\nB\n10\n0\n20\n20\n30\n0\n50\n90\n\
+             0\nATTRIB\n10\n7\n20\n7\n30\n0\n1\nA-1\n2\nT\n70\n0\n0\nATTRIB\n10\n0\n20\n0\n30\n0\n1\nhidden\n2\nH\n70\n1\n0\nSEQEND\n",
+        );
+        src = src.replacen("0\nSECTION\n2\nBLOCKS", "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS", 1);
+        let r = read(src.as_bytes()).unwrap();
+        let mut labels: Vec<(String, [f64; 3])> = r.scene.notes.labels.iter().map(|l| (l.text.clone(), l.at)).collect();
+        labels.sort_by(|a, b| a.0.cmp(&b.0).then(a.1[0].total_cmp(&b.1[0])));
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert_eq!(labels[0].0, "A-1");
+        assert!(near(labels[0].1, [0.007, 0.007, 0.0]));
+        assert!(near(labels[1].1, [0.0, 0.021, 0.0]), "the turned copy: {:?}", labels[1]);
+        assert!(near(labels[2].1, [0.011, 0.0, 0.0]), "{:?}", labels[2]);
+        // a file of text alone is read
+        assert_eq!(read(entities("0\nTEXT\n1\nalone\n").as_bytes()).unwrap().scene.notes.labels.len(), 1);
+    }
+
+    #[test]
+    fn linear_dimensions_are_dimensions_and_other_kinds_are_drawn_from_their_block() {
+        let dim = |flags: i32, angle: f64, extra: &str| {
+            format!(
+                "0\nDIMENSION\n2\n*D1\n70\n{flags}\n10\n4\n20\n3\n30\n0\n13\n0\n23\n0\n33\n0\n14\n4\n24\n0\n34\n0\n50\n{angle}\n{extra}"
+            )
+        };
+        let block = "0\nLINE\n10\n0\n20\n3\n30\n0\n11\n4\n21\n3\n31\n0\n";
+        let with_block = |model: String| block_with(block, &model).replace("2\nB\n", "2\n*D1\n");
+        // aligned, and rotated along the line between its points: dimensions, offset 3 up
+        for (flags, angle) in [(33, 0.0), (32, 0.0), (32, 180.0)] {
+            let r = read(with_block(dim(flags, angle, "")).as_bytes()).unwrap();
+            assert_eq!(r.scene.notes.dims, vec![Dimension { a: [0.0; 3], b: [4.0, 0.0, 0.0], offset: [0.0, 3.0, 0.0] }]);
+            assert!(r.scene.root.instances.is_empty(), "not drawn twice");
+        }
+        // rotated across that line (a vertical dimension of points side by side), its own text, an angular one: the block
+        for model in [dim(32, 90.0, ""), dim(33, 0.0, "1\n4 m exactly\n"), dim(34, 0.0, "")] {
+            let r = read(with_block(model.clone()).as_bytes()).unwrap();
+            assert!(r.scene.notes.dims.is_empty(), "{model}");
+            assert_eq!(r.scene.root.instances.len(), 1);
+            assert_eq!(r.scene.defs[0].ctx.mesh.lines.len(), 1);
+            assert!(!r.scene.defs[0].component, "a dimension's drawing is a group, not a component to reuse");
+        }
+        // a kind DXF does not have (7) is drawn from its block too
+        let r = read(with_block(dim(39, 0.0, "")).as_bytes()).unwrap();
+        assert_eq!(r.scene.root.instances.len(), 1);
+        let r = read(entities(&format!("{}0\nLINE\n11\n1\n", dim(39, 0.0, ""))).as_bytes()).unwrap();
+        assert_eq!(r.skipped, vec!["1 DIMENSION (of no known kind) without its block"]);
+        // an angular one whose block is missing is named
+        let r = read(entities(&format!("{}0\nLINE\n11\n1\n", dim(34, 0.0, ""))).as_bytes()).unwrap();
+        assert_eq!(r.skipped, vec!["1 DIMENSION (angular) without its block"]);
+    }
+
+    /// A HATCH with polyline boundaries, each a list of (x, y, bulge).
+    fn hatch_of(paths: &[&[(f64, f64, f64)]]) -> String {
+        let mut s = format!("0\nHATCH\n10\n0\n20\n0\n30\n2\n210\n0\n220\n0\n230\n1\n2\nSOLID\n70\n1\n71\n0\n91\n{}\n", paths.len());
+        for p in paths {
+            let _ = write!(s, "92\n2\n72\n1\n73\n1\n93\n{}\n", p.len());
+            for (x, y, b) in p.iter() {
+                let _ = write!(s, "10\n{x}\n20\n{y}\n42\n{b}\n");
+            }
+            s.push_str("97\n0\n");
+        }
+        s.push_str("75\n1\n76\n1\n98\n1\n10\n5\n20\n5\n");
+        s
+    }
+
+    #[test]
+    fn a_hatch_is_a_face_with_its_islands_as_holes() {
+        let outer: &[(f64, f64, f64)] = &[(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (0.0, 10.0, 0.0)];
+        // the island runs the same way round as the outline: which is a hole is found by what lies inside what
+        let island: &[(f64, f64, f64)] = &[(4.0, 4.0, 0.0), (6.0, 4.0, 0.0), (6.0, 6.0, 0.0), (4.0, 6.0, 0.0)];
+        // an island in the island is filled again
+        let inner: &[(f64, f64, f64)] = &[(4.5, 4.5, 0.0), (5.5, 4.5, 0.0), (5.5, 5.5, 0.0), (4.5, 5.5, 0.0)];
+        let m = read(entities(&hatch_of(&[outer, island, inner])).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.faces.len(), 2);
+        assert_eq!(m.holes.first().map(Vec::len), Some(1), "the outline has the island as its hole");
+        assert!(m.positions.iter().all(|p| p[2] == 2.0), "at the hatch's elevation");
+        let ring = |f: usize| m.faces[f].iter().map(|&i| m.positions[i as usize]).collect::<Vec<_>>();
+        assert!(shapes::area(&ring(0)) > 0.0 && shapes::area(&ring(1)) > 0.0, "facing along the extrusion direction");
+        // a bulge makes a rounded side: a disc of two half circles
+        let disc: &[(f64, f64, f64)] = &[(1.0, 0.0, 1.0), (-1.0, 0.0, 1.0)];
+        let m = read(entities(&hatch_of(&[disc])).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.faces.len(), 1);
+        assert_eq!(m.faces[0].len(), 48);
+    }
+
+    #[test]
+    fn a_hatch_boundary_of_edges_joins_lines_and_arcs() {
+        // a D: the straight side from (-1, 0) to (1, 0), then the arc over the top back to (-1, 0); written once with a
+        // counter-clockwise arc, once with the arc clockwise from (-1, 0) to (1, 0) and the line after it
+        let ccw = "93\n2\n72\n1\n10\n-1\n20\n0\n11\n1\n21\n0\n72\n2\n10\n0\n20\n0\n40\n1\n50\n0\n51\n180\n73\n1\n";
+        let cw = "93\n2\n72\n2\n10\n0\n20\n0\n40\n1\n50\n180\n51\n360\n73\n0\n72\n1\n10\n1\n20\n0\n11\n-1\n21\n0\n";
+        for edges in [ccw, cw] {
+            let src = format!("0\nHATCH\n10\n0\n20\n0\n30\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n1\n{edges}97\n0\n75\n1\n");
+            let r = read(entities(&src).as_bytes()).unwrap();
+            assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+            let m = r.scene.root.mesh;
+            assert_eq!(m.faces.len(), 1);
+            let ring: Vec<[f64; 3]> = m.faces[0].iter().map(|&i| m.positions[i as usize]).collect();
+            assert!(ring.iter().all(|p| p[1] > -1e-12), "the top half: {ring:?}");
+            let area = shapes::area(&ring);
+            assert!((area - std::f64::consts::FRAC_PI_2).abs() < 0.01, "{area}");
+        }
+        // a boundary that cannot be read is named
+        let r = read(entities("0\nHATCH\n91\n1\n92\n1\n93\n1\n72\n9\n0\nLINE\n11\n1\n").as_bytes()).unwrap();
+        assert_eq!(r.skipped, vec!["1 HATCH whose boundary cannot be read"]);
+    }
+
+    #[test]
+    fn a_line_on_top_of_one_on_another_layer_is_read_once_and_noted() {
+        let src = "0\nLINE\n8\nA\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n0\nLINE\n8\nB\n10\n1\n20\n0\n30\n0\n11\n0\n21\n0\n31\n0\n\
+                   0\nLINE\n8\nA\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n";
+        let r = read(entities(src).as_bytes()).unwrap();
+        let m = &r.scene.root.mesh;
+        assert_eq!(m.lines.len(), 1);
+        assert_eq!(r.scene.layers[m.edge_layer(m.lines[0][0], m.lines[0][1]) as usize].name, "A", "the first one's layer");
+        assert_eq!(r.notes, vec!["1 line lay on a line on another layer and was read once, on the first one's layer"]);
+    }
+
+    #[test]
+    fn mtext_formatting_is_taken_out() {
+        assert_eq!(shapes::mtext("\\pxqc;{\\C1;red} \\Lunder\\l \\\\ \\{x\\} a^Jb"), "red under \\ {x} a\nb");
+        assert_eq!(shapes::mtext("\\A1;\\S3#4;\\~in"), "3/4\u{a0}in");
+        assert_eq!(shapes::plain_text("100%%% %%177 x"), "100% ± x");
     }
 }
