@@ -111,7 +111,10 @@ pub fn voxelize(tris: &[Tri], h: f64) -> Grid {
         origin[a] = lo[a] - (n[a] as f64 * h - size) / 2.0;
     }
     let mut grid = Grid { origin, h, n, solid: vec![false; n[0] * n[1] * n[2]], odd_rows: 0 };
-    // triangles by the rows (j, k) their y-z bounds cover
+    // the ray a hair off the row's centre line, by amounts unlikely to line up with a model's edges
+    let (dy, dz) = (h * 1.234_567e-5, h * 2.718_281e-5);
+    // triangles by the rows (j, k) their y-z bounds cover, as the rays run: a triangle whose low edge lies between a row's
+    // centre line and its ray still crosses that ray
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); n[1] * n[2]];
     let row_of = |v: f64, a: usize| ((v - origin[a]) / h - 0.5).floor();
     for (t, tri) in tris.iter().enumerate() {
@@ -119,10 +122,10 @@ pub fn voxelize(tris: &[Tri], h: f64) -> Grid {
             (tri.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min), tri.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max));
         let (zlo, zhi) =
             (tri.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min), tri.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max));
-        let j0 = (row_of(ylo, 1).max(-1.0) + 1.0) as usize;
-        let j1 = (row_of(yhi, 1) as isize).min(n[1] as isize - 1);
-        let k0 = (row_of(zlo, 2).max(-1.0) + 1.0) as usize;
-        let k1 = (row_of(zhi, 2) as isize).min(n[2] as isize - 1);
+        let j0 = (row_of(ylo - dy, 1).max(-1.0) + 1.0) as usize;
+        let j1 = (row_of(yhi - dy, 1) as isize).min(n[1] as isize - 1);
+        let k0 = (row_of(zlo - dz, 2).max(-1.0) + 1.0) as usize;
+        let k1 = (row_of(zhi - dz, 2) as isize).min(n[2] as isize - 1);
         if j1 < 0 || k1 < 0 {
             continue;
         }
@@ -132,8 +135,6 @@ pub fn voxelize(tris: &[Tri], h: f64) -> Grid {
             }
         }
     }
-    // the ray a hair off the row's centre line, by amounts unlikely to line up with a model's edges
-    let (dy, dz) = (h * 1.234_567e-5, h * 2.718_281e-5);
     let mut xs: Vec<f64> = Vec::new();
     for k in 0..n[2] {
         for j in 0..n[1] {
@@ -203,6 +204,18 @@ pub(crate) mod tests {
             faces.extend([f, f]);
         }
         (tris, faces)
+    }
+
+    #[test]
+    fn a_face_ending_on_a_row_s_centre_line_drops_no_row() {
+        // two boxes side by side, meeting at y = 5 mm: with 5 cubes across, the middle row's centre line is y = 5 mm, where
+        // the upper box's end faces start
+        let (mut t, _) = boxed([0.0, 0.0, 0.0], [0.1, 0.005, 0.01]);
+        t.extend(boxed([0.0, 0.005, 0.0], [0.1, 0.01, 0.01]).0);
+        let g = voxelize(&t, 0.002);
+        assert_eq!(g.n, [50, 5, 5]);
+        assert_eq!(g.solid_count(), 50 * 5 * 5);
+        assert_eq!(g.odd_rows, 0);
     }
 
     #[test]
