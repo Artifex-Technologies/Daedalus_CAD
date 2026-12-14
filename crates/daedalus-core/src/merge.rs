@@ -101,6 +101,14 @@ pub(crate) fn coplanar(mesh: &Mesh, a: usize, b: usize, tol: f64) -> bool {
 /// with the lowest index). `tol` is the distance (model units) within which two planes count as one. Returns the merged mesh
 /// and, for every face of `mesh`, the index of the face it became part of.
 pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
+    merge_coplanar_touching(mesh, tol, &vec![true; mesh.faces.len()])
+}
+
+/// [`merge_coplanar`] for the faces an edit touched (`touched`, one flag per face): two faces join only when one of them was
+/// touched, and only a touched face's corners go as points in the middle of a straight edge. Lines drawn elsewhere (a face
+/// split in two away from a Push/Pull) stay.
+pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh, Vec<usize>) {
+    let touched = |f: usize| touched.get(f).copied().unwrap_or(true);
     let planes: Vec<Option<(V3, f64)>> = mesh.faces.iter().map(|f| plane(mesh, f)).collect();
     let mut parent: Vec<usize> = (0..mesh.faces.len()).collect();
     // faces on each undirected edge
@@ -113,6 +121,9 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
     }
     for faces in on_edge.values() {
         let [a, b] = faces[..] else { continue }; // only an edge between exactly two faces
+        if !touched(a) && !touched(b) {
+            continue;
+        }
         let (Some((na, da)), Some((nb, db))) = (planes[a], planes[b]) else { continue };
         let same_direction = dot(na, nb) > 1.0 - 1e-6;
         // the other face's corners all lie in this face's plane (a distance, so the tolerance means the same at any size)
@@ -172,7 +183,15 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
             }
         }
     }
-    // a point in the middle of a straight edge, used by no other edge, goes
+    // a point in the middle of a straight edge, used by no other edge, goes (a corner of a face the edit touched)
+    let mut on_touched = vec![false; mesh.positions.len()];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if touched(fi) {
+            for &v in f.iter().chain(mesh.holes_of(fi).iter().flatten()) {
+                on_touched[v as usize] = true;
+            }
+        }
+    }
     let mut neighbours: HashMap<u32, Vec<u32>> = HashMap::new();
     for f in faces.iter().chain(holes.iter().flatten()) {
         for i in 0..f.len() {
@@ -187,6 +206,9 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
         neighbours.entry(b).or_default().push(a);
     }
     let straight = |v: u32| -> bool {
+        if !on_touched[v as usize] {
+            return false;
+        }
         let mut n = neighbours[&v].clone();
         n.sort_unstable();
         n.dedup();
