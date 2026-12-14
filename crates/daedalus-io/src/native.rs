@@ -511,6 +511,8 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
             }
         }
     }
+    // copies inside copies multiply: refused past the budget rather than left to hang whatever puts them in place
+    scene.check_placed().map_err(IoError::Parse)?;
     let units = if version >= 7 { Some(units.unwrap_or(Units::Metres)) } else { None };
     Ok((scene, units))
 }
