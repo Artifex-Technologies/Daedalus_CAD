@@ -142,22 +142,24 @@ fn extent(pos: &[V3], ring: &[u32]) -> f64 {
     length(sub(hi, lo))
 }
 
-/// A length unit: a number in it is `number * mul / div` metres (a millimetre is 1 / 1000, exactly).
+/// A length unit: a number in it is `number * mul / div` metres (a millimetre is 1 / 1000, exactly); and the plane angle
+/// unit that goes with it, in radians (1: radians, as when a file names none; about 0.01745 for degrees).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Scale {
     mul: f64,
     div: f64,
+    angle: f64,
 }
 
 impl Scale {
-    const MM: Scale = Scale { mul: 1.0, div: 1000.0 };
+    const MM: Scale = Scale { mul: 1.0, div: 1000.0, angle: 1.0 };
 
     fn of(units: Units) -> Scale {
         match units {
             Units::Millimetres => Scale::MM,
-            Units::Centimetres => Scale { mul: 1.0, div: 100.0 },
-            Units::Metres => Scale { mul: 1.0, div: 1.0 },
-            Units::Inches | Units::FeetInches => Scale { mul: 25.4, div: 1000.0 },
+            Units::Centimetres => Scale { mul: 1.0, div: 100.0, angle: 1.0 },
+            Units::Metres => Scale { mul: 1.0, div: 1.0, angle: 1.0 },
+            Units::Inches | Units::FeetInches => Scale { mul: 25.4, div: 1000.0, angle: 1.0 },
         }
     }
 
@@ -2048,11 +2050,14 @@ impl<'f> Reader<'f> {
             return s;
         }
         let f = self.f;
-        let found = f.rec(ctx, "GLOBAL_UNIT_ASSIGNED_CONTEXT").and_then(|p| ids(p, 0).find_map(|u| self.length_unit(u, 0)));
-        let s = found.unwrap_or_else(|| {
+        let units = f.rec(ctx, "GLOBAL_UNIT_ASSIGNED_CONTEXT");
+        let found = units.and_then(|p| ids(p, 0).find_map(|u| self.length_unit(u, 0)));
+        let mut s = found.unwrap_or_else(|| {
             self.note("representations with no length unit (millimetres taken)");
             Scale::MM
         });
+        // angles in radians unless the context names another plane angle unit (degrees, say)
+        s.angle = units.and_then(|p| ids(p, 0).find_map(|u| self.angle_unit(u, 0))).unwrap_or(1.0);
         self.first_scale.get_or_insert(s);
         self.scales.insert(ctx, s);
         s
@@ -2078,7 +2083,7 @@ impl<'f> Reader<'f> {
                 Some("KILO") => (1e3, 1.0),
                 _ => (1.0, 1.0),
             };
-            return Some(Scale { mul, div });
+            return Some(Scale { mul, div, angle: 1.0 });
         }
         let p = f.rec(u, "CONVERSION_BASED_UNIT")?;
         // an inch or a foot, say; angles are converted units too
@@ -2087,7 +2092,26 @@ impl<'f> Reader<'f> {
         let q = f.simple(measure).map(|(_, q)| q).or_else(|| f.rec(measure, "MEASURE_WITH_UNIT"))?;
         let value = num(q.first())?;
         let base = self.length_unit(at(q, 1)?, depth + 1)?;
-        Some(Scale { mul: value * base.mul, div: base.div })
+        Some(Scale { mul: value * base.mul, div: base.div, angle: 1.0 })
+    }
+
+    /// Radians in a plane angle unit: a radian, or a unit converted from one (a degree), as a context names it.
+    fn angle_unit(&self, u: u64, depth: usize) -> Option<f64> {
+        let f = self.f;
+        if depth > 8 {
+            return None;
+        }
+        f.rec(u, "PLANE_ANGLE_UNIT")?;
+        if let Some(p) = f.rec(u, "SI_UNIT") {
+            return (enumeration(p, 1) == Some("RADIAN") && enumeration(p, 0).is_none()).then_some(1.0);
+        }
+        let p = f.rec(u, "CONVERSION_BASED_UNIT")?;
+        let measure = at(p, 1)?;
+        let q = f.simple(measure).map(|(_, q)| q).or_else(|| f.rec(measure, "MEASURE_WITH_UNIT"))?;
+        let value = num(q.first())?;
+        let base = self.angle_unit(at(q, 1)?, depth + 1)?;
+        let k = value * base;
+        (k.is_finite() && k > 0.0).then_some(k)
     }
 
     /// A representation's name, items and context.
@@ -2493,7 +2517,7 @@ impl<'f> Reader<'f> {
             "CONICAL_SURFACE" => {
                 // the radius at the placement (0 is a cone's tip there) and the half angle between its axis and its side
                 let r = num(p.get(2)).map(|v| scale.metres(v)).filter(|v| *v >= 0.0)?;
-                let a = num(p.get(3))?;
+                let a = num(p.get(3))? * scale.angle;
                 let tan = a.tan();
                 if !(tan.is_finite() && tan.abs() > 1e-9 && a.abs() < std::f64::consts::FRAC_PI_2) {
                     return None;
@@ -4165,6 +4189,32 @@ END-ISO-10303-21;
             dot(n, [c[0], c[1], 0.0]) > 0.0
         };
         assert!(m.faces[..48].iter().all(|f| !outward(f)));
+    }
+
+    #[test]
+    fn a_cone_s_half_angle_is_read_in_the_angle_unit_the_file_names() {
+        // the frustum of the test below, its half angle written in degrees, as files whose context names degrees do
+        let half = 0.5f64.atan().to_degrees();
+        let degrees = "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#6=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#7=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.0174532925199433),#6);
+#8=DIMENSIONAL_EXPONENTS(0.,0.,0.,0.,0.,0.,0.);
+#9=(CONVERSION_BASED_UNIT('DEGREE',#7)NAMED_UNIT(#8)PLANE_ANGLE_UNIT());
+#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#9))REPRESENTATION_CONTEXT('',''));";
+        let file = cylinder(&format!("CONICAL_SURFACE('',#110,5.,{half:?})"), ".T.")
+            .replace("#42=CIRCLE('',#111,5.)", "#42=CIRCLE('',#111,10.)")
+            .replace("#51=CARTESIAN_POINT('',(5.,0.,10.))", "#51=CARTESIAN_POINT('',(10.,0.,10.))")
+            .replace(
+                "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));",
+                degrees,
+            );
+        assert!(file.contains("'DEGREE'"));
+        let r = read(file.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let (a1, a2) = (gon(5.0), gon(10.0));
+        let want = 10.0 / 3.0 * (a1 + a2 + (a1 * a2).sqrt()) * 1e-9;
+        let got = volume(&r.scene.root.mesh);
+        assert!((got - want).abs() < want * 1e-9, "{got} {want}");
     }
 
     #[test]
