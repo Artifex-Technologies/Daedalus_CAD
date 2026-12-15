@@ -1,7 +1,9 @@
 name: CI
 
+# pushes to main, and each pull request once (a branch push alone would run every job a second time for the same commit)
 on:
   push:
+    branches: [main]
   pull_request:
   schedule:
     - cron: "47 5 * * 1" # the audit weekly, for advisories published after the last change

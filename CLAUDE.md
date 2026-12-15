@@ -25,7 +25,7 @@ cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu   # from
 
 `daedalus-sheet` and its dependencies are optimised in debug builds (root `Cargo.toml`), or its tests take minutes. The tool
 cursors' contact sheet: `CURSOR_SHEET=out.png cargo test sheet -- --ignored`. Arch setup (packages, Vulkan driver) is in
-`README.md`. CI (`.github/workflows/ci.yml`, every push): in an Arch container `cargo fmt --all --check`, `cargo clippy
+`README.md`. CI (`.github/workflows/ci.yml`, pushes to main and each pull request): in an Arch container `cargo fmt --all --check`, `cargo clippy
 --workspace --all-targets --locked -- -D warnings`, build and test; on Windows build and test. After a push, watch the run for
 the full commit: `gh run list --commit <sha>`.
 
