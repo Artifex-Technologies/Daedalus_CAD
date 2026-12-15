@@ -1,6 +1,6 @@
 [package]
 name = "daedalus-fea"
-description = "Stress testing for Daedalus: linear static finite elements on a voxel grid"
+description = "Stress testing and heat for Daedalus: linear static and thermal finite elements on a voxel grid"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
