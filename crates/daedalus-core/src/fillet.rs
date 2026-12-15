@@ -7,16 +7,25 @@
 //! convex edges (material comes off) and concave ones (material is added). The faces at the ends of the edge are cut
 //! along the strip's outline; the end faces need not be square to the edge.
 //!
-//! Each edge must border exactly two planar faces, and three edges must meet at each of its corners. Selected edges may
-//! share a corner. Two of them there meet in a mitre: each strip is cut by the plane that halves the angle between the two
-//! edges, where the two strips' ends are the same line or arc; that needs the corner to look the same from both edges (a
-//! block's corner, a prism's top corner, the inside corner of an L). All three edges at a corner, all convex or all
-//! concave, end where their strips' sides meet on each face, and the corner is closed by a triangle (chamfers) or by the
-//! part of a ball of the fillet's radius that touches the three faces, in as many segments a side as the strips. An edge
-//! whose corner a strip rounded before ends on that strip in the same mitre, when its strip has the same size and segments
-//! and the corner looks the same from both. Strips and corners are painted like one of the two faces along the edge (both,
-//! where they agree): the same colour, layer and Hide flag. An edge running on from a rounded one, cut back to where the
-//! strip begins, keeps its layer, colour, Hide flag and softness.
+//! Each edge must border exactly two planar faces; a face may have openings, which the cuts must stay clear of, and the rim
+//! of an opening is an edge like any other. Selected edges may share a corner. Two of them there, both convex or both
+//! concave, meet where their strips cross: at each height off the face both run along, each strip is a line along its edge,
+//! and they meet on the curve through where those lines meet at the heights of both strips' corners, so every facet stays
+//! flat. Where the corner looks the same from both edges (a block's corner, a prism's top corner, the inside corner of an
+//! L) the curve lies in the plane that halves the angle between them, a mitre; where one strip stands taller off that face
+//! (a hexagonal prism's top edge with the upright edge under its end), its end runs on across the other's second face to
+//! the edge left sharp; where the two run straight on (a face split by a line that ends there) they are one strip, cut in
+//! the plane through that line square to the face it lies on. All three edges at a corner, all convex or all concave, end
+//! where their strips' sides meet on each face, and the corner is closed by a triangle (chamfers) or by the part of a ball
+//! of the fillet's radius that touches the three faces, in as many segments a side as the strips, bulging out all over. An
+//! edge whose corner a strip rounded before ends on that strip in a mitre, when its strip has the same size and segments
+//! and the corner looks the same from both. A strip alone at a corner where more than three edges meet (a pyramid's apex,
+//! a face split by a line from the corner, the end of a mitre made one edge at a time) ends on the faces across its end,
+//! crossing the edges between them, which are cut back to where it crosses; seen along the edge those faces must lie across
+//! the strip's end one after another. More than one edge ending at such a corner, and edges at a corner that do not all
+//! stick out or all go in, are refused by name. Strips and corners are painted like one of the two faces along the edge
+//! (both, where they agree): the same colour, layer and Hide flag. An edge running on from a rounded one, cut back to where
+//! the strip begins, keeps its layer, colour, Hide flag and softness.
 
 use crate::imprint::face_plane;
 use crate::Mesh;
@@ -103,14 +112,29 @@ struct Strip {
     ends: [End; 2],
 }
 
-/// Where a strip ends: the face across the end, its normal, and the far ends of the two other edges there (the one along
-/// the strip's first face, then the one along its second).
-#[derive(Clone, Copy)]
+/// Where a strip ends: the faces across the end, from the strip's first face round the corner to its second, each with its
+/// normal (one face where three edges meet), and the far ends of the other edges there, from the one along the strip's
+/// first face round to the one along its second (one more than the faces).
 struct End {
-    face: usize,
-    normal: V,
-    along1: u32,
-    along2: u32,
+    faces: Vec<(usize, V)>,
+    far: Vec<u32>,
+}
+
+impl End {
+    /// The face across the end and its normal, the first where more than three edges meet.
+    fn face(&self) -> usize {
+        self.faces[0].0
+    }
+    fn normal(&self) -> V {
+        self.faces[0].1
+    }
+    /// The far end of the other edge along the strip's first face, and of the one along its second.
+    fn along1(&self) -> u32 {
+        self.far[0]
+    }
+    fn along2(&self) -> u32 {
+        self.far[self.far.len() - 1]
+    }
 }
 
 impl Strip {
@@ -173,14 +197,28 @@ impl Strip {
 
 /// How the strips that end at one corner join.
 enum Join {
-    /// One strip ends here: its profile is laid into the face across.
-    Alone,
+    /// One strip ends here: its profile is laid into the faces across, and where along it each edge between them (and the
+    /// edges along its own two faces, first and last) is crossed.
+    Alone { crossings: Vec<usize> },
     /// One strip ends here, on the end of a strip rounded before, which it meets in a mitre.
     Onto(Earlier),
-    /// Two strips meet in a mitre; the face both run along.
-    Mitre { common: usize },
+    /// Two strips meet where their surfaces cross: the face both run along; the points from that face out, along the curve
+    /// where they meet (`curve` of them) and on along the taller one's end across the other's second face to the edge left
+    /// sharp; which of the two strips is the taller one (the first, when neither is), that second face and the far end of
+    /// the edge left sharp.
+    Meet { common: usize, points: Vec<V>, curve: usize, tall: usize, short_face: usize, third: u32 },
     /// Three strips meet: where their sides meet on each face round the corner, and the centre of a fillet's ball.
     Three { points: [(usize, V); 3], centre: V },
+}
+
+/// The loops of face `f`: its outline, then its openings.
+fn loops(mesh: &Mesh, f: usize) -> impl Iterator<Item = &Vec<u32>> {
+    std::iter::once(&mesh.faces[f]).chain(mesh.holes_of(f))
+}
+
+/// The loop of face `f` that runs from `a` to `b`, if one does.
+fn running(mesh: &Mesh, f: usize, a: u32, b: u32) -> Option<&[u32]> {
+    loops(mesh, f).find(|r| next(r, a) == Some(b)).map(Vec::as_slice)
 }
 
 fn position(ring: &[u32], v: u32) -> Option<usize> {
@@ -214,8 +252,9 @@ fn push_like(m: &mut Mesh, ring: Vec<u32>, like: usize) {
 }
 
 /// `mesh` with the `edges` (vertex pairs) chamfered or filleted by `size` (the distance across each face, or the radius).
-/// Fails, naming the reason, when an edge cannot be cut: it is not between two planar faces of a solid, a corner joins more
-/// than three edges, the strips at a corner cannot be joined, or the size is too large for the faces.
+/// Fails, naming the reason, when an edge cannot be cut: it is not between two planar faces of a solid, the strips at a
+/// corner cannot be joined (more than one where more than three edges meet, or the faces there do not lie across a strip's
+/// end), or the size is too large for the faces (a cut runs past an edge or into an opening).
 pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> Result<Mesh, String> {
     let what = kind.name();
     if !(size.is_finite() && size > 0.0) {
@@ -236,20 +275,19 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     if edges.is_empty() {
         return Err("Select the edges to round first.".into());
     }
+    // each edge as a face runs it, along its outline or round one of its openings
     let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
-    for (f, ring) in mesh.faces.iter().enumerate() {
-        for i in 0..ring.len() {
-            directed.insert((ring[i], ring[(i + 1) % ring.len()]), f);
+    for f in 0..mesh.faces.len() {
+        for ring in loops(mesh, f) {
+            for i in 0..ring.len() {
+                directed.insert((ring[i], ring[(i + 1) % ring.len()]), f);
+            }
         }
     }
     let tol = mesh.tolerance() * 10.0;
     let planar = |f: usize| -> Result<V, String> {
-        if !mesh.holes_of(f).is_empty() {
-            return Err(format!("Face {f} has an opening: only faces without openings can be rounded."));
-        }
-        let ring = &mesh.faces[f];
-        let (n, p) = face_plane(mesh, ring).ok_or_else(|| format!("Face {f} has no area."))?;
-        if ring.iter().any(|&v| dot(sub(mesh.positions[v as usize], p), n).abs() > tol) {
+        let (n, p) = face_plane(mesh, &mesh.faces[f]).ok_or_else(|| format!("Face {f} has no area."))?;
+        if loops(mesh, f).flatten().any(|&v| dot(sub(mesh.positions[v as usize], p), n).abs() > tol) {
             return Err(format!("Face {f} is not flat: only edges between flat faces can be rounded."));
         }
         Ok(n)
@@ -263,20 +301,28 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
         let f1 = *directed.get(&(a, b)).ok_or_else(err)?;
         let f2 = *directed.get(&(b, a)).ok_or_else(err)?;
         let (n1, n2) = (planar(f1)?, planar(f2)?);
-        let (r1, r2) = (&mesh.faces[f1], &mesh.faces[f2]);
+        let (r1, r2) = (running(mesh, f1, a, b).ok_or_else(err)?, running(mesh, f2, b, a).ok_or_else(err)?);
         let (p1, q1) = (prev(r1, a).ok_or_else(err)?, next(r1, b).ok_or_else(err)?);
         let (q2, p2) = (prev(r2, b).ok_or_else(err)?, next(r2, a).ok_or_else(err)?);
-        // the faces across the two ends: one each, or three edges do not meet there
-        let ga = *directed.get(&(a, p1)).ok_or_else(err)?;
-        let hb = *directed.get(&(q1, b)).ok_or_else(err)?;
-        let corner = |v: u32| format!("The edge {x}-{y}: more than three edges meet at corner {v}, which cannot be rounded.");
-        if prev(&mesh.faces[ga], a) != Some(p2) || ga == f1 || ga == f2 {
-            return Err(corner(a));
-        }
-        if next(&mesh.faces[hb], b) != Some(q2) || hb == f1 || hb == f2 {
-            return Err(corner(b));
-        }
-        let (ng, nh) = (planar(ga)?, planar(hb)?);
+        // The faces across the two ends, each from the edge along the first face round the corner to the edge along the
+        // second: one where three edges meet. At a the faces run from the corner out along those edges, at b in.
+        let fan = |v: u32, first: u32, last: u32| -> Result<End, String> {
+            let mut end = End { faces: Vec::new(), far: vec![first] };
+            while end.far[end.far.len() - 1] != last {
+                let w = end.far[end.far.len() - 1];
+                let (from, to) = if v == a { (v, w) } else { (w, v) };
+                let g = *directed.get(&(from, to)).ok_or_else(err)?;
+                let ring = running(mesh, g, from, to).ok_or_else(err)?;
+                let next_far = if v == a { prev(ring, v) } else { next(ring, v) }.ok_or_else(err)?;
+                if g == f1 || g == f2 || end.faces.iter().any(|&(h, _)| h == g) {
+                    return Err(format!("The edge {x}-{y}: the faces round corner {v} do not close round it, so it cannot be rounded."));
+                }
+                end.faces.push((g, planar(g)?));
+                end.far.push(next_far);
+            }
+            Ok(end)
+        };
+        let ends = [fan(a, p1, p2)?, fan(b, q1, q2)?];
         // the edge's direction, and across each face away from it
         let e = unit(sub(pos(b), pos(a))).ok_or_else(|| format!("The edge {x}-{y} has no length."))?;
         let u1 = unit(cross(n1, e)).ok_or_else(err)?;
@@ -286,18 +332,7 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
         if phi < eps || phi > PI - eps {
             return Err(format!("The edge {x}-{y} is between faces that lie (nearly) in one plane, so there is nothing to round."));
         }
-        strips.push(Strip {
-            a,
-            b,
-            f1,
-            f2,
-            e,
-            u1,
-            u2,
-            phi,
-            convex: dot(u2, n1) < 0.0,
-            ends: [End { face: ga, normal: ng, along1: p1, along2: p2 }, End { face: hb, normal: nh, along1: q1, along2: q2 }],
-        });
+        strips.push(Strip { a, b, f1, f2, e, u1, u2, phi, convex: dot(u2, n1) < 0.0, ends });
     }
     // the strips' ends, corner by corner (each strip once at a, once at b)
     let mut corners: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
@@ -307,6 +342,8 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     }
     // each strip's profile at a and at b, from its first face to its second
     let mut profiles: Vec<[Vec<V>; 2]> = vec![[Vec::new(), Vec::new()]; strips.len()];
+    // where along each profile the strip's own corners are (two strips that meet have each other's in theirs too)
+    let mut marks: Vec<[Vec<usize>; 2]> = vec![[(0..=n).collect(), (0..=n).collect()]; strips.len()];
     let mut joins = Vec::with_capacity(corners.len());
     // cuts along an existing edge: (from, to) -> how far along it (0..1)
     let mut cuts: HashMap<(u32, u32), f64> = HashMap::new();
@@ -319,21 +356,106 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     let too_large = |s: &Strip, face: usize| {
         format!("The {what} is too large: the cut at the edge {} runs past the end of an edge of face {face}.", s.name())
     };
+    // a face across the end too narrow for the size and the end of a strip rounded before that this one cannot meet look the
+    // same where a strip ends, so the reason names both
+    let too_large_or_earlier = |s: &Strip, face: usize| {
+        format!(
+            "{} Where that face is part of a strip rounded before, round the edges that meet there together instead.",
+            too_large(s, face)
+        )
+    };
     for (&v, at) in &corners {
         let here = pos(v);
+        // Points at a strip's end closer than this are one: rounding apart. A strip's own corners can lie much closer
+        // together than the model's tolerance (a small fillet in many segments), so only rounding joins two.
+        let fine = size * 1e-9 + len(here) * 1e-13;
+        // more than three edges meet where a strip's end has more than one face across it
+        let fanned = at.iter().any(|&(s, e)| strips[s].ends[e].faces.len() > 1);
         let join = match at[..] {
+            [(i, k)] if fanned => {
+                // The strip ends on the faces round the corner between its two. Seen along the edge, the edges between
+                // those faces part the profile into a run on each face: where one crosses it the run has a corner (a profile
+                // point within rounding of it, or a new one), which that edge is cut back to, and each point of the run
+                // slides along the edge onto its face. The run bulges toward the corner between those crossings, so it
+                // stays on its face where the face's edges at the corner reach past them.
+                let s = &strips[i];
+                let end = &s.ends[k];
+                let m = end.faces.len();
+                let profile = s.profile(here, size, kind).0;
+                // seen along the edge: the way to `w`, and its angle from across the first face (0) round to across the
+                // second (phi)
+                let seen = |w: u32| {
+                    let d = sub(pos(w), here);
+                    sub(d, scale(s.e, dot(d, s.e)))
+                };
+                let toward = unit(sub(s.u2, scale(s.u1, dot(s.u2, s.u1)))).expect("the faces are not in one plane");
+                let angle = |d: V| dot(d, toward).atan2(dot(d, s.u1));
+                let folded = || {
+                    format!(
+                        "The edge {}: more than three edges meet at corner {v}, and seen along the edge the faces there do not \
+                         lie across the end of its strip one after another, so it cannot end on them.",
+                        s.name()
+                    )
+                };
+                let mut bounds = vec![0.0];
+                bounds.extend(end.far[1..m].iter().map(|&w| angle(seen(w))));
+                bounds.push(s.phi);
+                if bounds.windows(2).any(|w| w[1] <= w[0]) {
+                    return Err(folded());
+                }
+                // the run, where each profile point is in it, and where each edge from the first round to the last crosses it
+                let (mut run, mut own, mut crossings) = (vec![profile[0]], vec![0], vec![0]);
+                for q in 1..=n {
+                    let (p0, p1) = (profile[q - 1], profile[q]);
+                    while crossings.len() < m && bounds[crossings.len()] <= angle(sub(p1, here)) {
+                        let x = meet(p0, sub(p1, p0), here, seen(end.far[crossings.len()])).ok_or_else(folded)?;
+                        let c = if len(sub(x, p0)) <= fine {
+                            run.len() - 1
+                        } else if len(sub(x, p1)) <= fine {
+                            run.len()
+                        } else {
+                            run.push(x);
+                            run.len() - 1
+                        };
+                        crossings.push(c);
+                    }
+                    own.push(run.len());
+                    run.push(p1);
+                }
+                crossings.push(run.len() - 1);
+                if crossings.len() != m + 1 || crossings.windows(2).any(|w| w[1] <= w[0]) {
+                    return Err(folded());
+                }
+                let face_of = |j: usize| crossings[1..m].iter().filter(|&&c| c < j).count();
+                let slid = run
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &p)| s.slide(vec![p], here, end.faces[face_of(j)].1).map(|x| x[0]))
+                    .collect::<Result<Vec<V>, String>>()?;
+                for (g, (&c, &w)) in crossings.iter().zip(&end.far).enumerate() {
+                    let t = along(v, w, slid[c]);
+                    if !inside(t) {
+                        return Err(too_large_or_earlier(s, end.faces[g.min(m - 1)].0));
+                    }
+                    cuts.insert((v, w), t);
+                }
+                profiles[i][k] = slid;
+                marks[i][k] = own;
+                Join::Alone { crossings }
+            }
             [(i, k)] => {
                 let s = &strips[i];
-                let end = s.ends[k];
-                let p = s.slide(s.profile(here, size, kind).0, here, end.normal)?;
-                let (t1, t2) = (along(v, end.along1, p[0]), along(v, end.along2, p[n]));
+                let end = &s.ends[k];
+                let p = s.slide(s.profile(here, size, kind).0, here, end.normal())?;
+                let (t1, t2) = (along(v, end.along1(), p[0]), along(v, end.along2(), p[n]));
                 if inside(t1) && inside(t2) {
-                    cuts.insert((v, end.along1), t1);
-                    cuts.insert((v, end.along2), t2);
+                    cuts.insert((v, end.along1()), t1);
+                    cuts.insert((v, end.along2()), t2);
                     profiles[i][k] = p;
-                    Join::Alone
+                    Join::Alone { crossings: vec![0, n] }
                 } else {
-                    let earlier = meet_earlier(mesh, &directed, s, k, size, kind, tol).ok_or_else(|| too_large(s, end.face))?;
+                    let earlier =
+                        meet_earlier(mesh, &directed, s, k, size, kind, tol).ok_or_else(|| too_large_or_earlier(s, end.face()))?;
                     // the earlier strip's corners this moves or ends on must not be where other selected edges end
                     if earlier.chain[1..].iter().any(|c| corners.contains_key(c)) {
                         return Err(format!(
@@ -350,34 +472,99 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                     Join::Onto(earlier)
                 }
             }
-            [(i, k), (j, l)] => {
-                // the cut is the plane through the corner that halves the angle between the two edges; each strip's profile
-                // slid into it, from the face both run along to the edge left sharp, must be the other's
+            _ if fanned => {
+                return Err(format!(
+                    "The edges at corner {v}: more than three edges meet there, so the edges ending there cannot be rounded \
+                     together."
+                ))
+            }
+            [(i, k), (j, _)] => {
+                // The strips meet where their surfaces cross. At a height off the face both run along, each strip's surface
+                // is a line along its edge, and the two lines meet in a point: the curve runs through those points at the
+                // heights of both strips' corners, so each facet's end stays in its plane. Where the faces meet at the same
+                // angle along both edges the curve lies in the plane halving the angle between them (a mitre); where one strip
+                // stands taller, its end runs on across the other's second face to the edge left sharp.
                 let (si, sj) = (&strips[i], &strips[j]);
-                let common = if si.f1 == sj.f1 || si.f1 == sj.f2 { si.f1 } else { si.f2 };
-                let (third, other) = if common == si.f1 { (si.ends[k].along2, si.f2) } else { (si.ends[k].along1, si.f1) };
-                let m = unit(sub(si.away(k), sj.away(l))).expect("two edges of a corner are not parallel");
-                let pi = turned(&si.slide(si.profile(here, size, kind).0, here, m)?, si.f1 != common);
-                let pj = turned(&sj.slide(sj.profile(here, size, kind).0, here, m)?, sj.f1 != common);
-                let line = unit(sub(pos(third), here)).expect("an edge has length");
-                let off = sub(pi[n], here);
-                let apart = pi.iter().zip(&pj).any(|(p, q)| len(sub(*p, *q)) > tol);
-                if apart || len(sub(off, scale(line, dot(off, line)))) > tol {
+                if si.convex != sj.convex {
                     return Err(format!(
-                        "The edges {} and {} meet at corner {v} at different angles, so their strips do not meet in one line \
-                         there.",
+                        "The edges {} and {} at corner {v}: one sticks out and the other goes in, so they cannot be rounded \
+                         together.",
                         si.name(),
                         sj.name()
                     ));
                 }
-                let t = along(v, third, pi[n]);
+                let common = if si.f1 == sj.f1 || si.f1 == sj.f2 { si.f1 } else { si.f2 };
+                let other = |s: &Strip| if s.f1 == common { s.f2 } else { s.f1 };
+                let third = if common == si.f1 { si.ends[k].along2() } else { si.ends[k].along1() };
+                let from_common = |s: &Strip| turned(&s.profile(here, size, kind).0, s.f1 != common);
+                let (pi, pj) = (from_common(si), from_common(sj));
+                let normal = planar(common)?;
+                let up = scale(normal, dot(sub(pi[n], here), normal).signum());
+                let heights = |p: &[V]| -> Vec<f64> { p.iter().map(|&q| dot(sub(q, here), up)).collect() };
+                let (hi, hj) = (heights(&pi), heights(&pj));
+                // both strips' corners up to the shorter one's top, in order, one of each at the same height (to rounding,
+                // as a mitre's are) taken as one level; and the level each of those corners is at
+                let top = hi[n].min(hj[n]);
+                let mut order: Vec<(f64, usize, usize)> = [&hi, &hj]
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(x, h)| h.iter().enumerate().filter(|&(_, &c)| c <= top + fine).map(move |(q, &c)| (c, x, q)))
+                    .collect();
+                order.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut levels: Vec<f64> = Vec::new();
+                let mut level_of = [vec![0; n + 1], vec![0; n + 1]];
+                let mut taken = [false; 2];
+                for (c, x, q) in order {
+                    if taken[x] || levels.last().is_none_or(|&l| c - l > fine) {
+                        levels.push(c);
+                        taken = [false; 2];
+                    }
+                    taken[x] = true;
+                    level_of[x][q] = levels.len() - 1;
+                }
+                // the point of a profile at height c
+                let at_height = |p: &[V], h: &[f64], c: f64| {
+                    let q = (0..n).find(|&q| c <= h[q + 1]).unwrap_or(n - 1);
+                    add(p[q], scale(sub(p[q + 1], p[q]), ((c - h[q]) / (h[q + 1] - h[q])).clamp(0.0, 1.0)))
+                };
+                // Edges that run straight on through the corner (a face split by a line that ends there) have one strip
+                // between them, whose lines never cross: it is cut in the plane through the edge left sharp square to the
+                // face that edge lies on, so the strip's end lands on that edge.
+                let square = cross(unit(sub(pos(third), here)).expect("an edge has length"), planar(other(si))?);
+                let mut points = Vec::with_capacity(levels.len());
+                for &c in &levels {
+                    let (p, q) = (at_height(&pi, &hi, c), at_height(&pj, &hj, c));
+                    points.push(match meet(p, si.e, q, sj.e) {
+                        Some(x) => x,
+                        None => si.slide(vec![p], here, square)?[0],
+                    });
+                }
+                let curve = points.len();
+                // the taller strip's corners above the other's top, slid along it onto the other's second face
+                let tall = usize::from(hj[n] > hi[n] + fine);
+                let (ts, tp, th, short) = if tall == 0 { (si, &pi, &hi, sj) } else { (sj, &pj, &hj, si) };
+                let rest: Vec<V> = tp.iter().zip(th).filter(|&(_, &c)| c > top + fine).map(|(&p, _)| p).collect();
+                let short_face = other(short);
+                let above = rest.len();
+                if above > 0 {
+                    points.extend(ts.slide(rest, here, planar(short_face)?)?);
+                }
+                let t = along(v, third, points[points.len() - 1]);
                 if !inside(t) {
-                    return Err(too_large(si, other));
+                    return Err(too_large(si, other(si)));
                 }
                 cuts.insert((v, third), t);
-                profiles[i][k] = turned(&pi, si.f1 != common);
-                profiles[j][l] = turned(&pi, sj.f1 != common);
-                Join::Mitre { common }
+                // each strip's end from its first face to its second, and where its own corners are on it
+                for (x, &(s, e)) in at.iter().enumerate() {
+                    let h = if x == 0 { &hi } else { &hj };
+                    let own: Vec<usize> =
+                        (0..=n).map(|q| if h[q] > top + fine { curve + q + above - (n + 1) } else { level_of[x][q] }).collect();
+                    let run = if x == tall { &points[..] } else { &points[..curve] };
+                    let back = strips[s].f1 != common;
+                    profiles[s][e] = turned(run, back);
+                    marks[s][e] = if back { own.iter().rev().map(|&q| run.len() - 1 - q).collect() } else { own };
+                }
+                Join::Meet { common, points, curve, tall, short_face, third }
             }
             _ => {
                 if at.iter().any(|&(s, _)| strips[s].convex != strips[at[0].0].convex) {
@@ -425,8 +612,8 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
         joins.push(join);
     }
     // a strip runs forward from one end to the other all across
-    for (s, [pa, pb]) in strips.iter().zip(&profiles) {
-        if pa.iter().zip(pb).any(|(p, q)| dot(sub(*q, *p), s.e) <= tol) {
+    for ((s, [pa, pb]), [ma, mb]) in strips.iter().zip(&profiles).zip(&marks) {
+        if ma.iter().zip(mb).any(|(&x, &y)| dot(sub(pb[y], pa[x]), s.e) <= tol) {
             return Err(format!("The {what} is too large: the cuts at the two ends of the edge {} would cross.", s.name()));
         }
     }
@@ -453,29 +640,35 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                 let (i, k) = at[0];
                 ids[i][k] = turned(chain, strips[i].f1 != common);
             }
-            Join::Alone => {
-                // the corner becomes the profile's first point; the first face keeps it, the second ends at the last
-                // point, and the face across runs the profile from its second face back to its first
+            Join::Alone { ref crossings } => {
+                // the corner becomes the run's first point; the first face keeps it, the second ends at the last point,
+                // and each face across runs its part of the run, from the edge on its second face's side back to its first
                 let (i, k) = at[0];
                 let s = &strips[i];
                 let p = &profiles[i][k];
                 out.positions[v as usize] = p[0];
                 let run: Vec<u32> = std::iter::once(v).chain(p[1..].iter().map(|&q| out.add_vertex(q))).collect();
-                swap.insert((s.f2, v), vec![run[n]]);
-                swap.insert((s.ends[k].face, v), turned(&run, k == 0));
+                swap.insert((s.f2, v), vec![run[run.len() - 1]]);
+                for (c, &(g, _)) in crossings.windows(2).zip(&s.ends[k].faces) {
+                    swap.insert((g, v), turned(&run[c[0]..=c[1]], k == 0));
+                }
                 ids[i][k] = run;
             }
-            Join::Mitre { common } => {
-                // from the face both strips run along to the edge left sharp: the corner moves to that edge's end of the
-                // mitre, so the faces either side of that edge keep it; the face both run along takes the other end
-                let (i, k) = at[0];
-                let p = turned(&profiles[i][k], strips[i].f1 != common);
-                let mut run: Vec<u32> = p[..n].iter().map(|&q| out.add_vertex(q)).collect();
-                out.positions[v as usize] = p[n];
-                run.push(v);
-                swap.insert((common, v), vec![run[0]]);
-                for &(j, l) in at {
-                    ids[j][l] = turned(&run, strips[j].f1 != common);
+            Join::Meet { common, ref points, curve, tall, short_face, third } => {
+                // the corner moves to the last point, where the edge left sharp now ends, so the faces either side of that
+                // edge keep it; the face both run along takes the first, and the shorter strip's second face the run from
+                // where that strip's side ends round the taller one's end to the corner
+                let last = points.len() - 1;
+                let mut line: Vec<u32> = points[..last].iter().map(|&q| out.add_vertex(q)).collect();
+                out.positions[v as usize] = points[last];
+                line.push(v);
+                swap.insert((common, v), vec![line[0]]);
+                if line.len() > curve {
+                    swap.insert((short_face, v), turned(&line[curve - 1..], running(mesh, short_face, third, v).is_some()));
+                }
+                for (x, &(j, l)) in at.iter().enumerate() {
+                    let run = if x == tall { &line[..] } else { &line[..curve] };
+                    ids[j][l] = turned(run, strips[j].f1 != common);
                 }
             }
             Join::Three { points, centre } => {
@@ -512,22 +705,28 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     // an edge running on from a rounded one, cut back to where the strip begins, is the same edge: (old ends, new ends)
     let mut cut_back: BTreeSet<([u32; 2], [u32; 2])> = BTreeSet::new();
     for f in touched {
-        let ring = &mesh.faces[f];
         let end = |v: u32, last: bool| match swap.get(&(f, v)) {
             Some(run) if last => run.last().copied(),
             Some(run) => run.first().copied(),
             None => Some(v),
         };
-        for i in 0..ring.len() {
-            let (x, y) = (ring[i], ring[(i + 1) % ring.len()]);
-            if let (Some(a), Some(b)) = (end(x, true), end(y, false)) {
-                // once for both faces along it
-                if [a, b] != [x, y] && !edges.contains(&[x.min(y), x.max(y)]) {
-                    cut_back.insert(if x < y { ([x, y], [a, b]) } else { ([y, x], [b, a]) });
+        for ring in loops(mesh, f) {
+            for i in 0..ring.len() {
+                let (x, y) = (ring[i], ring[(i + 1) % ring.len()]);
+                if let (Some(a), Some(b)) = (end(x, true), end(y, false)) {
+                    // once for both faces along it
+                    if [a, b] != [x, y] && !edges.contains(&[x.min(y), x.max(y)]) {
+                        cut_back.insert(if x < y { ([x, y], [a, b]) } else { ([y, x], [b, a]) });
+                    }
                 }
             }
         }
-        out.faces[f] = ring.iter().flat_map(|&v| swap.get(&(f, v)).cloned().unwrap_or_else(|| vec![v])).collect();
+        let swapped =
+            |ring: &[u32]| -> Vec<u32> { ring.iter().flat_map(|&v| swap.get(&(f, v)).cloned().unwrap_or_else(|| vec![v])).collect() };
+        out.faces[f] = swapped(&mesh.faces[f]);
+        if !mesh.holes_of(f).is_empty() {
+            out.set_holes(f, mesh.holes_of(f).iter().map(|h| swapped(h)).collect());
+        }
     }
     for ([x, y], [a, b]) in cut_back {
         out.set_edge_layer(a, b, out.edge_layer(x, y));
@@ -540,12 +739,16 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     let fillet = matches!(kind, Round::Fillet { .. });
     // a fillet is smooth across its strips and over its corner patches
     let mut soft: BTreeSet<[u32; 2]> = BTreeSet::new();
-    for (s, [ra, rb]) in strips.iter().zip(&ids) {
+    for ((s, [ra, rb]), [ma, mb]) in strips.iter().zip(&ids).zip(&marks) {
+        // each facet from one end to the other, with the corners of the curves its ends run along
         for k in 0..n {
-            push_like(&mut out, vec![rb[k], ra[k], ra[k + 1], rb[k + 1]], s.f1);
+            let mut ring = vec![rb[mb[k]]];
+            ring.extend(&ra[ma[k]..=ma[k + 1]]);
+            ring.extend(rb[mb[k] + 1..=mb[k + 1]].iter().rev());
+            push_like(&mut out, ring, s.f1);
         }
         if fillet {
-            soft.extend((0..=n).map(|k| [ra[k].min(rb[k]), ra[k].max(rb[k])]));
+            soft.extend(ma.iter().zip(mb).map(|(&x, &y)| [ra[x].min(rb[y]), ra[x].max(rb[y])]));
         }
     }
     for (faces, i) in patches {
@@ -558,12 +761,19 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     }
     let old: HashSet<[u32; 2]> = out.seams.iter().map(|&[a, b]| [a.min(b), a.max(b)]).collect();
     out.seams.extend(soft.into_iter().filter(|e| !old.contains(e)));
+    // the cuts must stay clear of the openings in the faces they change: each opening inside the face's outline still
+    let clear = mesh.tolerance();
+    let tangled = |m: &Mesh, f: usize| crate::inspect::tangled(m, f, clear).is_some();
+    if let Some(f) = (0..mesh.faces.len()).find(|&f| !mesh.holes_of(f).is_empty() && tangled(&out, f) && !tangled(mesh, f)) {
+        return Err(format!("The {what} is too large: the cut runs into an opening in face {f}."));
+    }
     Ok(out)
 }
 
 /// The corner where three fillet strips end, closed by the part of the ball of `radius` about `centre` they all end on: rows
 /// of triangles from the point on the third face to the first strip's end arc, as many segments a side as the strips,
-/// every point on the ball. Wound one way round; the caller turns it to match the strips.
+/// every point on the ball, their diagonals then turned where two fold in (see [`bulge`]). Wound one way round; the caller
+/// turns it to match the strips.
 fn ball(out: &mut Mesh, strips: &[Strip], ids: &[[Vec<u32>; 2]], at: &[(usize, usize)], centre: V, radius: f64, n: usize) -> Vec<Vec<u32>> {
     let (i, k) = at[0];
     let (x, y) = (strips[i].f1, strips[i].f2);
@@ -593,13 +803,61 @@ fn ball(out: &mut Mesh, strips: &[Strip], ids: &[[Vec<u32>; 2]], at: &[(usize, u
     for r in 0..n {
         let (up, down) = (&rows[r], &rows[r + 1]);
         for j in 0..=r {
-            faces.push(vec![up[j], down[j], down[j + 1]]);
+            faces.push([up[j], down[j], down[j + 1]]);
         }
         for j in 0..r {
-            faces.push(vec![up[j], down[j + 1], up[j + 1]]);
+            faces.push([up[j], down[j + 1], up[j + 1]]);
         }
     }
-    faces
+    bulge(out, &mut faces, centre, radius * 1e-12);
+    faces.into_iter().map(Vec::from).collect()
+}
+
+/// Turns the diagonal between each two triangles that fold in (the far corner of one lies outside the other's plane, away
+/// from the ball's `centre`, by more than `tol`) until none do: Lawson's flips, which on a ball end with the hull of the
+/// points, so the patch bulges out all over. At a square corner the rows already do.
+fn bulge(out: &Mesh, faces: &mut [[u32; 3]], centre: V, tol: f64) {
+    let pos = |v: u32| out.positions[v as usize];
+    let outside = |[a, b, c]: [u32; 3], d: u32| {
+        let n = cross(sub(pos(b), pos(a)), sub(pos(c), pos(a)));
+        let n = scale(n, dot(sub(pos(a), centre), n).signum() / len(n));
+        dot(sub(pos(d), pos(a)), n) > tol
+    };
+    // each directed edge, and the triangle that runs it
+    let mut runs: HashMap<(u32, u32), usize> = HashMap::new();
+    let note = |runs: &mut HashMap<(u32, u32), usize>, t: usize, f: [u32; 3], add: bool| {
+        for k in 0..3 {
+            if add {
+                runs.insert((f[k], f[(k + 1) % 3]), t);
+            } else {
+                runs.remove(&(f[k], f[(k + 1) % 3]));
+            }
+        }
+    };
+    for (t, &f) in faces.iter().enumerate() {
+        note(&mut runs, t, f, true);
+    }
+    let mut flipped = true;
+    while flipped {
+        flipped = false;
+        for t in 0..faces.len() {
+            for k in 0..3 {
+                let [a, b, c] = [faces[t][k], faces[t][(k + 1) % 3], faces[t][(k + 2) % 3]];
+                let Some(&u) = runs.get(&(b, a)) else { continue };
+                let d = faces[u].into_iter().find(|&x| x != a && x != b).expect("a triangle has three corners");
+                if !outside([a, b, c], d) {
+                    continue;
+                }
+                // the quad a, d, b, c split along d-c instead of a-b
+                note(&mut runs, t, faces[t], false);
+                note(&mut runs, u, faces[u], false);
+                (faces[t], faces[u]) = ([a, d, c], [d, b, c]);
+                note(&mut runs, t, faces[t], true);
+                note(&mut runs, u, faces[u], true);
+                flipped = true;
+            }
+        }
+    }
 }
 
 /// A strip rounded before that a new strip's end meets in a mitre (see [`meet_earlier`]).
@@ -632,15 +890,15 @@ fn meet_earlier(
 ) -> Option<Earlier> {
     let pos = |v: u32| mesh.positions[v as usize];
     let w = [s.a, s.b][k];
-    let end = s.ends[k];
+    let end = &s.ends[k];
     let (profile, _) = s.profile(pos(w), size, kind);
     let n = profile.len() - 1;
     // either of this strip's faces may be the one the earlier strip runs along (its first line is the edge between that face
     // and the face across), the other the one it ended on
-    for (common, ended_on, first) in [(s.f1, s.f2, end.along1), (s.f2, s.f1, end.along2)] {
+    for (common, ended_on, first) in [(s.f1, s.f2, end.along1()), (s.f2, s.f1, end.along2())] {
         let d1 = unit(sub(pos(first), pos(w)))?;
         let (mut chain, mut far) = (vec![w], vec![first]);
-        let mut facet = end.face;
+        let mut facet = end.face();
         for j in 0..n {
             let ring = &mesh.faces[facet];
             if ring.len() != 4 {
@@ -958,28 +1216,292 @@ mod tests {
         open.faces.retain(|r| !r.iter().all(|&v| (open.positions[v as usize][2] - 1.0).abs() < 1e-9));
         let rim = [vertex_at(&open, [0.0, 0.0, 1.0]), vertex_at(&open, [1.0, 0.0, 1.0])];
         assert!(round_edges(&open, &[rim], 0.1, Round::Chamfer).unwrap_err().contains("not between two faces"));
-        // a corner where four edges meet (a pyramid's apex)
-        let pyramid = {
-            let mut p = Mesh::new();
-            for q in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 1.0]] {
-                p.add_vertex(q);
+        // a face bent out of its plane
+        let mut bent = cube();
+        let p = vertex_at(&bent, [1.0, 1.0, 1.0]);
+        bent.positions[p as usize][2] = 1.1;
+        assert!(round_edges(&bent, &[e], 0.1, Round::Chamfer).unwrap_err().contains("not flat"));
+    }
+
+    /// A square pyramid on the unit square, its apex 1 over the middle: four edges meet at the apex.
+    fn pyramid() -> Mesh {
+        let mut p = Mesh::new();
+        for q in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 1.0]] {
+            p.add_vertex(q);
+        }
+        p.add_face(vec![0, 3, 2, 1]);
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+            p.add_face(vec![a, b, 4]);
+        }
+        p
+    }
+
+    /// The unit block with its top raised to z = 1 + s min(x, y): two faces meeting along a line from (0, 0, 1) to
+    /// (1, 1, 1 + s), a ridge for s above nought, a valley below, and one plane split by a line at nought.
+    fn ridge_block(s: f64) -> Mesh {
+        let faces: [&[V]; 7] = [
+            &[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            &[[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0 + s], [1.0, 0.0, 1.0]],
+            &[[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0 + s]],
+            &[[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
+            &[[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0 + s]],
+            &[[0.0, 0.0, 1.0], [1.0, 1.0, 1.0 + s], [0.0, 1.0, 1.0]],
+        ];
+        let mut m = Mesh::new();
+        for ring in faces {
+            let ids =
+                ring.iter().map(|&p| m.positions.iter().position(|&q| q == p).map_or_else(|| m.add_vertex(p), |i| i as u32)).collect();
+            m.add_face(ids);
+        }
+        m
+    }
+
+    /// The first moment about y = 0 of the polygon `p` (counter-clockwise, in the plane): the integral over it of y.
+    fn moment_about_x_axis(p: &[[f64; 2]]) -> f64 {
+        (0..p.len())
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                (a[0] * b[1] - b[0] * a[1]) * (a[1] + b[1]) / 6.0
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_strip_ends_on_the_faces_round_a_corner_where_more_than_three_edges_meet() {
+        // The upright edge at the origin of a block whose top is z = 1 + s min(x, y): at its top four edges meet, and its
+        // strip ends on both top faces, crossing the line between them, which is cut back to where it crosses. What comes
+        // off is the integral over the strip's section of the height over it: its area, and s times the integral of
+        // min(x, y), twice the first moment about y = 0 of the section's half under the diagonal.
+        for s in [0.0, 0.5, -0.5] {
+            let mut m = ridge_block(s);
+            // the line between the top faces has a colour, a layer and the Hide flag of its own, which its piece left keeps
+            let line = [vertex_at(&m, [0.0, 0.0, 1.0]), vertex_at(&m, [1.0, 1.0, 1.0 + s])];
+            let red = Some([200, 30, 30]);
+            m.set_edge_color(line[0], line[1], red);
+            m.set_edge_layer(line[0], line[1], 1);
+            m.set_edge_hidden(line[0], line[1], true);
+            let up = [vertex_at(&m, [0.0; 3]), vertex_at(&m, [0.0, 0.0, 1.0])];
+            let d = 0.2;
+            let c = round_edges(&m, &[up], d, Round::Chamfer).unwrap();
+            assert_solid(&c);
+            let piece = [vertex_at(&c, [d / 2.0, d / 2.0, 1.0 + s * d / 2.0]), line[1]];
+            assert_eq!(
+                (c.edge_color(piece[0], piece[1]), c.edge_layer(piece[0], piece[1]), c.edge_hide_flag(piece[0], piece[1])),
+                (red, 1, true)
+            );
+            let off = d * d / 2.0 + s * 2.0 * moment_about_x_axis(&[[0.0, 0.0], [d, 0.0], [d / 2.0, d / 2.0]]);
+            assert!((off - (d * d / 2.0 + s * d * d * d / 12.0)).abs() < 1e-15);
+            assert!((volume(&m) - volume(&c) - off).abs() < 1e-12, "{} {off}", volume(&m) - volume(&c));
+            assert!(c.positions.iter().all(|&p| p != [0.0, 0.0, 1.0]), "the corner is gone");
+            // A fillet: its section runs from the corner to the arc about (r, r) from (r, 0) to (0, r), which crosses the
+            // diagonal at a point of it (4 segments) or in the middle of a chord (5): a corner of the run on the line
+            // between the top faces, a profile point or a new one.
+            let r = 0.2;
+            for n in [4, 5] {
+                let f = round_edges(&m, &[up], r, Round::Fillet { segments: n }).unwrap();
+                assert_solid(&f);
+                let arc: Vec<[f64; 2]> =
+                    (0..=n).map(|k| PI / 2.0 * k as f64 / n as f64).map(|t| [r - r * t.sin(), r - r * t.cos()]).collect();
+                let mut half = vec![[0.0, 0.0]];
+                half.extend(arc.iter().take(n / 2 + 1));
+                if n % 2 == 1 {
+                    let (p, q) = (arc[n / 2], arc[n / 2 + 1]);
+                    half.push([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0]);
+                }
+                let (area, _) = fillet_section(r, n);
+                let off = area + s * 2.0 * moment_about_x_axis(&half);
+                assert!((volume(&m) - volume(&f) - off).abs() < 1e-12, "{} {off}", volume(&m) - volume(&f));
+                let x = half[half.len() - 1][0];
+                vertex_at(&f, [x, x, 1.0 + s * x]);
             }
-            p.add_face(vec![0, 3, 2, 1]);
-            for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
-                p.add_face(vec![a, b, 4]);
+        }
+    }
+
+    /// The volume of the points p with n . p <= c for every (n, c) of `planes`, a bounded convex solid: the hull of the
+    /// points where three of the planes meet that lie on the inner side of every plane.
+    fn kept_volume(planes: &[(V, f64)]) -> f64 {
+        let mut points: Vec<V> = Vec::new();
+        for (a, &(na, ca)) in planes.iter().enumerate() {
+            for (b, &(nb, cb)) in planes.iter().enumerate().skip(a + 1) {
+                for &(nc, cc) in &planes[b + 1..] {
+                    let det = dot(na, cross(nb, nc));
+                    if det.abs() < 1e-12 {
+                        continue;
+                    }
+                    let p = scale(add(add(scale(cross(nb, nc), ca), scale(cross(nc, na), cb)), scale(cross(na, nb), cc)), 1.0 / det);
+                    if planes.iter().all(|&(n, c)| dot(n, p) <= c + 1e-12) && points.iter().all(|&q| len(sub(p, q)) > 1e-9) {
+                        points.push(p);
+                    }
+                }
             }
-            p
+        }
+        let mid = scale(points.iter().fold([0.0; 3], |s, &p| add(s, p)), 1.0 / points.len() as f64);
+        hull_cone(&points.iter().map(|&p| sub(p, mid)).collect::<Vec<V>>())
+    }
+
+    #[test]
+    fn an_edge_up_to_a_pyramid_apex_ends_on_the_faces_beyond_it() {
+        // Four edges meet at the apex: the strip of the edge from (0, 0, 0) up to it ends on the two faces across, crossing
+        // the edge between them. The pyramid is convex, so what is left is the points inside all its faces and on the
+        // inner side of every facet of the strip (each through two points of the profile, along the edge): worked out from
+        // those planes alone.
+        let m = pyramid();
+        let apex = [0.5, 0.5, 1.0];
+        let e = unit(apex).unwrap();
+        let mut planes: Vec<(V, f64)> = m
+            .faces
+            .iter()
+            .map(|ring| {
+                let (n, p) = face_plane(&m, ring).unwrap();
+                (n, dot(n, p))
+            })
+            .collect();
+        // across each face along the edge, square to it, toward the face's other base corner
+        let across = |q: V| unit(sub(q, scale(e, dot(q, e)))).unwrap();
+        let (u1, u2) = (across([1.0, 0.0, 0.0]), across([0.0, 1.0, 0.0]));
+        let phi = dot(u1, u2).acos();
+        // the profile's planes through the origin along the edge, facing away from the strip's inside
+        let facets = |profile: &[V]| -> Vec<(V, f64)> {
+            profile
+                .windows(2)
+                .map(|w| {
+                    let n = unit(cross(sub(w[1], w[0]), e)).unwrap();
+                    let n = if dot(n, w[0]) < 0.0 { scale(n, -1.0) } else { n };
+                    // the side the corner is on goes
+                    let n = scale(n, -1.0);
+                    (n, dot(n, w[0]))
+                })
+                .collect()
         };
-        let err = round_edges(&pyramid, &[[0, 4]], 0.05, Round::Chamfer).unwrap_err();
-        assert!(err.contains("more than three edges"), "{err}");
-        // a face with a hole is left alone
-        let mut holed = cube();
-        let top = holed.faces.iter().position(|r| r.iter().all(|&v| (holed.positions[v as usize][2] - 1.0).abs() < 1e-9)).unwrap();
-        let inner: Vec<u32> =
-            [[0.4, 0.4, 1.0], [0.4, 0.6, 1.0], [0.6, 0.6, 1.0], [0.6, 0.4, 1.0]].iter().map(|&p| holed.add_vertex(p)).collect();
-        holed.set_holes(top, vec![inner]);
-        let rim = [vertex_at(&holed, [0.0, 0.0, 1.0]), vertex_at(&holed, [1.0, 0.0, 1.0])];
-        assert!(round_edges(&holed, &[rim], 0.1, Round::Chamfer).unwrap_err().contains("opening"));
+        let d = 0.05;
+        let c = round_edges(&m, &[[0, 4]], d, Round::Chamfer).unwrap();
+        assert_solid(&c);
+        let mut kept = planes.clone();
+        kept.extend(facets(&[scale(u1, d), scale(u2, d)]));
+        assert!((volume(&c) - kept_volume(&kept)).abs() < 1e-12, "{} {}", volume(&c), kept_volume(&kept));
+        assert!((kept_volume(&planes) - 1.0 / 3.0).abs() < 1e-12);
+        // the edges at the apex are cut back, the apex gone
+        assert!(c.positions.iter().all(|&p| len(sub(p, apex)) > 1e-9), "the apex is gone");
+        let (r, n) = (0.05, 6);
+        let f = round_edges(&m, &[[0, 4]], r, Round::Fillet { segments: n }).unwrap();
+        assert_solid(&f);
+        let tangent = r / (phi / 2.0).tan();
+        let centre = scale(unit(add(u1, u2)).unwrap(), r / (phi / 2.0).sin());
+        let (w1, w2) = (sub(scale(u1, tangent), centre), sub(scale(u2, tangent), centre));
+        let arc: Vec<V> = (0..=n).map(|k| add(centre, arc_point(w1, w2, PI - phi, k as f64 / n as f64))).collect();
+        planes.extend(facets(&arc));
+        assert!((volume(&f) - kept_volume(&planes)).abs() < 1e-12, "{} {}", volume(&f), kept_volume(&planes));
+    }
+
+    #[test]
+    fn a_chamfer_on_the_third_edge_after_two_mitred_one_at_a_time_ends_in_a_point() {
+        // A block's corner with two of its edges chamfered one at a time, mitred; the third edge now ends where four edges
+        // meet (itself, the mitre and a side of each strip), and its strip ends on both strips, crossing the mitre: the
+        // three cut planes meet in a point. What comes off is the three cut prisms (d^2/2 each) less what each two share
+        // (d^3/3) and with what all three share (d^3/4) put back: 3 d^2/2 - 3 d^3/4, d^3/12 less than three picked together.
+        let m = cube();
+        let v = vertex_at(&m, [1.0, 1.0, 1.0]);
+        let d = 0.2;
+        let first = round_edges(&m, &[[vertex_at(&m, [1.0, 1.0, 0.0]), v]], d, Round::Chamfer).unwrap();
+        let next = [vertex_at(&first, [0.0, 1.0, 1.0]), vertex_at(&first, [1.0 - d, 1.0, 1.0])];
+        let second = round_edges(&first, &[next], d, Round::Chamfer).unwrap();
+        let third = [vertex_at(&second, [1.0, 0.0, 1.0]), vertex_at(&second, [1.0, 1.0 - d, 1.0])];
+        let c = round_edges(&second, &[third], d, Round::Chamfer).unwrap();
+        assert_solid(&c);
+        let off = 3.0 * d * d / 2.0 - 3.0 * d * d * d / 4.0;
+        assert!((1.0 - volume(&c) - off).abs() < 1e-12, "{} {off}", 1.0 - volume(&c));
+        vertex_at(&c, [1.0 - d / 2.0; 3]);
+        // A fillet's strips are many facets, of which only the last two reach that corner: the third strip's end would
+        // run past them, so it is refused, saying to round the three together.
+        let (r, kind) = (0.3, Round::Fillet { segments: 4 });
+        let first = round_edges(&m, &[[vertex_at(&m, [1.0, 1.0, 0.0]), v]], r, kind).unwrap();
+        let next = [vertex_at(&first, [0.0, 1.0, 1.0]), vertex_at(&first, [1.0 - r, 1.0, 1.0])];
+        let second = round_edges(&first, &[next], r, kind).unwrap();
+        let third = [vertex_at(&second, [1.0, 0.0, 1.0]), vertex_at(&second, [1.0, 1.0 - r, 1.0])];
+        let err = round_edges(&second, &[third], r, kind).unwrap_err();
+        assert!(err.contains("round the edges that meet there together"), "{err}");
+    }
+
+    /// The unit cube with a square hole `s` wide through its middle, top to bottom: the top and bottom faces each have an
+    /// opening.
+    fn holed_cube(s: f64) -> Mesh {
+        let (a, b) = (0.5 - s / 2.0, 0.5 + s / 2.0);
+        let faces: [(&[V], &[V]); 10] = [
+            (&[[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]], &[[a, a, 1.0], [a, b, 1.0], [b, b, 1.0], [b, a, 1.0]]),
+            (&[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0]], &[[a, a, 0.0], [b, a, 0.0], [b, b, 0.0], [a, b, 0.0]]),
+            (&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]], &[]),
+            (&[[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]], &[]),
+            (&[[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0]], &[]),
+            (&[[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]], &[]),
+            (&[[a, a, 0.0], [a, b, 0.0], [a, b, 1.0], [a, a, 1.0]], &[]),
+            (&[[b, b, 0.0], [b, a, 0.0], [b, a, 1.0], [b, b, 1.0]], &[]),
+            (&[[b, a, 0.0], [a, a, 0.0], [a, a, 1.0], [b, a, 1.0]], &[]),
+            (&[[a, b, 0.0], [b, b, 0.0], [b, b, 1.0], [a, b, 1.0]], &[]),
+        ];
+        let mut m = Mesh::new();
+        let ring = |m: &mut Mesh, ps: &[V]| -> Vec<u32> {
+            ps.iter().map(|&p| m.positions.iter().position(|&q| q == p).map_or_else(|| m.add_vertex(p), |i| i as u32)).collect()
+        };
+        for (f, (outline, opening)) in faces.into_iter().enumerate() {
+            let outline = ring(&mut m, outline);
+            m.add_face(outline);
+            if !opening.is_empty() {
+                let opening = ring(&mut m, opening);
+                m.set_holes(f, vec![opening]);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn faces_with_openings_are_rounded_clear_of_them_and_the_rims_of_openings_too() {
+        // a solid with a hole through it, one loop round each: V - E + F = 0
+        let assert_holed_solid = |m: &Mesh| {
+            let r = inspect(m, 1e-9);
+            assert!(r.issues.is_empty(), "{}", r.summary());
+            assert_eq!(HalfEdgeMesh::from_mesh(m).unwrap().euler_characteristic(), 0);
+        };
+        let s = 0.2;
+        let m = holed_cube(s);
+        assert_holed_solid(&m);
+        assert!((volume(&m) - (1.0 - s * s)).abs() < 1e-12, "{}", volume(&m));
+        // an outer edge of the top: the cut stays clear of the opening, which is left as it was
+        let e = [vertex_at(&m, [0.0, 0.0, 1.0]), vertex_at(&m, [1.0, 0.0, 1.0])];
+        let d = 0.2;
+        let c = round_edges(&m, &[e], d, Round::Chamfer).unwrap();
+        assert_holed_solid(&c);
+        assert!((volume(&m) - volume(&c) - d * d / 2.0).abs() < 1e-12, "{}", volume(&c));
+        let top = c.faces.iter().position(|r| r.iter().all(|&v| c.positions[v as usize][2] == 1.0)).expect("the top");
+        assert_eq!(c.holes_of(top), m.holes_of(top));
+        // The four edges round the opening's rim at the top, mitred at its corners, make a frame round it. A point of a
+        // strip's section x out from the wall under it runs round a square s + 2x wide, so 4 (s area + 2 moment) comes off:
+        // 2 s d^2 + 4 d^3/3 for a chamfer.
+        let (a, b) = (0.5 - s / 2.0, 0.5 + s / 2.0);
+        let rim = [[a, a, 1.0], [b, a, 1.0], [b, b, 1.0], [a, b, 1.0]];
+        let edges: Vec<[u32; 2]> = (0..4).map(|k| [vertex_at(&m, rim[k]), vertex_at(&m, rim[(k + 1) % 4])]).collect();
+        let c = round_edges(&m, &edges, d, Round::Chamfer).unwrap();
+        assert_holed_solid(&c);
+        let off = 2.0 * s * d * d + 4.0 * d * d * d / 3.0;
+        assert!((volume(&m) - volume(&c) - off).abs() < 1e-12, "{} {off}", volume(&m) - volume(&c));
+        // the opening in the top is now the frame's outer edge, s + 2d wide
+        let top = c.faces.iter().position(|r| r.iter().all(|&v| c.positions[v as usize][2] == 1.0)).expect("the top");
+        let mut corners: Vec<V> = c.holes_of(top)[0].iter().map(|&v| c.positions[v as usize]).collect();
+        corners.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        let (a2, b2) = (a - d, b + d);
+        let want = [[a2, a2, 1.0], [a2, b2, 1.0], [b2, a2, 1.0], [b2, b2, 1.0]];
+        assert!(corners.iter().zip(&want).all(|(p, q)| len(sub(*p, *q)) < 1e-12), "{corners:?}");
+        let (r, n) = (0.15, 8);
+        let f = round_edges(&m, &edges, r, Round::Fillet { segments: n }).unwrap();
+        assert_holed_solid(&f);
+        let (area, moment) = fillet_section(r, n);
+        let off = 4.0 * (s * area + 2.0 * moment);
+        assert!((volume(&m) - volume(&f) - off).abs() < 1e-12, "{} {off}", volume(&m) - volume(&f));
+        // a cut that would run into the opening is refused by name
+        for (size, kind) in [(0.45, Round::Chamfer), (0.45, Round::Fillet { segments: 6 })] {
+            let err = round_edges(&m, &[e], size, kind).unwrap_err();
+            assert!(err.contains("too large: the cut runs into an opening"), "{err}");
+        }
     }
 
     #[test]
@@ -1069,6 +1591,166 @@ mod tests {
         assert_solid(&f);
         // smooth across the strips, into the patch and all over it
         assert_eq!(f.seams.len(), 3 * (n + 1) + 3 * n * (n + 1) / 2);
+    }
+
+    /// Of each two triangles of `patch` that share an edge, how far the far corner of one lies outside the plane of the
+    /// other, away from the ball's `centre`: the deepest. Nought when the patch is convex, a piece of its points' hull.
+    fn deepest_dent(m: &Mesh, patch: &[&Vec<u32>], centre: V) -> f64 {
+        let p = |v: u32| m.positions[v as usize];
+        let mut deepest = 0.0f64;
+        for t in patch {
+            let n = unit(cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0])))).expect("a triangle with area");
+            let n = if dot(sub(centre, p(t[0])), n) > 0.0 { scale(n, -1.0) } else { n };
+            for u in patch.iter().filter(|u| u.iter().filter(|v| t.contains(v)).count() == 2) {
+                let far = *u.iter().find(|v| !t.contains(v)).expect("one corner not shared");
+                deepest = deepest.max(dot(sub(p(far), p(t[0])), n));
+            }
+        }
+        deepest
+    }
+
+    /// A regular hexagonal prism, its corners 1 from the axis, 2 tall.
+    fn hex_prism() -> Mesh {
+        let hex: Vec<V> = (0..6).map(|k| [(PI / 3.0 * k as f64).cos(), (PI / 3.0 * k as f64).sin(), 0.0]).collect();
+        prism(&hex, 2.0)
+    }
+
+    /// The centre of the ball of radius `r` inside the solid `m` touching the three faces round its corner `v`.
+    fn ball_centre(m: &Mesh, v: u32, r: f64) -> V {
+        let planes: Vec<(V, f64)> = m
+            .faces
+            .iter()
+            .filter(|ring| ring.contains(&v))
+            .map(|ring| {
+                let (n, p) = face_plane(m, ring).expect("a face with area");
+                (n, dot(n, p) - r)
+            })
+            .collect();
+        let [(n1, d1), (n2, d2), (n3, d3)] = planes[..] else { panic!("three faces round the corner") };
+        let sum = add(add(scale(cross(n2, n3), d1), scale(cross(n3, n1), d2)), scale(cross(n1, n2), d3));
+        scale(sum, 1.0 / dot(n1, cross(n2, n3)))
+    }
+
+    #[test]
+    fn the_ball_patch_at_corners_that_are_not_square_bulges_out_with_no_dents() {
+        // a block leaned over two ways: no corner of it is square
+        let mut m = cube();
+        for p in &mut m.positions {
+            (p[0], p[1]) = (p[0] + 0.5 * p[2], p[1] + 0.3 * p[2]);
+        }
+        let r = 0.3;
+        for v in 0..8 {
+            let edges: Vec<[u32; 2]> = m.edges().into_iter().filter(|&(a, b)| a == v || b == v).map(|(a, b)| [a, b]).collect();
+            let centre = ball_centre(&m, v, r);
+            for n in [3, 6, 12] {
+                let f = round_edges(&m, &edges, r, Round::Fillet { segments: n }).unwrap();
+                assert_solid(&f);
+                let patch: Vec<&Vec<u32>> = f.faces.iter().filter(|t| t.len() == 3).collect();
+                assert_eq!(patch.len(), n * n);
+                assert!(patch.iter().all(|t| t.iter().all(|&v| (len(sub(f.positions[v as usize], centre)) - r).abs() < 1e-12)));
+                let dent = deepest_dent(&f, &patch, centre);
+                assert!(dent < 1e-12, "a dent {dent} deep at corner {v} in {n} segments");
+            }
+        }
+    }
+
+    #[test]
+    fn three_fillets_at_a_hexagonal_prism_corner_take_off_what_the_hand_count_gives() {
+        // a top corner of a hexagonal prism: the top meets the sides square, the sides meet each other at 120 degrees
+        let m = hex_prism();
+        let h = 3f64.sqrt() / 2.0;
+        let v = vertex_at(&m, [1.0, 0.0, 2.0]);
+        let edges = [[v, vertex_at(&m, [0.5, h, 2.0])], [v, vertex_at(&m, [0.5, -h, 2.0])], [v, vertex_at(&m, [1.0, 0.0, 0.0])]];
+        let r = 0.3;
+        // the ball touches the top and both sides: on the corner's bisector, 2r/sqrt 3 in from the upright edge
+        let centre = [1.0 - 2.0 * r / 3f64.sqrt(), 0.0, 2.0 - r];
+        for n in [3, 4, 8, 12] {
+            let f = round_edges(&m, &edges, r, Round::Fillet { segments: n }).unwrap();
+            assert_solid(&f);
+            let patch: Vec<&Vec<u32>> = f.faces.iter().filter(|t| t.len() == 3).collect();
+            assert_eq!(patch.len(), n * n);
+            assert!(patch.iter().all(|t| t.iter().all(|&v| (len(sub(f.positions[v as usize], centre)) - r).abs() < 1e-12)));
+            let dent = deepest_dent(&f, &patch, centre);
+            assert!(dent < 1e-12, "a dent {dent} deep in {n} segments");
+            // The patch's points are the rows laid out by hand from one of the three faces, on the ball about the centre:
+            // the outward normals of the top and the two sides, times r.
+            let normals = [[0.0, 0.0, 1.0], [h, 0.5, 0.0], [h, -0.5, 0.0]];
+            let corners: BTreeSet<u32> = patch.iter().flat_map(|t| t.iter().copied()).collect();
+            let found: Vec<V> = corners.iter().map(|&v| scale(sub(f.positions[v as usize], centre), 1.0 / r)).collect();
+            let laid = (0..3)
+                .map(|z| patch_rows(normals[z], normals[(z + 1) % 3], normals[(z + 2) % 3], n))
+                .find(|rows| rows.len() == found.len() && found.iter().all(|&p| rows.iter().any(|&q| len(sub(p, q)) < 1e-12)))
+                .expect("the patch is laid out in rows from one of the faces");
+            // The two top strips (90 degree sections) run from the planes through the ball's centre square to them to the
+            // next side faces, which lean out at 120 degrees: at a distance y from the side face along it the strip is
+            // 1 - (r - y)/sqrt 3 long, so each takes area (1 - r/sqrt 3) + moment/sqrt 3. The upright strip (a 120 degree
+            // section) runs 2 - r down to the foot. Between the three planes through the centre the corner is a prism r tall
+            // on the quadrilateral (0, 0), (r/sqrt 3, 0), (r/sqrt 3, r), (-r/(2 sqrt 3), r/2) in the top's plane (area
+            // r^2/sqrt 3), of which the cone from the centre to the patch is kept: the hull of the centre and the patch's
+            // points, as the patch bulges out all over, under the ball's part in the corner's solid angle (the spherical
+            // triangle of the three normals, angles 60, 90 and 90 degrees: pi/3), pi r^3/9.
+            let s3 = 3f64.sqrt();
+            let (top, moment) = fillet_section(r, n);
+            let upright = r * r / s3 - 0.5 * r * r * n as f64 * (PI / 3.0 / n as f64).sin();
+            let cone = r * r * r * hull_cone(&laid);
+            let part = PI * r * r * r / 9.0;
+            assert!(cone < part && cone > part * (PI / n as f64).cos().powi(3), "{cone} {part}");
+            let off = 2.0 * (top * (1.0 - r / s3) + moment / s3) + upright * (2.0 - r) + r * r * r / s3 - cone;
+            assert!((volume(&m) - volume(&f) - off).abs() < 1e-12, "{} {off}", volume(&m) - volume(&f));
+        }
+    }
+
+    /// The points of the patch where three fillets meet, on the unit ball, for the faces whose outward normals are `z`, `x`
+    /// and `y`, laid out from `z`'s: the arcs from `z` toward `x` and toward `y` cut in `n` equal angles, and row i joining
+    /// their i-th points along the great circle between them, cut in i equal angles.
+    fn patch_rows(z: V, x: V, y: V, n: usize) -> Vec<V> {
+        let slerp = |a: V, b: V, s: f64| {
+            let w = dot(a, b).clamp(-1.0, 1.0).acos();
+            add(scale(a, ((1.0 - s) * w).sin() / w.sin()), scale(b, (s * w).sin() / w.sin()))
+        };
+        let mut points = vec![z];
+        for i in 1..=n {
+            let (a, b) = (slerp(z, x, i as f64 / n as f64), slerp(z, y, i as f64 / n as f64));
+            points.extend((0..=i).map(|j| slerp(a, b, j as f64 / i as f64)));
+        }
+        points
+    }
+
+    /// The volume of the hull of the origin and `points`, worked out from the points alone: every plane through three of
+    /// them with all of them on the origin's side is a face of the hull, a polygon of the points on it (round a circle, on
+    /// a ball), and the hull is the cones from the origin to those faces (the faces through the origin add nothing).
+    fn hull_cone(points: &[V]) -> f64 {
+        let k = points.len();
+        let mut faces: HashSet<Vec<usize>> = HashSet::new();
+        let mut volume = 0.0;
+        for a in 0..k {
+            for b in a + 1..k {
+                for c in b + 1..k {
+                    let Some(normal) = unit(cross(sub(points[b], points[a]), sub(points[c], points[a]))) else { continue };
+                    let normal = scale(normal, dot(normal, points[a]).signum());
+                    let d = dot(normal, points[a]);
+                    if d < 1e-9 || points.iter().any(|&p| dot(normal, p) > d + 1e-12) {
+                        continue;
+                    }
+                    let on: Vec<usize> = (0..k).filter(|&i| dot(normal, points[i]) > d - 1e-12).collect();
+                    if !faces.insert(on.clone()) {
+                        continue;
+                    }
+                    // the polygon, its corners in order round their middle
+                    let mid = scale(on.iter().fold([0.0; 3], |s, &i| add(s, points[i])), 1.0 / on.len() as f64);
+                    let u = unit(sub(points[on[0]], mid)).expect("points apart");
+                    let w = cross(normal, u);
+                    let angle = |i: usize| dot(sub(points[i], mid), w).atan2(dot(sub(points[i], mid), u));
+                    let mut ring = on;
+                    ring.sort_by(|&i, &j| angle(i).total_cmp(&angle(j)));
+                    let area: f64 = (0..ring.len())
+                        .map(|t| dot(cross(sub(points[ring[t]], mid), sub(points[ring[(t + 1) % ring.len()]], mid)), normal) / 2.0)
+                        .sum();
+                    volume += area * d / 3.0;
+                }
+            }
+        }
+        volume
     }
 
     #[test]
@@ -1211,21 +1893,122 @@ mod tests {
     }
 
     #[test]
-    fn corners_that_cannot_be_joined_are_refused_by_name() {
-        // A hexagonal prism's top edge and the upright edge under one end of it: the faces meet square along the one and at
-        // 120 degrees along the other, so their strips' ends do not match.
-        let hex: Vec<V> = (0..6).map(|k| [(PI / 3.0 * k as f64).cos(), (PI / 3.0 * k as f64).sin(), 0.0]).collect();
-        let m = prism(&hex, 2.0);
+    fn a_hexagonal_prism_top_edge_and_the_upright_edge_under_its_end_meet_where_their_strips_cross() {
+        // The top edge's strip meets the top and the side face both edges run along square, the upright edge's meets the two
+        // sides at 120 degrees and stands less tall off that side face. They meet where their surfaces cross, and the top
+        // edge's strip runs on across the other side face to the top edge left sharp. What comes off is the two cuts along
+        // the edges, each as if alone (the top one between the side faces at its ends, which lean out at 120 degrees: at y
+        // in from the side face along it, it is 1 + 2y/sqrt 3 long), less what they share at the corner.
+        let m = hex_prism();
+        let s3 = 3f64.sqrt();
         let v = vertex_at(&m, [1.0, 0.0, 2.0]);
-        let top = [v, vertex_at(&m, [0.5, 3f64.sqrt() / 2.0, 2.0])];
+        let top = [v, vertex_at(&m, [0.5, s3 / 2.0, 2.0])];
         let up = [v, vertex_at(&m, [1.0, 0.0, 0.0])];
-        for kind in [Round::Chamfer, Round::Fillet { segments: 6 }] {
-            let err = round_edges(&m, &[top, up], 0.1, kind).unwrap_err();
-            assert!(err.contains("different angles"), "{err}");
+        // A chamfer d. In the corner's own axes (x along the top edge, y in from the side face, z up, the corner at 0) the
+        // cuts are y - z = d and x + sqrt 3 y = d, the other side face sqrt 3 x + y = 0. The top cut's triangle (d^2/2,
+        // first moment d^3/6 off the side face) takes d^2/2 + 2/sqrt 3 d^3/6, the upright one's (sqrt 3 d^2/4) runs 2 tall.
+        // At a depth h under the top they share 0 <= y <= min(d - h, sqrt 3 d/2) of the triangle between the side faces and
+        // the upright cut, d - 2y/sqrt 3 wide: sqrt 3 d^3/4 - d^3/8 in all.
+        let d = 0.1;
+        let c = round_edges(&m, &[top, up], d, Round::Chamfer).unwrap();
+        assert_solid(&c);
+        let off = d * d / 2.0 + 2.0 / s3 * d * d * d / 6.0 + s3 * d * d / 4.0 * 2.0 - (s3 * d * d * d / 4.0 - d * d * d / 8.0);
+        assert!((volume(&m) - volume(&c) - off).abs() < 1e-12, "{} {off}", volume(&m) - volume(&c));
+        // the top edge left sharp ends where the top strip's side on the top meets the other side face, 2d/sqrt 3 along it
+        vertex_at(&c, [1.0 - d / s3, -d, 2.0]);
+        assert!(c.positions.iter().all(|&p| p != [1.0, 0.0, 2.0]), "the corner is gone");
+        // A fillet r. The top strip's section (area, first moment off the side face) takes area + 2/sqrt 3 moment, the
+        // upright one's (the 120 degree section) runs 2 tall. At a height y off the side face both run along, the top
+        // strip's facets lie g(y) under the top and the upright strip's reach f(y) along the top edge, so the cuts share
+        // (f(y) + y/sqrt 3) g(y) dy up to the upright strip's top, y = r/2: both straight between the heights of the
+        // strips' corners, so Simpson's rule on each piece is exact.
+        let (r, n) = (0.3, 6);
+        let f = round_edges(&m, &[top, up], r, Round::Fillet { segments: n }).unwrap();
+        assert_solid(&f);
+        // the top strip's corners (y, depth under the top), the upright strip's (x, y)
+        let g: Vec<[f64; 2]> = (0..=n).map(|k| PI / 2.0 * k as f64 / n as f64).map(|t| [r - r * t.cos(), r - r * t.sin()]).collect();
+        let reach: Vec<[f64; 2]> =
+            (0..=n).map(|k| 1.5 * PI - PI / 3.0 * k as f64 / n as f64).map(|a| [r / s3 + r * a.cos(), r + r * a.sin()]).collect();
+        // the other coordinate where coordinate `y` of the corners is `at`, between them
+        let lerp = |pts: &[[f64; 2]], y: usize, at: f64| {
+            let q = (0..n).find(|&q| at <= pts[q + 1][y]).unwrap_or(n - 1);
+            let s = (at - pts[q][y]) / (pts[q + 1][y] - pts[q][y]);
+            pts[q][1 - y] + s * (pts[q + 1][1 - y] - pts[q][1 - y])
+        };
+        let shared = |y: f64| (lerp(&reach, 1, y) + y / s3) * lerp(&g, 0, y);
+        let mut ys: Vec<f64> = g.iter().map(|p| p[0]).chain(reach.iter().map(|p| p[1])).filter(|&y| y < r / 2.0).collect();
+        ys.push(r / 2.0);
+        ys.sort_by(f64::total_cmp);
+        let both: f64 =
+            ys.windows(2).map(|w| (w[1] - w[0]) / 6.0 * (shared(w[0]) + 4.0 * shared((w[0] + w[1]) / 2.0) + shared(w[1]))).sum();
+        let (area, moment) = fillet_section(r, n);
+        let upright = r * r / s3 - 0.5 * r * r * n as f64 * (PI / 3.0 / n as f64).sin();
+        let off = area + 2.0 / s3 * moment + upright * 2.0 - both;
+        assert!((volume(&m) - volume(&f) - off).abs() < 1e-12, "{} {off}", volume(&m) - volume(&f));
+        vertex_at(&f, [1.0 - r / s3, -r, 2.0]);
+        // smooth across both strips; the curve they meet along and the top strip's end on the side face stay creases
+        assert_eq!(f.seams.len(), 2 * (n + 1));
+        // The top edge left sharp, rounded on its own afterwards, ends on the top strip, which it cannot meet in a mitre:
+        // that face is too narrow for the size, and the reason says to round the edges there together.
+        for (size, kind) in [(d, Round::Chamfer), (r, Round::Fillet { segments: n })] {
+            let done = round_edges(&m, &[top, up], size, kind).unwrap();
+            let rest = [vertex_at(&done, [0.5, -s3 / 2.0, 2.0]), vertex_at(&done, [1.0 - size / s3, -size, 2.0])];
+            let err = round_edges(&done, &[rest], size, kind).unwrap_err();
+            assert!(err.contains("too large") && err.contains("round the edges that meet there together"), "{err}");
         }
-        // its two top edges there meet alike, so they are mitred
-        let other = [v, vertex_at(&m, [0.5, -(3f64.sqrt()) / 2.0, 2.0])];
-        assert_solid(&round_edges(&m, &[top, other], 0.1, Round::Fillet { segments: 6 }).unwrap());
+    }
+
+    #[test]
+    fn two_edges_that_run_straight_on_through_a_corner_are_one_strip_ending_on_the_edge_left_sharp() {
+        // A 2 x 1 x 1 block whose front is two faces, split by a line up from (1, 0, 0): the bottom front edge is two edges
+        // there, running straight on, and the line is the third edge at that corner. Picked together they are one strip, as
+        // the whole edge of a plain block is, cut where they meet by the plane through the line square to the front, so the
+        // strip's end lands on the line.
+        let base = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        // the line upright, and leaning along the edge (x = 1 + z/2)
+        for lean in [0.0, 0.5] {
+            let mut m = prism(&base, 1.0);
+            let top = vertex_at(&m, [1.0, 0.0, 1.0]);
+            m.positions[top as usize][0] += lean;
+            let foot = vertex_at(&m, [1.0, 0.0, 0.0]);
+            let edges = [[vertex_at(&m, [0.0; 3]), foot], [foot, vertex_at(&m, [2.0, 0.0, 0.0])]];
+            let d = 0.2;
+            let c = round_edges(&m, &edges, d, Round::Chamfer).unwrap();
+            assert_solid(&c);
+            assert!((volume(&m) - volume(&c) - d * d / 2.0 * 2.0).abs() < 1e-12, "{}", volume(&c));
+            vertex_at(&c, [1.0 + lean * d, 0.0, d]);
+            vertex_at(&c, [1.0, d, 0.0]);
+            let (r, n) = (0.2, 4);
+            let f = round_edges(&m, &edges, r, Round::Fillet { segments: n }).unwrap();
+            assert_solid(&f);
+            let exact = r * r - 0.5 * r * r * n as f64 * (PI / 2.0 / n as f64).sin();
+            assert!((volume(&m) - volume(&f) - exact * 2.0).abs() < 1e-12, "{}", volume(&f));
+            // the strips' shared end: the arc's n + 1 points, all in that plane
+            let end =
+                f.positions.iter().filter(|p| p[1] <= r + 1e-9 && p[2] <= r + 1e-9 && (p[0] - 1.0 - lean * p[2]).abs() < 1e-12).count();
+            assert_eq!(end, n + 1);
+        }
+    }
+
+    #[test]
+    fn a_small_fillet_on_a_long_block_keeps_every_corner_of_its_mitre() {
+        // A block 100 long: a millionth of its size, its tolerance, is far more than the heights between the first corners
+        // of a fillet of radius 0.001 in 64 segments. The two strips still meet at every corner of both, so every facet is a
+        // quad, and take off what the unit block's mitre does with the strip along the long edge 100 long.
+        let m = prism(&[[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 1.0, 0.0], [0.0, 1.0, 0.0]], 1.0);
+        let v = vertex_at(&m, [100.0, 1.0, 1.0]);
+        let edges = [[vertex_at(&m, [100.0, 1.0, 0.0]), v], [vertex_at(&m, [0.0, 1.0, 1.0]), v]];
+        let (r, n) = (0.001, 64);
+        let f = round_edges(&m, &edges, r, Round::Fillet { segments: n }).unwrap();
+        assert_solid(&f);
+        assert!(f.faces.iter().all(|ring| ring.len() >= 4), "a facet lost a corner");
+        let (area, moment) = fillet_section(r, n);
+        let off = area * 101.0 - 2.0 * moment;
+        assert!((volume(&m) - volume(&f) - off).abs() < 1e-11, "{} {off}", volume(&m) - volume(&f));
+    }
+
+    #[test]
+    fn corners_that_cannot_be_joined_are_refused_by_name() {
         // the inside corner of an L with its upright edge as well: two edges stick out and one goes in
         let l = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 2.0, 0.0], [0.0, 2.0, 0.0]];
         let m = prism(&l, 1.5);
@@ -1233,17 +2016,27 @@ mod tests {
         let edges = [[v, vertex_at(&m, [2.0, 1.0, 1.5])], [v, vertex_at(&m, [1.0, 2.0, 1.5])], [v, vertex_at(&m, [1.0, 1.0, 0.0])]];
         let err = round_edges(&m, &edges, 0.1, Round::Chamfer).unwrap_err();
         assert!(err.contains("stick out"), "{err}");
-        // still none where more than three edges meet: two edges at a pyramid's apex
-        let mut pyramid = Mesh::new();
-        for q in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 1.0]] {
-            pyramid.add_vertex(q);
+        // and one of them with the upright edge alone
+        for kind in [Round::Chamfer, Round::Fillet { segments: 6 }] {
+            let err = round_edges(&m, &[edges[0], edges[2]], 0.1, kind).unwrap_err();
+            assert!(err.contains("one sticks out and the other goes in"), "{err}");
         }
-        pyramid.add_face(vec![0, 3, 2, 1]);
-        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
-            pyramid.add_face(vec![a, b, 4]);
-        }
-        let err = round_edges(&pyramid, &[[0, 4], [1, 4]], 0.05, Round::Chamfer).unwrap_err();
+        // two edges where more than three meet: at a pyramid's apex
+        let err = round_edges(&pyramid(), &[[0, 4], [1, 4]], 0.05, Round::Chamfer).unwrap_err();
         assert!(err.contains("more than three edges"), "{err}");
+        // The inside upright edge of an L whose top is split by a line from that corner into the solid: seen along the
+        // edge, the two top faces lie on the solid's side, not across the end of its strip, which stands in the notch.
+        let mut m = prism(&l, 1.5);
+        let top = m.faces.iter().position(|r| r.iter().all(|&v| m.positions[v as usize][2] == 1.5)).expect("the top");
+        let ring = m.faces[top].clone();
+        let at = |p: V| ring.iter().position(|&v| m.positions[v as usize] == p).expect("a corner of the top");
+        let (i, j) = (at([1.0, 1.0, 1.5]), at([0.0, 0.0, 1.5]));
+        let (i, j) = (i.min(j), i.max(j));
+        m.faces[top] = ring[i..=j].to_vec();
+        m.faces.push(ring[j..].iter().chain(&ring[..=i]).copied().collect());
+        let inside = [vertex_at(&m, [1.0, 1.0, 0.0]), vertex_at(&m, [1.0, 1.0, 1.5])];
+        let err = round_edges(&m, &[inside], 0.1, Round::Chamfer).unwrap_err();
+        assert!(err.contains("more than three edges") && err.contains("lie across the end of its strip"), "{err}");
     }
 
     #[test]

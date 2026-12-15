@@ -2005,7 +2005,7 @@ impl State {
             self.refresh();
             return;
         }
-        // Trim and Extend: the line under the mouse, and how far along it the click is
+        // Trim and Extend: the line or edge under the mouse, and how far along it the click is
         if matches!(self.tools.tool, Tool::Trim | Tool::Extend) {
             if self.readonly.is_some() {
                 return;
@@ -2019,7 +2019,7 @@ impl State {
                         self.model.extend_line(a, b, t)
                     }
                 }
-                None => Err(format!("{}: click a line.", self.tools.tool.label())),
+                None => Err(format!("{}: click a line or an edge.", self.tools.tool.label())),
             };
             self.message = result.err();
             self.tools.model_changed();
