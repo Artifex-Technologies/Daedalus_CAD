@@ -134,6 +134,14 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   version 1 holds (a part in the top level, no result) is still written as version 1.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
   AP214 reader and writer (writes flat faces).
+- STEP's curved faces (`daedalus-io/src/step/curved.rs`; B-splines in `step/nurbs.rs`, from Cox-de Boor): faces on cylinders,
+  cones, spheres, tori, surfaces of revolution and extrusion, B-spline and offset surfaces are read as triangles on the true
+  surface (24 segments a turn) with soft edges. Corners are found on the (u, v) plane, whole spheres and tori are cut open
+  clear of their holes, and the triangles are a constrained Delaunay triangulation. On a surface that closes on itself a
+  loop's way round and the face's sense say which side of the loop the face is, but the face lies inside a loop marked
+  `FACE_OUTER_BOUND` whichever way that loop runs (noted when it ran against the face), as on a plane. A B-spline face that
+  cannot be made on its surface is made from its outline (noted); another curved face that cannot be made is skipped, with
+  the reason.
 
 ### The window on Linux
 No system frame (Hyprland draws none): the menu bar is the title bar (drag to move, double-click to maximize, buttons at its
