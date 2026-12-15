@@ -34,6 +34,8 @@ pub enum TopologyError {
     ZeroDistance,
     /// Pushing the face would take it through other faces of its own solid (and not out the other side of the whole solid).
     PushedThrough,
+    /// What was asked for is on a layer that is switched off (it is not shown, so it cannot be opened or picked).
+    LayerOff,
 }
 
 impl fmt::Display for TopologyError {
@@ -49,6 +51,7 @@ impl fmt::Display for TopologyError {
             TopologyError::DegenerateNormal => write!(f, "face has zero area"),
             TopologyError::ZeroDistance => write!(f, "distance must be non-zero"),
             TopologyError::PushedThrough => write!(f, "the face would pass through other faces of the solid"),
+            TopologyError::LayerOff => write!(f, "it is on a layer that is switched off"),
         }
     }
 }

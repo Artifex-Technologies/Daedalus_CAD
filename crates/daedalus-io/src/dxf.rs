@@ -1,6 +1,8 @@
 use crate::weld::Welder;
 use crate::{IoError, MeshExporter, MeshImporter};
-use daedalus_core::scene::{Context, Definition, Dimension, Guide, Instance, Label, Layer, Scene, Xform, LAYER0, MAX_PLACED_COPIES};
+use daedalus_core::scene::{
+    layer_color, Context, Definition, Dimension, Guide, Instance, Label, Layer, Scene, Xform, LAYER0, MAX_PLACED_COPIES,
+};
 use daedalus_core::units::Units;
 use daedalus_core::Mesh;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -147,13 +149,15 @@ struct File {
     insunits: i32,
     /// The layers the LAYER table switches off (frozen, or with a negative colour), by lower-case name.
     off: HashSet<String>,
+    /// The true colour (group 420) the LAYER table gives a layer, by lower-case name.
+    colors: HashMap<String, [u8; 3]>,
     model: Vec<Ent>,
     blocks: HashMap<String, Block>,
 }
 
 /// Sorts a file's pairs into the `$INSUNITS` header, the LAYER table's switched-off layers, the BLOCKS and the ENTITIES.
 fn sections(pairs: Pairs) -> File {
-    let mut file = File { insunits: 0, off: HashSet::new(), model: Vec::new(), blocks: HashMap::new() };
+    let mut file = File { insunits: 0, off: HashSet::new(), colors: HashMap::new(), model: Vec::new(), blocks: HashMap::new() };
     let mut section = String::new();
     let mut open: Option<String> = None; // the block being read
     let mut i = 0;
@@ -175,7 +179,8 @@ fn sections(pairs: Pairs) -> File {
             continue;
         }
         if section == "TABLES" {
-            // a layer table entry: frozen (bit 1 of the flags) or off (the colour is negative) is a layer off in the model
+            // a layer table entry: frozen (bit 1 of the flags) or off (the colour is negative) is a layer off in the model;
+            // a true colour is the colour it shows in with Colour by Layer
             if *code == 0 && val == "LAYER" {
                 let end = pairs[i..].iter().position(|p| p.0 == 0).map_or(pairs.len(), |n| i + n);
                 let entry = Ent { name: val.clone(), data: pairs[i..end].to_vec() };
@@ -183,6 +188,9 @@ fn sections(pairs: Pairs) -> File {
                 if let Some(name) = entry.s(2).map(str::trim) {
                     if entry.flags() & 1 != 0 || entry.or(62, 0.0) < 0.0 {
                         file.off.insert(name.to_lowercase());
+                    }
+                    if let Some(rgb) = entry.s(420).and_then(|v| v.trim().parse::<u32>().ok()) {
+                        file.colors.insert(name.to_lowercase(), [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]);
                     }
                 }
             }
@@ -1076,8 +1084,18 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     for c in std::iter::once(&mut scene.root).chain(scene.defs.iter_mut().map(|d| &mut d.ctx)) {
         join_invisible(&mut c.mesh);
     }
-    scene.layers.extend(b.layers.iter().map(|name| Layer { name: name.clone(), visible: !file.off.contains(&name.to_lowercase()) }));
-    scene.layers[0].visible = !(file.off.contains("0") || file.off.contains(&LAYER0.to_lowercase()));
+    for name in &b.layers {
+        let mut layer = Layer::new(name.clone(), !file.off.contains(&name.to_lowercase()), scene.layers.len());
+        if let Some(&rgb) = file.colors.get(&name.to_lowercase()) {
+            layer.color = rgb;
+        }
+        scene.layers.push(layer);
+    }
+    let zero = ["0".to_string(), LAYER0.to_lowercase()];
+    scene.layers[0].visible = !zero.iter().any(|n| file.off.contains(n));
+    if let Some(&rgb) = zero.iter().find_map(|n| file.colors.get(n)) {
+        scene.layers[0].color = rgb;
+    }
     scene.sync_layers();
     let skipped: Vec<String> = b.skipped.iter().map(|(n, k)| format!("{k} {n}")).collect();
     let empty = scene.root.mesh.faces.is_empty() && scene.root.mesh.lines.is_empty() && scene.root.instances.is_empty() && marks.len() == 0;
@@ -1413,6 +1431,11 @@ impl<'a> Writer<'a> {
 
     fn off(&self, l: u16) -> bool {
         self.scene.layer_off(l)
+    }
+
+    /// Layer `l`'s colour (with Colour by Layer), written as the layer's true colour.
+    fn color(&self, l: u16) -> [u8; 3] {
+        self.scene.layers.get(l as usize).map_or(layer_color(l as usize), |x| x.color)
     }
 
     /// Adds context `ctx`, placed by `xf` and with what is on Layer0 put on `layer`, to `part`: its shown geometry, and each
@@ -1770,12 +1793,14 @@ impl<'a> Writer<'a> {
         // a layer table when a layer besides "0" is used, or "0" is off, so other programs know their names and which are off
         let used: Vec<u16> = self.layers.iter().copied().collect();
         if used.iter().any(|&l| l != 0 || self.off(l)) {
-            let mut table: Vec<(String, bool)> = std::iter::once(0).chain(used).map(|l| (self.layer(l), self.off(l))).collect();
-            table.sort_by_key(|(n, _)| n.to_lowercase());
-            table.dedup_by_key(|(n, _)| n.to_lowercase());
+            let mut table: Vec<(String, bool, [u8; 3])> =
+                std::iter::once(0).chain(used).map(|l| (self.layer(l), self.off(l), self.color(l))).collect();
+            table.sort_by_key(|(n, ..)| n.to_lowercase());
+            table.dedup_by_key(|(n, ..)| n.to_lowercase());
             let _ = write!(s, "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n{}\n", table.len());
-            for (n, off) in &table {
-                let _ = write!(s, "0\nLAYER\n2\n{n}\n70\n0\n62\n{}\n6\nCONTINUOUS\n", if *off { -7 } else { 7 });
+            for (n, off, [r, g, b]) in &table {
+                let rgb = (u32::from(*r) << 16) | (u32::from(*g) << 8) | u32::from(*b);
+                let _ = write!(s, "0\nLAYER\n2\n{n}\n70\n0\n62\n{}\n420\n{rgb}\n6\nCONTINUOUS\n", if *off { -7 } else { 7 });
             }
             s.push_str("0\nENDTAB\n0\nENDSEC\n");
         }
@@ -2383,7 +2408,7 @@ mod tests {
         assert_eq!(ends, [[21.0, 0.0, 0.0], [21.0, 1.0, 0.0]]);
         // and through a model saved in millimetres, on a layer
         let mut scene = Scene::from_mesh(m.clone());
-        scene.layers.push(Layer { name: "Walls".into(), visible: true });
+        scene.layers.push(Layer::new("Walls", true, 1));
         scene.root.mesh.set_layer(1, 1);
         let again = read(write_scene(&scene, Units::Millimetres).text.as_bytes()).unwrap();
         assert_eq!(shapes(&again.scene.root.mesh), shapes(&m));
@@ -2530,7 +2555,7 @@ mod tests {
         let mut scene = Scene::default();
         scene.defs.push(def("Chair", true, tri, vec![inst(1, leg_at)]));
         scene.defs.push(def("Leg", false, leg, Vec::new()));
-        scene.layers.push(Layer { name: "Off".into(), visible: false });
+        scene.layers.push(Layer::new("Off", false, 1));
         let (sin, cos) = 30f64.to_radians().sin_cos();
         // turned 30 degrees about Z, twice the size, moved
         let turned = Xform([[2.0 * cos, -2.0 * sin, 0.0, 1.0], [2.0 * sin, 2.0 * cos, 0.0, 2.0], [0.0, 0.0, 2.0, 3.0]]);
@@ -2977,5 +3002,23 @@ mod tests {
             }
             assert!(back.scene.root.instances.is_empty());
         }
+    }
+
+    /// DAE-46: a layer's colour (View > Colour by Layer) is written as the layer's true colour (group 420) and read back;
+    /// a file that gives a layer none gives it the colour a new layer there gets.
+    #[test]
+    fn a_layer_s_colour_goes_out_as_its_true_colour_and_comes_back() {
+        let mut m = Mesh::new();
+        let t = poly(&mut m, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        m.add_face(t);
+        let mut scene = Scene::from_mesh(m);
+        scene.layers.push(Layer { color: [10, 20, 30], ..Layer::new("Walls", true, 1) });
+        scene.root.mesh.set_layer(0, 1);
+        let w = write_scene(&scene, Units::Millimetres);
+        assert!(w.text.contains("0\nLAYER\n2\nWalls\n70\n0\n62\n7\n420\n660510\n"), "{}", w.text);
+        let back = read(w.text.as_bytes()).unwrap().scene;
+        assert_eq!(back.layers.iter().map(|l| l.color).collect::<Vec<_>>(), [scene.layers[0].color, [10, 20, 30]]);
+        let plain = w.text.replace("420\n660510\n", "");
+        assert_eq!(read(plain.as_bytes()).unwrap().scene.layers[1].color, layer_color(1));
     }
 }

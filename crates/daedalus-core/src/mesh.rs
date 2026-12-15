@@ -153,6 +153,11 @@ impl Mesh {
         self.edge_hide_flag(a, b) || self.edge_off(a, b)
     }
 
+    /// Whether the edge or loose line between `a` and `b` is drawn, and may be picked: as [`Mesh::is_shown`] for a face.
+    pub fn edge_shown(&self, a: u32, b: u32, show_hidden: bool) -> bool {
+        !self.edge_off(a, b) && (show_hidden || !self.edge_hide_flag(a, b))
+    }
+
     /// Whether Hide hid the edge between `a` and `b`.
     pub fn edge_hide_flag(&self, a: u32, b: u32) -> bool {
         self.hidden_edges.iter().any(|&[x, y]| (x == a && y == b) || (x == b && y == a))
@@ -184,6 +189,20 @@ impl Mesh {
     /// Puts the edge between `a` and `b` (a face edge or a loose line) on `layer`.
     pub fn set_edge_layer(&mut self, a: u32, b: u32, layer: u16) {
         set_edge_layer_in(&mut self.edge_layers, a, b, layer);
+    }
+
+    /// Puts each edge of the faces from `first` on that is not among `old` (the edges there were before a tool made those
+    /// faces) on its face's layer: what a tool makes from a face on a layer goes there whole.
+    pub fn layer_new_edges(&mut self, first: usize, old: &std::collections::HashSet<(u32, u32)>) {
+        let new: Vec<(u32, u32, u16)> = self
+            .face_edges()
+            .filter(|&(f, a, b)| f >= first && !old.contains(&(a.min(b), a.max(b))))
+            .map(|(f, a, b)| (a, b, self.layer_of(f)))
+            .filter(|&(.., l)| l != 0)
+            .collect();
+        for (a, b, l) in new {
+            self.set_edge_layer(a, b, l);
+        }
     }
 
     /// Whether face `f` is on a layer that is switched off.
@@ -822,6 +841,23 @@ mod tests {
         assert_eq!(m.triangles().len(), 2);
         assert_eq!(m.edges(), vec![(0, 1), (0, 3), (1, 2), (2, 3)]);
         assert_eq!(m.bounds(), Some(([0.0; 3], [1.0, 1.0, 0.0])));
+    }
+
+    /// DAE-46: a line is shown, and may be picked, unless its layer is off (always) or it is hidden (unless hidden
+    /// geometry is shown), as a face is.
+    #[test]
+    fn a_line_is_shown_unless_its_layer_is_off_or_it_is_hidden() {
+        let mut m = Mesh::new();
+        for p in [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.lines = vec![[0, 1], [1, 2]];
+        assert!(m.edge_shown(0, 1, false) && m.edge_shown(1, 2, false));
+        m.set_edge_hidden(0, 1, true);
+        assert!(!m.edge_shown(1, 0, false) && m.edge_shown(1, 0, true));
+        m.set_edge_layer(1, 2, 1);
+        m.layers_off = vec![1];
+        assert!(!m.edge_shown(2, 1, false) && !m.edge_shown(2, 1, true), "Hidden Geometry does not show a layer that is off");
     }
 
     #[test]

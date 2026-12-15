@@ -7,7 +7,7 @@
 //! left are welded back together, edges that end part-way along another are split there (T-junctions), and pieces lying in
 //! one plane are merged back into whole faces.
 //!
-//! A piece keeps the paint of the face it came from. Everything is f64, with a tolerance from the solids' size.
+//! A piece keeps the paint and the layer of the face it came from. Everything is f64, with a tolerance from the solids' size.
 
 use crate::{Mesh, Paint};
 
@@ -46,12 +46,13 @@ impl Plane {
     }
 }
 
-/// A convex piece of a face: its corners (counter-clockwise from outside), its plane, and the paint of its face.
+/// A convex piece of a face: its corners (counter-clockwise from outside), its plane, and the paint and layer of its face.
 #[derive(Debug, Clone)]
 struct Poly {
     pts: Vec<V>,
     plane: Plane,
     paint: Option<Paint>,
+    layer: u16,
 }
 
 impl Poly {
@@ -231,11 +232,11 @@ pub enum Op {
 fn pieces(m: &Mesh) -> Vec<Poly> {
     let mut out = Vec::new();
     for f in 0..m.faces.len() {
-        let paint = m.color_of(f);
+        let (paint, layer) = (m.color_of(f), m.layer_of(f));
         for t in m.triangulate_face(f) {
             let pts = t.map(|v| m.positions[v as usize]);
             if let Some(plane) = Plane::through(pts[0], pts[1], pts[2]) {
-                out.push(Poly { pts: pts.to_vec(), plane, paint });
+                out.push(Poly { pts: pts.to_vec(), plane, paint, layer });
             }
         }
     }
@@ -338,6 +339,7 @@ fn assemble(polys: Vec<Poly>, eps: f64) -> Mesh {
         m.faces.push(ring);
         let f = m.faces.len() - 1;
         m.set_color(f, p.paint);
+        m.set_layer(f, p.layer);
     }
     split_t_junctions(&mut m, eps);
     let (merged, _) = crate::merge::merge_coplanar(&m, eps);
@@ -482,6 +484,31 @@ mod tests {
         // the outside is red; the faces of the notch came from b and are unpainted
         assert!((0..s.faces.len()).any(|f| s.color_of(f).is_some()));
         assert!((0..s.faces.len()).any(|f| s.color_of(f).is_none()));
+    }
+
+    /// DAE-46: each face of the result is on the layer of the face it came from, as its paint is.
+    #[test]
+    fn layers_follow_the_pieces() {
+        let mut a = cuboid([0.0; 3], [2.0, 2.0, 2.0]);
+        for f in 0..6 {
+            a.set_layer(f, 1);
+        }
+        let mut b = cuboid([1.0, 1.0, 1.0], [3.0, 3.0, 3.0]);
+        for f in 0..6 {
+            b.set_layer(f, 2);
+        }
+        for op in [Op::Union, Op::Subtract, Op::Intersect] {
+            let s = boolean(&a, &b, op);
+            let on: Vec<u16> = (0..s.faces.len()).map(|f| s.layer_of(f)).collect();
+            assert!(on.contains(&1) && on.contains(&2) && !on.contains(&0), "{op:?}: {on:?}");
+            // a face from the first box lies on one of its planes, at 0 or 2 (the notch's at 1 or 3 came from the second)
+            for f in 0..s.faces.len() {
+                let p = s.faces[f].iter().map(|&v| s.positions[v as usize]).collect::<Vec<_>>();
+                let flat = (0..3).find(|&k| p.iter().all(|q| (q[k] - p[0][k]).abs() < 1e-9)).unwrap();
+                let from_a = p[0][flat].abs() < 1e-9 || (p[0][flat] - 2.0).abs() < 1e-9;
+                assert_eq!(s.layer_of(f), if from_a { 1 } else { 2 }, "{op:?}: face {f} at {:?}", p[0]);
+            }
+        }
     }
 
     #[test]
