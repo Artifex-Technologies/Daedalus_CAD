@@ -1,23 +1,29 @@
 //! Faces on curved surfaces read from STEP, made into triangles: cylinders, cones, spheres and tori; surfaces of revolution
 //! and of linear extrusion; B-spline surfaces, rational ones too; and surfaces offset from any of these.
 //!
-//! Every surface is a point S(u, v) of two numbers: on a surface of revolution u is the angle about the axis and v runs along
-//! it (or is the latitude, or the angle round a torus's tube); on a B-spline they are its own parameters. A face's loops are
-//! put on that (u, v) plane, where the face is flat: each corner found there (in closed form on the elementary surfaces, by
-//! Newton's method from the nearest of a grid of points on the others), the loops unwrapped (an angle must not jump a whole
-//! turn between neighbouring corners; where a loop passes a pole, as at the top of a sphere, it goes along the pole the way
-//! that keeps the face on its left), a loop that goes once round the axis closed through the pole or joined to the loop at
-//! the other end of a band, and a face with no loop round it (a whole sphere or torus) taken whole. On a surface that closes
-//! on itself the loops' way round says which side of them the face is, but the face lies inside the loop the file marks as
-//! its outer bound whichever way that loop runs, as on a plane (the caller notes it when the loop ran against the face). A
-//! surface that closes on itself is cut open along a line no hole crosses, so a hole across u = 0 stays one hole. A Delaunay
-//! triangulation is made of the corners and of a grid of points inside (as Daedalus draws a sphere: the normal turns 1/24 of
-//! a turn from one grid line to the next; along a way the surface does not curve, the lines are at the heights of the loops'
-//! corners), every edge of the loops is made an edge of it, and the triangles outside the face or in a hole are dropped.
-//! Every triangle's corners lie on the true surface, so a cylinder comes out as the prism a circle drawn in segments makes.
+//! Every surface is a point S(u, v) of two numbers: on a surface of revolution u is the angle about the axis and v runs
+//! along it (or is the latitude, or the angle round a torus's tube); on a B-spline they are its own parameters. A face's
+//! loops are put on that (u, v) plane, where the face is flat: each corner found there (in closed form on the elementary
+//! surfaces, by Newton's method from the nearest of a grid of points on the others), the loops unwrapped (an angle must not
+//! jump a whole turn between neighbouring corners; where a loop passes a pole, as at the top of a sphere, it goes along the
+//! pole the way that keeps the face on its left, and where it passes the point a B-spline patch is gathered to on a u side
+//! and a v side, round the patch's edge along the sides gathered there, the way that keeps the face on its left where both
+//! ways are), a loop that goes once round the axis closed through the pole or joined to the loop at the other end of a
+//! band, one that goes once round a torus's tube joined to the loop across from it, and a face with no loop round it (a
+//! whole sphere or torus, a patch gathered to one point all round) taken whole. On a surface that closes on itself the
+//! loops' way round says which side of them the face is, but the face lies inside the loop the file marks as its outer
+//! bound whichever way that loop runs, as on a plane (the caller notes it when the loop ran against the face; given no
+//! outer bound, it is read as the face's sense says, which the caller does when the shell round the face shows the face is
+//! the larger side, as a sphere with one hole). A surface that closes on itself is cut open along a line no hole and no
+//! loop crosses, so a hole across u = 0 stays one hole. A Delaunay triangulation is made of the corners and of a grid of
+//! points inside (as Daedalus draws a sphere: the normal turns 1/24 of a turn from one grid line to the next; along a way
+//! the surface does not curve, the lines are at the heights of the loops' corners), every edge of the loops is made an edge
+//! of it, and the triangles outside the face or in a hole are dropped. Every triangle's corners lie on the true surface, so
+//! a cylinder comes out as the prism a circle drawn in segments makes. A face with no loops of its own on a rectangular
+//! trim is the part of the surface between the trim's values, made the same way.
 //!
-//! No face is guessed: when the loops do not make a face the triangulation can fill (a loop that wraps in the other
-//! direction, a corner off the surface), the reason is returned and the caller names the face.
+//! No face is guessed: when the loops do not make a face the triangulation can fill (a loop round the axis and the tube at
+//! once, a corner off the surface), the reason is returned and the caller names the face.
 
 use super::nurbs;
 use super::{across, cross, dot, length, plus, sub, times, unit, V3, X, Z};
@@ -228,14 +234,92 @@ impl Curve {
             }
             (None, false) => (ta, self.param_of(pe)),
         };
-        // the turning, summed over small steps, cut into equal parts
+        self.between(t0, t1)
+    }
+
+    /// The points along the curve's whole length, from its start to its end (once round from its start when it closes, its
+    /// start not given twice), as an edge along it is drawn; and whether it closes. None for a curve with no ends (a line).
+    pub fn run(&self) -> Option<(Vec<V3>, bool)> {
+        let (lo, hi) = self.range();
+        if !(lo.is_finite() && hi.is_finite()) {
+            return None;
+        }
+        let mut pts = vec![self.at(lo)];
+        pts.extend(self.between(lo, hi));
+        if !self.closed {
+            pts.push(self.at(hi));
+        }
+        Some((pts, self.closed))
+    }
+
+    /// The points between parameters `t0` and `t1`: as many as keep the curve turning at most 1/24 of a turn from one to
+    /// the next, and every corner it turns there.
+    fn between(&self, t0: f64, t1: f64) -> Vec<V3> {
+        // the turning is summed over small steps, 64 to each span of a B-spline (256 to 8192 in all), shared out among the
+        // stretches between its corners (256 at least to each)
         let spans = match &self.path {
             Path::Spline(b, _) => b.spans(),
             _ => 1,
         };
         let m = (64 * spans).clamp(256, 8192);
+        let steps = |a: f64, b: f64| if t1 == t0 { m } else { ((m as f64 * (b - a) / (t1 - t0)).ceil() as usize).clamp(256, m) };
+        let mut pts = Vec::new();
+        let mut from = t0;
+        for c in self.corners(t0, t1) {
+            pts.extend(self.smooth(from, c, steps(from, c)));
+            pts.push(self.at(c));
+            from = c;
+        }
+        pts.extend(self.smooth(from, t1, steps(from, t1)));
+        pts
+    }
+
+    /// The parameters strictly between `t0` and `t1` (either way round) where the curve turns a corner, in order from `t0`:
+    /// a B-spline's joins (and, on a closed one, where it starts again) whose ways in and out differ.
+    fn corners(&self, t0: f64, t1: f64) -> Vec<f64> {
+        let Path::Spline(b, cycle) = &self.path else { return Vec::new() };
+        let (lo, hi) = (t0.min(t1), t0.max(t1));
+        let (a, z) = b.range();
+        let e = 1e-9 * (z - a);
+        let mut joins = b.joins();
+        if cycle.is_some() {
+            joins.push(a);
+        }
+        let mut out = Vec::new();
+        for k in joins {
+            // its place in the curve's own parameter, and on a closed curve every turn of it
+            let s = self.sign * k;
+            let places: Vec<f64> = match cycle {
+                Some(p) => (((lo - s) / p).floor() as i64..=((hi - s) / p).ceil() as i64).map(|n| s + n as f64 * p).collect(),
+                None => vec![s],
+            };
+            out.extend(places.into_iter().filter(|&x| x > lo + e && x < hi - e));
+        }
+        out.retain(|&s| match (unit(self.eval(s - e).1), unit(self.eval(s + e).1)) {
+            (Some(into), Some(out)) => angle(into, out) > 1e-4,
+            _ => true,
+        });
+        out.sort_by(f64::total_cmp);
+        out.dedup();
+        if t1 < t0 {
+            out.reverse();
+        }
+        out
+    }
+
+    /// The points between `t0` and `t1` on a stretch with no corner, at equal steps of its turning (summed over `m` small
+    /// steps).
+    fn smooth(&self, t0: f64, t1: f64, m: usize) -> Vec<V3> {
+        // the turning, summed over small steps, cut into equal parts
         let ts: Vec<f64> = (0..=m).map(|i| t0 + (t1 - t0) * i as f64 / m as f64).collect();
-        let dirs: Vec<Option<V3>> = ts.iter().map(|&t| unit(self.eval(t).1)).collect();
+        // its ways at its ends from just inside them, where a corner the stretch ends at does not count
+        let nudge = (t1 - t0) * 1e-9;
+        let inside = |i: usize| match i {
+            0 => ts[0] + nudge,
+            _ if i == m => ts[m] - nudge,
+            _ => ts[i],
+        };
+        let dirs: Vec<Option<V3>> = (0..=m).map(|i| unit(self.eval(inside(i)).1)).collect();
         let mut turned = vec![0.0];
         for i in 1..=m {
             let a = match (dirs[i - 1], dirs[i]) {
@@ -259,7 +343,7 @@ impl Curve {
 }
 
 /// The diagonal of the points' bounding box.
-fn spread(pts: &[V3]) -> f64 {
+pub(super) fn spread(pts: &[V3]) -> f64 {
     let Some(&first) = pts.first() else { return 0.0 };
     let (mut lo, mut hi) = (first, first);
     for p in pts {
@@ -323,6 +407,19 @@ pub(super) struct Patch {
     period: [Option<f64>; 2],
     /// Where an end of v closes to a point (a pole, where u has no value): that v and the point; the low end, the high.
     poles: [Option<(f64, V3)>; 2],
+    /// Where sides across u and across v close to a point.
+    gathered: Option<Gathered>,
+    /// Turned a quarter from the file's net: its u the file's v, its v the file's u run backwards.
+    turned: bool,
+}
+
+/// Where a patch's sides close to a point when one across u does and one across v does too (all then meet at that point,
+/// at a corner they share): the point, and which sides, in order round the patch counter-clockwise from the low end of v
+/// (v low, u high, v high, u low).
+#[derive(Clone, Debug)]
+pub(super) struct Gathered {
+    at: V3,
+    sides: [bool; 4],
 }
 
 /// The point that points are, when they are all one (within `tol`).
@@ -332,8 +429,9 @@ fn one_point(mut pts: impl Iterator<Item = V3>, tol: f64) -> Option<V3> {
 }
 
 impl Patch {
-    /// The patch and a length it is big by; None when it has no size. A patch that closes to a point at an end of u is
-    /// turned a quarter first, so that every pole is at an end of v.
+    /// The patch and a length it is big by; None when it has no size. A patch that closes to a point at an end of u (and
+    /// at no end of v) is turned a quarter first, so that every pole is at an end of v; one that closes to a point at ends
+    /// both ways has them gathered there instead.
     fn new(net: nurbs::Surface) -> Option<(Patch, f64)> {
         let [nu, nv] = net.counts();
         let pts: Vec<V3> = (0..nu).flat_map(|i| (0..nv).map(move |j| (i, j))).map(|(i, j)| net.point(i, j)).collect();
@@ -361,14 +459,27 @@ impl Patch {
             let (a, b) = if u { (u0, u1) } else { (v0, v1) };
             [one_point(edge(net, u, a).into_iter(), tol), one_point(edge(net, u, b).into_iter(), tol)]
         };
-        let net =
-            if ends(&net, true).iter().any(Option::is_some) && ends(&net, false).iter().all(Option::is_none) { net.turned() } else { net };
-        let [(u0, u1), (v0, v1)] = net.ranges();
-        let poles = {
-            let e = ends(&net, false);
-            [e[0].map(|p| (v0, p)), e[1].map(|p| (v1, p))]
+        let (across_u, across_v) = (ends(&net, true), ends(&net, false));
+        let gathered = match (across_u.iter().flatten().next(), across_v.iter().flatten().next()) {
+            (Some(&at), Some(_)) => {
+                Some(Gathered { at, sides: [across_v[0].is_some(), across_u[1].is_some(), across_v[1].is_some(), across_u[0].is_some()] })
+            }
+            _ => None,
         };
-        let meets = |a: Vec<V3>, b: Vec<V3>| a.iter().zip(&b).all(|(p, q)| length(sub(*p, *q)) <= tol);
+        let turned = gathered.is_none() && across_u.iter().any(Option::is_some) && across_v.iter().all(Option::is_none);
+        let net = if turned { net.turned() } else { net };
+        let [(u0, u1), (v0, v1)] = net.ranges();
+        let poles = match gathered {
+            Some(_) => [None, None],
+            None => {
+                let e = ends(&net, false);
+                [e[0].map(|p| (v0, p)), e[1].map(|p| (v1, p))]
+            }
+        };
+        // two edges across that meet, neither closed to a point
+        let meets = |a: Vec<V3>, b: Vec<V3>| {
+            one_point(a.iter().copied(), tol).is_none() && a.iter().zip(&b).all(|(p, q)| length(sub(*p, *q)) <= tol)
+        };
         let period = [
             meets(edge(&net, true, u0), edge(&net, true, u1)).then_some(u1 - u0),
             meets(edge(&net, false, v0), edge(&net, false, v1)).then_some(v1 - v0),
@@ -379,10 +490,14 @@ impl Patch {
         for i in 0..ns {
             for j in 0..nt {
                 let uv = [u0 + (u1 - u0) * i as f64 / (ns - 1) as f64, v0 + (v1 - v0) * j as f64 / (nt - 1) as f64];
-                seeds.push((uv, net.eval(uv[0], uv[1]).0));
+                let p = net.eval(uv[0], uv[1]).0;
+                // none where sides are gathered, where the patch has no direction to set off in
+                if gathered.as_ref().is_none_or(|g| length(sub(p, g.at)) > tol) {
+                    seeds.push((uv, p));
+                }
             }
         }
-        Some((Patch { net, seeds, period, poles }, size))
+        Some((Patch { net, seeds, period, poles, gathered, turned }, size))
     }
 
     /// The point at (u, v) and the derivatives there; u or v round again where the patch starts again.
@@ -726,10 +841,52 @@ impl Surface {
         }
     }
 
-    /// The surface closes on itself all round (a sphere between its poles, a torus): a face can be the whole of it.
+    /// The surface closes on itself all round (a sphere between its poles, a torus, a patch gathered to a point on every
+    /// side): a face can be the whole of it.
     fn closes(&self) -> bool {
         let [u, v] = self.period();
-        u.is_some() && (v.is_some() || matches!((self.pole(false), self.pole(true)), (Some(a), Some(b)) if a < b))
+        let poles = matches!((self.pole(false), self.pole(true)), (Some(a), Some(b)) if a < b);
+        (u.is_some() && (v.is_some() || poles)) || self.gathered().is_some_and(|(g, _)| g.sides.iter().all(|&s| s))
+    }
+
+    /// Where a B-spline patch's sides are gathered to a point, if they are, and the patch's u and v.
+    fn gathered(&self) -> Option<(&Gathered, [(f64, f64); 2])> {
+        match &self.kind {
+            Kind::Spline(p) => p.gathered.as_ref().map(|g| (g, p.net.ranges())),
+            _ => None,
+        }
+    }
+
+    /// The part of the surface a rectangular trim keeps, from its lowest u and v to its highest, on the (u, v) plane: `u`
+    /// and `v` each the trim's first and second value as the file gives the surface's parameters (angles in radians,
+    /// lengths in metres) and whether the trim runs the way the surface does. Along a way the surface closes round the
+    /// trim runs from its first value to its second its own way (all the way round when they are the same).
+    pub fn trim(&self, u: (f64, f64, bool), v: (f64, f64, bool)) -> ([f64; 2], [f64; 2]) {
+        // a patch turned a quarter has its u from the file's v, its v from the file's u run backwards
+        let (u, v) = match &self.kind {
+            Kind::Spline(p) if p.turned => (v, (-u.0, -u.1, !u.2)),
+            Kind::Offset(b, _) => return b.trim(u, v),
+            _ => (u, v),
+        };
+        let mut out = ([0.0; 2], [0.0; 2]);
+        for (k, ((a, b, along), period)) in [u, v].into_iter().zip(self.period()).enumerate() {
+            let span = |x: f64, p: f64| {
+                let x = x.rem_euclid(p);
+                if x == 0.0 {
+                    p
+                } else {
+                    x
+                }
+            };
+            let (lo, hi) = match period {
+                Some(p) if along => (a, a + span(b - a, p)),
+                Some(p) => (a - span(a - b, p), a),
+                None => (a.min(b), a.max(b)),
+            };
+            out.0[k] = lo;
+            out.1[k] = hi;
+        }
+        out
     }
 
     /// The lines of the grid of points inside a face from `lo` to `hi` (on the (u, v) plane), for u and for v: where they
@@ -845,14 +1002,32 @@ impl Poly {
         b
     }
 
-    /// The same loop started at its corner `k`; one that goes round (gaining `turn` of u on the way) stays unbroken.
-    fn from(&self, k: usize, turn: f64) -> Poly {
+    /// The same loop started at its corner `k`; one that goes round (moving by `turn` on the (u, v) plane on the way)
+    /// stays unbroken.
+    fn from(&self, k: usize, turn: [f64; 2]) -> Poly {
         let mut p = Poly { uv: self.uv[k..].to_vec(), ids: self.ids[k..].to_vec() };
         for (q, &id) in self.uv[..k].iter().zip(&self.ids[..k]) {
-            p.push([q[0] + turn, q[1]], id);
+            p.push(add(*q, turn), id);
         }
         p
     }
+
+    /// The loop moved by `d` on the (u, v) plane.
+    fn moved(&self, d: [f64; 2]) -> Poly {
+        Poly { uv: self.uv.iter().map(|q| add(*q, d)).collect(), ids: self.ids.clone() }
+    }
+}
+
+/// The sum of two vectors on the (u, v) plane.
+fn add(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+/// The vector `x` along u (k = 0) or along v (k = 1).
+fn along(k: usize, x: f64) -> [f64; 2] {
+    let mut d = [0.0; 2];
+    d[k] = x;
+    d
 }
 
 /// `a` within half of `period` of zero (as it is with none).
@@ -884,23 +1059,35 @@ fn along_pole(poly: &mut Poly, id: u32, v: f64, from: f64, to: f64, period: Opti
     }
 }
 
-/// A loop unwrapped onto the plane, with how many turns of u it goes round; one that goes round in v (round the tube of a
-/// torus) is refused. Where it passes a pole it goes along the pole the way that keeps the face on its left (`up_left`; on
-/// its right when not).
-fn unwrap(s: &Surface, ring: &[u32], pos: &[V3], tol: f64, up_left: bool) -> Result<(Poly, i32), String> {
+/// A loop unwrapped onto the plane, with how many turns it goes round in u and in v (round the tube of a torus). Where it
+/// passes a pole it goes along the pole the way that keeps the face on its left (`up_left`; on its right when not), and
+/// where it passes the point a patch's sides are gathered to, along those sides (that way where both ways are).
+fn unwrap(s: &Surface, ring: &[u32], pos: &[V3], tol: f64, up_left: bool) -> Result<(Poly, [i32; 2]), String> {
     let n = ring.len();
     let [pu, pv] = s.period();
-    let param = ring.iter().map(|&v| s.param(pos[v as usize], tol)).collect::<Result<Vec<_>, _>>()?;
+    let gathered = s.gathered();
+    // where each corner is: None at the point a patch's sides are gathered to
+    let param = ring
+        .iter()
+        .map(|&v| match gathered {
+            Some((g, _)) if length(sub(pos[v as usize], g.at)) <= tol => Ok(None),
+            _ => s.param(pos[v as usize], tol).map(Some),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     // start at a corner that is not on the axis
-    let k0 = param.iter().position(|p| p.0.is_some()).ok_or("a loop on the axis")?;
+    let k0 = param.iter().position(|p| matches!(p, Some((Some(_), _)))).ok_or("a loop on the axis")?;
     let mut poly = Poly { uv: Vec::with_capacity(n + 2), ids: Vec::with_capacity(n + 2) };
     let (mut u_now, mut v_now) = (0.0, 0.0);
     let (mut u0, mut v0) = (0.0, 0.0);
-    // a pole the loop has come to and not left yet: its vertex and v
+    // a pole the loop has come to and not left yet: its vertex and v; and the vertex of a gathered point likewise
     let mut pole: Option<(u32, f64)> = None;
+    let mut at_gathered: Option<u32> = None;
     for step in 0..n {
         let i = (k0 + step) % n;
-        let (u, v) = param[i];
+        let Some((u, v)) = param[i] else {
+            at_gathered.get_or_insert(ring[i]);
+            continue;
+        };
         let Some(u) = u else {
             // on the axis: a corner where the loop comes in (corners one after another on it are one)
             if pole.is_none() {
@@ -919,6 +1106,9 @@ fn unwrap(s: &Surface, ring: &[u32], pos: &[V3], tol: f64, up_left: bool) -> Res
             None if step == 0 => u,
             None => u_now + wrap(u - u_now, pu),
         };
+        if let (Some(id), Some((g, range))) = (at_gathered.take(), gathered) {
+            round_gathered(&mut poly, id, g, range, [u_now, v_now], [ux, vx], up_left);
+        }
         if step == 0 {
             (u0, v0) = (ux, vx);
         }
@@ -931,11 +1121,73 @@ fn unwrap(s: &Surface, ring: &[u32], pos: &[V3], tol: f64, up_left: bool) -> Res
         along_pole(&mut poly, id, vp, u_now, ux, pu);
         u_now = ux;
     }
-    let turns = |now: f64, first: f64, period: Option<f64>| period.map_or(0.0, |p| ((now + wrap(first - now, period) - first) / p).round());
-    if turns(v_now, v0, pv) != 0.0 {
-        return Err("a loop that goes round the tube of a torus".into());
+    if let (Some(id), Some((g, range))) = (at_gathered, gathered) {
+        round_gathered(&mut poly, id, g, range, [u_now, v_now], [u0, v0], up_left);
     }
-    Ok((poly, turns(u_now, u0, pu) as i32))
+    let turns = |now: f64, first: f64, period: Option<f64>| period.map_or(0.0, |p| ((now + wrap(first - now, period) - first) / p).round());
+    Ok((poly, [turns(u_now, u0, pu) as i32, turns(v_now, v0, pv) as i32]))
+}
+
+/// The corners along a patch's sides gathered to one point (each that point's vertex `id`), from where the loop comes to
+/// them (beside its corner `from`) to where it leaves them (beside `to`), round the patch the way that keeps the face on
+/// the loop's left (its right when not `up_left`). Where that way passes a side not gathered to the point, the other way:
+/// on a patch that does not close a face lies inside its loops whichever way they run, and the sides gathered are all in
+/// one stretch round the patch (each u side and v side gathered meet at a corner), so the other way passes none.
+fn round_gathered(
+    poly: &mut Poly,
+    id: u32,
+    g: &Gathered,
+    [(u0, u1), (v0, v1)]: [(f64, f64); 2],
+    from: [f64; 2],
+    to: [f64; 2],
+    up_left: bool,
+) {
+    // a place round the patch, s from 0 to 4: along v low (u growing), u high (v growing), v high, u low
+    let at = |s: f64| -> [f64; 2] {
+        let f = s - s.floor();
+        match s.floor().rem_euclid(4.0) as usize {
+            0 => [u0 + (u1 - u0) * f, v0],
+            1 => [u1, v0 + (v1 - v0) * f],
+            2 => [u1 - (u1 - u0) * f, v1],
+            _ => [u0, v1 - (v1 - v0) * f],
+        }
+    };
+    // the place on a gathered side nearest a corner
+    let place = |q: [f64; 2]| -> f64 {
+        let (fu, fv) = (((q[0] - u0) / (u1 - u0)).clamp(0.0, 1.0), ((q[1] - v0) / (v1 - v0)).clamp(0.0, 1.0));
+        let sides = [(fv, fu), (1.0 - fu, 1.0 + fv), (1.0 - fv, 3.0 - fu), (fu, 4.0 - fv)];
+        (0..4).filter(|&k| g.sides[k]).map(|k| sides[k]).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |(_, s)| s)
+    };
+    let (a, b) = (place(from), place(to));
+    // the way round from a to b (1 counter-clockwise, -1 clockwise): how far along it the patch's corners passed are and
+    // its end, and whether every side it passes is gathered
+    let path = |way: f64| -> (Vec<f64>, bool) {
+        let span = (way * (b - a)).rem_euclid(4.0);
+        let mut stops: Vec<f64> = (0..4).map(|c| (way * (c as f64 - a)).rem_euclid(4.0)).filter(|&t| t > 0.0 && t < span).collect();
+        stops.sort_by(f64::total_cmp);
+        stops.push(span);
+        let (mut last, mut gathered) = (0.0, true);
+        for &t in &stops {
+            if t > last {
+                gathered &= g.sides[(a + way * (last + t) / 2.0).floor().rem_euclid(4.0) as usize];
+            }
+            last = t;
+        }
+        (stops, gathered)
+    };
+    let way = if up_left { 1.0 } else { -1.0 };
+    let (way, stops) = match path(way) {
+        (stops, true) => (way, stops),
+        _ => (-way, path(-way).0),
+    };
+    poly.push(at(a), id);
+    let mut last = 0.0;
+    for t in stops {
+        if t > last {
+            poly.push(at(a + way * t), id);
+        }
+        last = t;
+    }
 }
 
 fn area(p: &[[f64; 2]]) -> f64 {
@@ -1119,33 +1371,74 @@ fn vertex_at(mesh: &mut Mesh, p: V3, tol: f64) -> u32 {
     }
 }
 
-/// New vertices where a cut from `a` to `b` on the (u, v) plane crosses the grid's lines, in order from `a`; none without a
-/// grid both ways (no points inside to meet).
-fn cut_points(s: &Surface, mesh: &mut Mesh, a: [f64; 2], b: [f64; 2], grid: &Grid) -> Poly {
+/// Where the stretch from `a` to `b` on the (u, v) plane crosses the grid's lines, in order from `a`.
+fn crossings(a: [f64; 2], b: [f64; 2], grid: &Grid) -> Vec<[f64; 2]> {
     let mut ts: Vec<f64> = Vec::new();
-    if grid.iter().all(Option::is_some) {
-        for (k, g) in grid.iter().enumerate() {
-            let Some((o, step)) = *g else { continue };
-            let (x0, x1) = (a[k].min(b[k]), a[k].max(b[k]));
-            if x1 - x0 <= 1e-9 * step {
-                continue;
-            }
-            for i in ((x0 - o) / step).floor() as i64..=((x1 - o) / step).ceil() as i64 {
-                let t = (o + i as f64 * step - a[k]) / (b[k] - a[k]);
-                if t > 1e-9 && t < 1.0 - 1e-9 {
-                    ts.push(t);
-                }
+    for (k, g) in grid.iter().enumerate() {
+        let Some((o, step)) = *g else { continue };
+        let (x0, x1) = (a[k].min(b[k]), a[k].max(b[k]));
+        if x1 - x0 <= 1e-9 * step {
+            continue;
+        }
+        for i in ((x0 - o) / step).floor() as i64..=((x1 - o) / step).ceil() as i64 {
+            let t = (o + i as f64 * step - a[k]) / (b[k] - a[k]);
+            if t > 1e-9 && t < 1.0 - 1e-9 {
+                ts.push(t);
             }
         }
     }
     ts.sort_by(f64::total_cmp);
     ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9);
+    ts.into_iter().map(|t| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]).collect()
+}
+
+/// New vertices where a cut from `a` to `b` on the (u, v) plane crosses the grid's lines, in order from `a`; none without a
+/// grid both ways (no points inside to meet).
+fn cut_points(s: &Surface, mesh: &mut Mesh, a: [f64; 2], b: [f64; 2], grid: &Grid) -> Poly {
     let mut p = Poly::default();
-    for t in ts {
-        let q = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        p.push(q, mesh.add_vertex(s.at(q[0], q[1])));
+    if grid.iter().all(Option::is_some) {
+        for q in crossings(a, b, grid) {
+            p.push(q, mesh.add_vertex(s.at(q[0], q[1])));
+        }
     }
     p
+}
+
+/// Whether the stretch from `a` to `b` on the (u, v) plane meets the loop anywhere but at `a`: an edge of it, or of its
+/// copies one turn either way when it goes round (`turn` how far it moves once round).
+fn meets(poly: &Poly, turn: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    let cross = |x: [f64; 2], y: [f64; 2]| x[0] * y[1] - x[1] * y[0];
+    let r = [b[0] - a[0], b[1] - a[1]];
+    let rr = r[0] * r[0] + r[1] * r[1];
+    let n = poly.uv.len();
+    let copies: &[f64] = if turn == [0.0; 2] { &[0.0] } else { &[-1.0, 0.0, 1.0] };
+    let tiny = 1e-9;
+    for &m in copies {
+        let d = [turn[0] * m, turn[1] * m];
+        for i in 0..n {
+            let p = add(poly.uv[i], d);
+            let q = if i + 1 < n { add(poly.uv[i + 1], d) } else { add(add(poly.uv[0], turn), d) };
+            let e = [q[0] - p[0], q[1] - p[1]];
+            let ap = [p[0] - a[0], p[1] - a[1]];
+            let den = cross(r, e);
+            let hit = if den.abs() > tiny * rr.sqrt() * e[0].hypot(e[1]) {
+                // across: where on each they cross
+                let (t, w) = (cross(ap, e) / den, cross(ap, r) / den);
+                t > tiny && t <= 1.0 + tiny && (-tiny..=1.0 + tiny).contains(&w)
+            } else if cross(ap, r).abs() <= tiny * rr {
+                // along the same line: any of the edge past `a`
+                let aq = [q[0] - a[0], q[1] - a[1]];
+                let (tp, tq) = ((ap[0] * r[0] + ap[1] * r[1]) / rr, (aq[0] * r[0] + aq[1] * r[1]) / rr);
+                tp.max(tq) > tiny && tp.min(tq) <= 1.0
+            } else {
+                false
+            };
+            if hit {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Where to cut a surface that closes round on itself open, in u (k = 0) or v (k = 1): of the grid's lines (`step` apart
@@ -1177,12 +1470,16 @@ fn capped(
     if (vp - mean).signum() != if up { 1.0 } else { -1.0 } {
         return Err("a loop round the axis that opens away from the pole".into());
     }
-    let k = best(poly.uv.len(), |i| clear_of(holes, 0, poly.uv[i][0], poly.uv[i][0], period));
+    let turn = *turns as f64 * period;
+    // a corner the line to the pole leaves without running along the loop or across it again
+    let free: Vec<usize> = (0..poly.uv.len()).filter(|&i| !meets(poly, [turn, 0.0], poly.uv[i], [poly.uv[i][0], vp])).collect();
+    let k = *free
+        .get(best(free.len(), |i| clear_of(holes, 0, poly.uv[free[i]][0], poly.uv[free[i]][0], period)))
+        .ok_or("the loop across every line from it to the pole")?;
     if clear_of(holes, 0, poly.uv[k][0], poly.uv[k][0], period) <= 0.0 {
         return Err("a hole across every line from the loop to the pole".into());
     }
-    let turn = *turns as f64 * period;
-    let a = poly.from(k, turn);
+    let a = poly.from(k, [turn, 0.0]);
     let pole = vertex_at(mesh, s.at(0.0, vp), tol);
     let (start, end) = (a.uv[0], a.uv[0][0] + turn);
     let b = a.bounds();
@@ -1221,41 +1518,59 @@ fn capped(
     Ok((out, grid))
 }
 
-/// The band between two loops that go round the axis opposite ways, cut open from a corner of one to the corner of the other
-/// nearest it in u: the shortest such cut that crosses no hole (of those, the farthest from them); and the face's grid.
-fn band(s: &Surface, mesh: &mut Mesh, winding: &[(Poly, i32)], holes: &[Poly]) -> Result<(Poly, Grid), String> {
+/// The band between two loops that go round the surface opposite ways along u (k = 0: round the axis) or v (k = 1: round
+/// the tube of a torus), cut open from a corner of one to the corner of the other nearest it that way: the shortest such cut
+/// that crosses no hole and neither loop (of those, the farthest from the holes); and the face's grid. Where the surface
+/// closes round the other way too, the band is on the side of the first loop the face is (`up_left`: on its left).
+fn band(s: &Surface, mesh: &mut Mesh, winding: &[(Poly, i32)], holes: &[Poly], k: usize, up_left: bool) -> Result<(Poly, Grid), String> {
     let ((a, wa), (b, wb)) = (&winding[0], &winding[1]);
     if wa + wb != 0 {
-        return Err("two loops that go round the axis the same way".into());
+        return Err("two loops that go round the same way".into());
     }
-    let period = s.period()[0].ok_or("a loop round a surface that does not close")?;
+    let [period, across] = if k == 0 { s.period() } else { [s.period()[1], s.period()[0]] };
+    let period = period.ok_or("a loop round a surface that does not close")?;
+    let j = 1 - k;
+    let mut b = b.clone();
+    if let Some(p) = across {
+        // left of a loop going the way u grows is towards larger v, of one going the way v grows towards smaller u
+        let side = (*wa as f64) * if k == 0 { 1.0 } else { -1.0 } * if up_left { 1.0 } else { -1.0 };
+        let mean = |p: &Poly| p.uv.iter().map(|q| q[j]).sum::<f64>() / p.uv.len() as f64;
+        let gap = mean(&b) - mean(a);
+        b = b.moved(along(j, side * (side * gap).rem_euclid(p) - gap));
+    }
+    let (ta, tb) = (along(k, *wa as f64 * period), along(k, *wb as f64 * period));
     let mut pick: Option<(f64, f64, usize, usize)> = None;
     for (i, qa) in a.uv.iter().enumerate() {
-        let nearest = b.uv.iter().enumerate().map(|(j, qb)| (j, wrap(qb[0] - qa[0], Some(period))));
-        let Some((j, du)) = nearest.min_by(|x, y| x.1.abs().total_cmp(&y.1.abs())) else { continue };
-        let clear = clear_of(holes, 0, qa[0], qa[0] + du, period);
+        let nearest = b.uv.iter().enumerate().map(|(n, qb)| (n, wrap(qb[k] - qa[k], Some(period))));
+        let Some((n, d)) = nearest.min_by(|x, y| x.1.abs().total_cmp(&y.1.abs())) else { continue };
+        let clear = clear_of(holes, k, qa[k], qa[k] + d, period);
         if clear <= 0.0 {
+            continue;
+        }
+        // the cut from A's corner to B's, B moved round by whole turns to meet it
+        let shifted = b.moved(along(k, qa[k] + d - b.uv[n][k]));
+        let end = shifted.uv[n];
+        if meets(a, ta, *qa, end) || meets(&shifted, tb, end, *qa) {
             continue;
         }
         let better = match pick {
             None => true,
-            Some((l, c, ..)) => du.abs() < l - 1e-12 || (du.abs() <= l + 1e-12 && clear > c),
+            Some((l, c, ..)) => d.abs() < l - 1e-12 || (d.abs() <= l + 1e-12 && clear > c),
         };
         if better {
-            pick = Some((du.abs(), clear, i, j));
+            pick = Some((d.abs(), clear, i, n));
         }
     }
-    let (_, _, i, j) = pick.ok_or("a hole across every way to cut the band open")?;
-    let (wa, wb) = (*wa as f64 * period, *wb as f64 * period);
-    let (a, b) = (a.from(i, wa), b.from(j, wb));
+    let (_, _, i, n) = pick.ok_or("a hole or a loop across every way to cut the band open")?;
+    let (a, b) = (a.from(i, ta), b.from(n, tb));
     // A once round, across to B, B once round back, and across to where A began
-    let shift = period * ((a.uv[0][0] + wa - b.uv[0][0]) / period).round();
-    let (a_end, b_start) = ([a.uv[0][0] + wa, a.uv[0][1]], [b.uv[0][0] + shift, b.uv[0][1]]);
-    let b_end = [b_start[0] + wb, b_start[1]];
+    let shift = along(k, period * ((a.uv[0][k] + ta[k] - b.uv[0][k]) / period).round());
+    let (a_end, b_start) = (add(a.uv[0], ta), add(b.uv[0], shift));
+    let b_end = add(b_start, tb);
     let mut body = a.clone();
     body.push(a_end, a.ids[0]);
     for (q, &id) in b.uv.iter().zip(&b.ids) {
-        body.push([q[0] + shift, q[1]], id);
+        body.push(add(*q, shift), id);
     }
     body.push(b_end, b.ids[0]);
     let bb = body.bounds();
@@ -1267,11 +1582,11 @@ fn band(s: &Surface, mesh: &mut Mesh, winding: &[(Poly, i32)], holes: &[Poly]) -
         out.push(*q, id);
     }
     for (q, &id) in b.uv.iter().zip(&b.ids) {
-        out.push([q[0] + shift, q[1]], id);
+        out.push(add(*q, shift), id);
     }
     out.push(b_end, b.ids[0]);
     for (q, &id) in side.uv.iter().zip(&side.ids).rev() {
-        out.push([q[0] - wa, q[1]], id);
+        out.push([q[0] - ta[0], q[1] - ta[1]], id);
     }
     Ok((out, grid))
 }
@@ -1280,6 +1595,20 @@ fn band(s: &Surface, mesh: &mut Mesh, winding: &[(Poly, i32)], holes: &[Poly]) -
 /// sphere), once round each way on one closed both ways (a torus). The cut follows the grid's lines, the farthest from the
 /// holes; its corners are new vertices, the poles found or added. With it, the face's grid.
 fn whole(s: &Surface, mesh: &mut Mesh, holes: &[Poly], tol: f64) -> Result<(Poly, Grid), String> {
+    if let Some((g, [(u0, u1), (v0, v1)])) = s.gathered() {
+        // a patch gathered to a point on every side: its sides, on the grid's lines, all that point
+        let grid = s.steps([u0, v0], [u1, v1]);
+        let id = vertex_at(mesh, g.at, tol);
+        let corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        let mut out = Poly::default();
+        for c in 0..4 {
+            let (a, b) = (corners[c], corners[(c + 1) % 4]);
+            for q in std::iter::once(a).chain(crossings(a, b, &grid)) {
+                out.push(q, id);
+            }
+        }
+        return Ok((out, grid));
+    }
     let open = "no loops, on a surface that does not close";
     let [pu, pv] = s.period();
     let pu = pu.ok_or(open)?;
@@ -1360,25 +1689,54 @@ pub(super) fn tessellate(
     made
 }
 
+/// Triangles filling the part of `s` from `lo` to `hi` on the (u, v) plane, as a face with no loops of its own on a trimmed
+/// surface is: its sides on the true surface (their corners and where the grid's lines cross them, found or added in
+/// `mesh`, one vertex where a side closes to a point or the ends of a whole turn meet), facing along the surface's normal.
+pub(super) fn tessellate_trim(s: &Surface, mesh: &mut Mesh, lo: [f64; 2], hi: [f64; 2]) -> Result<Vec<[u32; 3]>, String> {
+    let start = mesh.positions.len();
+    let made = trimmed(s, mesh, lo, hi);
+    if made.is_err() {
+        mesh.positions.truncate(start);
+    }
+    made
+}
+
+fn trimmed(s: &Surface, mesh: &mut Mesh, lo: [f64; 2], hi: [f64; 2]) -> Result<Vec<[u32; 3]>, String> {
+    if !(lo[0] < hi[0] && lo[1] < hi[1] && hi.iter().chain(&lo).all(|x| x.is_finite())) {
+        return Err("a trim of no area".into());
+    }
+    let tol = 1e-7 * s.size();
+    let grid = s.steps(lo, hi);
+    let corners = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
+    let mut out = Poly::default();
+    for c in 0..4 {
+        let (a, b) = (corners[c], corners[(c + 1) % 4]);
+        for q in std::iter::once(a).chain(crossings(a, b, &grid)) {
+            out.push(q, vertex_at(mesh, s.at(q[0], q[1]), tol));
+        }
+    }
+    triangles(s, mesh, vec![out], &grid)
+}
+
 /// Whether a loop read off the surface goes round the face, the face on the `side` given by its sign: once round it, on
-/// the (u, v) plane, without going round the axis.
-fn goes_round((poly, turns): &(Poly, i32), side: f64) -> bool {
-    *turns == 0 && area(&poly.uv) * side > 0.0
+/// the (u, v) plane, without going round the surface either way.
+fn goes_round((poly, turns): &(Poly, [i32; 2]), side: f64) -> bool {
+    *turns == [0, 0] && area(&poly.uv) * side > 0.0
 }
 
 fn fill(s: &Surface, mesh: &mut Mesh, loops: &[Vec<u32>], outer: Option<usize>, up_left: bool) -> Result<(Vec<[u32; 3]>, bool), String> {
     let reach = loops.iter().map(|r| super::extent(&mesh.positions, r)).fold(0.0, f64::max);
     let tol = 1e-7 * s.size().max(reach);
-    let [pu, pv] = s.period();
     let side = if up_left { 1.0 } else { -1.0 };
     let mut reads = loops.iter().map(|r| unwrap(s, r, &mesh.positions, tol, up_left)).collect::<Result<Vec<_>, _>>()?;
     // on a surface that closes on itself a loop's way round says which side of it the face is; but as on a plane, the face
     // lies inside the loop the file marks as its outer bound whichever way that loop runs: one that does not go round the
     // face is read the other way round (along a pole the other way too), when that makes it go round the face and no other
-    // loop goes round the axis
+    // loop goes round the surface. With no outer bound given, the loops are read as the face's sense says (the caller's
+    // way to read a face as the side of its outer bound away from its inside, as a sphere less a cap is)
     let mut turned = None;
     if let Some(k) = outer.filter(|_| s.closes()) {
-        if !goes_round(&reads[k], side) && reads.iter().enumerate().all(|(i, r)| i == k || r.1 == 0) {
+        if !goes_round(&reads[k], side) && reads.iter().enumerate().all(|(i, r)| i == k || r.1 == [0, 0]) {
             let other = unwrap(s, &loops[k], &mesh.positions, tol, !up_left)?;
             if goes_round(&other, -side) {
                 reads[k] = other;
@@ -1387,18 +1745,18 @@ fn fill(s: &Surface, mesh: &mut Mesh, loops: &[Vec<u32>], outer: Option<usize>, 
         }
     }
     let mut closed: Vec<Poly> = Vec::new();
-    let mut winding: Vec<(Poly, i32)> = Vec::new();
+    // the loops that go round in u (round the axis), and in v (round a torus's tube)
+    let mut winding: [Vec<(Poly, i32)>; 2] = [Vec::new(), Vec::new()];
     for (poly, turns) in reads {
-        if turns == 0 {
-            closed.push(poly);
-        } else if turns.abs() == 1 {
-            winding.push((poly, turns));
-        } else {
-            return Err("a loop that goes round more than once".into());
+        match turns {
+            [0, 0] => closed.push(poly),
+            [t, 0] | [0, t] if t.abs() == 1 => winding[(turns[1] != 0) as usize].push((poly, t)),
+            [_, 0] | [0, _] => return Err("a loop that goes round more than once".into()),
+            _ => return Err("a loop that goes round the axis and the tube at once".into()),
         }
     }
-    let (outline, grid) = match winding.len() {
-        0 => {
+    let (outline, grid) = match (winding[0].len(), winding[1].len()) {
+        (0, 0) => {
             // on a surface that closes on itself a loop round the face's own side is an outline (the outer bound read the
             // other way round above first: every loop is closed here, so it keeps its number); with none, the face is all
             // of the surface but its holes. Elsewhere loops may be written either way round, and the biggest is
@@ -1413,14 +1771,25 @@ fn fill(s: &Surface, mesh: &mut Mesh, loops: &[Vec<u32>], outer: Option<usize>, 
                 None => return Err("no loops".into()),
             }
         }
-        1 => capped(s, mesh, &winding[0], &closed, up_left, tol)?,
-        2 => band(s, mesh, &winding, &closed)?,
-        _ => return Err("more than two loops round the axis".into()),
+        (1, 0) => capped(s, mesh, &winding[0][0], &closed, up_left, tol)?,
+        (2, 0) => band(s, mesh, &winding[0], &closed, 0, up_left)?,
+        (0, 2) => band(s, mesh, &winding[1], &closed, 1, up_left)?,
+        (0, 1) => return Err("a loop round the tube with no loop across from it".into()),
+        (0, _) => return Err("more than two loops round the tube".into()),
+        (_, 0) => return Err("more than two loops round the axis".into()),
+        _ => return Err("loops round the axis and round the tube together".into()),
     };
-    // the rest are holes: turned by whole turns to lie beside the outline, and none may reach past it
-    let outer = outline.bounds();
     let mut polys = vec![outline];
-    for mut h in closed {
+    polys.extend(closed);
+    Ok((triangles(s, mesh, polys, &grid)?, turned.is_some()))
+}
+
+/// Triangles filling the outline `polys[0]` less the holes after it (moved by whole turns to lie beside it; none may reach
+/// past it), on the grid's points inside, facing along the surface's normal.
+fn triangles(s: &Surface, mesh: &mut Mesh, mut polys: Vec<Poly>, grid: &Grid) -> Result<Vec<[u32; 3]>, String> {
+    let [pu, pv] = s.period();
+    let outer = polys.first().ok_or("no loops")?.bounds();
+    for h in polys.iter_mut().skip(1) {
         let hb = h.bounds();
         let shift = |k: usize, period: Option<f64>| {
             period.map_or(0.0, |p| p * (((outer[k] + outer[k + 2]) - (hb[k] + hb[k + 2])) / (2.0 * p)).round())
@@ -1434,7 +1803,6 @@ fn fill(s: &Surface, mesh: &mut Mesh, loops: &[Vec<u32>], outer: Option<usize>, 
         if hb[0] < outer[0] - e(0) || hb[2] > outer[2] + e(0) || hb[1] < outer[1] - e(1) || hb[3] > outer[3] + e(1) {
             return Err("a hole that reaches past the face's outline in a way not read yet".into());
         }
-        polys.push(h);
     }
     // the plane the triangulation is made in
     let (lo, hi) = ([outer[0], outer[1]], [outer[2], outer[3]]);
@@ -1522,7 +1890,7 @@ fn fill(s: &Surface, mesh: &mut Mesh, loops: &[Vec<u32>], outer: Option<usize>, 
     if out.is_empty() {
         return Err("no area".into());
     }
-    Ok((out, turned.is_some()))
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1548,12 +1916,12 @@ mod tests {
         let pos = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         // the face on its left, out of the sphere: the eighth, a quarter turn of u by a quarter turn of v
         let (eighth, turns) = unwrap(&s, &[0, 1, 2], &pos, 1e-9, true).unwrap();
-        assert_eq!(turns, 0);
+        assert_eq!(turns, [0, 0]);
         assert!((area(&eighth.uv) - PI * PI / 4.0).abs() < 1e-12, "{eighth:?}");
         assert!(eighth.uv.iter().all(|q| (0.0..=PI / 2.0 + 1e-12).contains(&q[0])), "{eighth:?}");
         // the face on its right: the rest, round the axis once, to be closed through the south pole
         let (rest, turns) = unwrap(&s, &[0, 1, 2], &pos, 1e-9, false).unwrap();
-        assert_eq!(turns, 1);
+        assert_eq!(turns, [1, 0]);
         assert!((rest.uv.last().unwrap()[0] - TAU).abs() < 1e-12, "{rest:?}");
     }
 
