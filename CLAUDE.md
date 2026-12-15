@@ -67,11 +67,19 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   model copied and cut loose from its document (rules are plain numbers, `RuleValues`); `util.rs` the error type and 4x4
   helpers it needs. Rust 2024 edition for this crate only. Dependencies and this crate are optimised in debug builds
   (root `Cargo.toml`), or its tests take minutes. STEP comes from `kernel::step_export` (AP242, true cylinders).
-- `crates/daedalus-fea`: stress testing (linear static FEA). `voxel` fills a closed part with cubes, `hex8` the cube element
+- `crates/daedalus-fea`: stress testing (linear static FEA) and heat. `voxel` fills a closed part with cubes, `hex8` the cube element
   (8-node brick with Wilson's incompatible modes, condensed once; corner strains with the bubbles in), `solve` K u = f by
-  Jacobi-preconditioned conjugate gradients without storing K, `material` typical presets; `run` matches supports and loads to
-  model faces and reports peak von Mises, safety factor, deflection, reactions and the coloured surface, for each of the study's load
-  cases (one cube grid and set of supports, a solve per case). `shell`: a flat plate (thin prism, flat top and bottom) is made of
+  Jacobi-preconditioned conjugate gradients without storing K (`conjugate_gradients` is shared with the heat study), `material`
+  typical presets (stiffness, strength, density, conductivity, specific heat, expansion); `run` matches supports (held, or sliding:
+  held only across a face square to an axis) and loads to model faces and reports peak von Mises, safety factor, deflection,
+  reactions and the coloured surface, for each of the study's load cases (one cube grid and set of supports, a solve per case). A
+  case's `temperature` (one for the part, or a heat study's `field`, read by trilinear interpolation, and where another cube
+  size's stair steps stand out further, the nearest point's up to two of each study's cubes away) loads the cubes with their
+  thermal strain α (T - T_ref), bubbles included; a plate with sliding supports or a temperature goes to cubes. `thermal`: heat on
+  the same cubes (one temperature per corner, `hex8::unit_conductance`): faces held at a temperature, convection and heat in
+  through faces (each face's squares scaled to its true area), heat made inside; steady by the shared conjugate gradients, over time by
+  implicit Euler with lumped capacity; it reports the heat through each condition and the `field` for a stress case (no viewer
+  panel yet). `shell`: a flat plate (thin prism, flat top and bottom) is made of
   rectangular shell elements instead (membrane Q4 with incompatible modes + Mindlin plate with MITC4 shear, banded Cholesky, one
   factor for all cases); bent or stepped sheets still go to the cubes. No dependencies.
 - `crates/daedalus-viewer`: wgpu 24 + winit 0.30 + egui 0.31 (pinned together on purpose; egui 0.32 needs wgpu 25).

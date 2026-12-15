@@ -421,6 +421,7 @@ impl Stress {
                     vec![]
                 },
                 gravity: c.gravity.then_some([0.0, 0.0, -9.80665]),
+                temperature: None,
             })
             .collect();
         let part = self.part.clone();
