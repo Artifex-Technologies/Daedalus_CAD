@@ -1938,8 +1938,8 @@ impl Tools {
             (Tool::SheetConvert, _) => "Click a face of a solid group (it stays put), then each edge that becomes a bend; then Convert in the Sheet Metal panel.",
             (Tool::Hole, _) => "Click a flat face of a sheet-metal part, bent or not: a hole or cut-out centred there (shape and size: Sheet Metal panel, 3D tab).",
             (Tool::Fold, _) => "Click two points on a face of a sheet-metal part: the line to fold along (the side away from the larger part moves). Fold or jog, angle and step: Sheet Metal panel, 3D tab.",
-            (Tool::Chamfer, _) => "Click the edges of a solid to cut (click one again to let it go; Select picks edges too), then type the distance across the faces and press Enter. Edges that share a corner: one at a time.",
-            (Tool::Fillet, _) => "Click the edges of a solid to round (click one again to let it go), then type the radius and press Enter. A number followed by s sets the arc's segments. Edges that share a corner: one at a time.",
+            (Tool::Chamfer, _) => "Click the edges of a solid to cut (click one again to let it go; Select picks edges too), then type the distance across the faces and press Enter. Edges that meet at a corner: pick them together.",
+            (Tool::Fillet, _) => "Click the edges of a solid to round (click one again to let it go), then type the radius and press Enter. A number followed by s sets the arc's segments. Edges that meet at a corner: pick them together.",
             (Tool::Trim, _) => "Click a line where it is to go: the stretch between the crossings either side of the click is taken away (to the end of the line where nothing crosses that side).",
             (Tool::Extend, _) => "Click a line near the end to lengthen: it runs to the first line or edge it would meet, and closes the face that completes.",
             (Tool::Stress, _) => "Click a solid group or component to test, then the faces that hold it (supports) and the faces that are pushed (loads); then Run in the Stress Test panel.",
@@ -3403,5 +3403,29 @@ mod tests {
         // the same edge clicked again lets go
         t.select_edge(edge, true, true);
         assert!(t.edges.is_empty());
+    }
+
+    #[test]
+    fn the_edges_at_a_corner_are_picked_together_as_the_hint_says() {
+        let mut m = Model::new();
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(f, 1.0).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let at = |p: [f64; 3]| mesh.positions.iter().position(|&q| q == p).unwrap() as u32;
+        let corner = at([1.0, 0.0, 1.0]);
+        let edges = [[corner, at([0.0, 0.0, 1.0])], [corner, at([1.0, 1.0, 1.0])], [corner, at([1.0, 0.0, 0.0])]];
+        let mut t = Tools::default();
+        // three strips and the corner: a triangle, or a piece of a ball in 8 x 8 triangles
+        for (tool, faces) in [(Tool::Chamfer, 6 + 3 + 1), (Tool::Fillet, 6 + 3 * 8 + 8 * 8)] {
+            t.set_tool(tool);
+            assert!(t.status().contains("Edges that meet at a corner: pick them together."), "{}", t.status());
+            for e in edges {
+                t.select_edge(e, true, true);
+            }
+            t.type_entry(&mut m, "0.2").unwrap();
+            assert_eq!(m.mesh().face_count(), faces);
+            assert!(m.mesh().is_closed());
+            assert!(m.undo());
+        }
     }
 }

@@ -75,7 +75,8 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   rectangular shell elements instead (membrane Q4 with incompatible modes + Mindlin plate with MITC4 shear, banded Cholesky, one
   factor for all cases); bent or stepped sheets still go to the cubes. No dependencies.
 - `crates/daedalus-viewer`: wgpu 24 + winit 0.30 + egui 0.31 (pinned together on purpose; egui 0.32 needs wgpu 25).
-  `tools.rs` is the GPU-free tool state machine (unit-tested); `render.rs` GPU; `ui.rs` egui chrome; `main.rs` events,
+  `tools.rs` is the GPU-free tool state machine (unit-tested); `edgepick.rs` the edge under the mouse and how far along it a
+  click is (GPU-free, tested with a camera and a model); `render.rs` GPU; `ui.rs` egui chrome; `main.rs` events,
   snapping and the document (open, save, unsaved changes); `filedlg.rs` the built-in file browser (no GTK/Qt dialog);
   `portal.rs` the desktop's own open/save dialog (XDG FileChooser portal: Minos on Yggdrasil; the built-in `filedlg.rs` when
   there is no portal); `icons.rs` the toolbar's vector icons (thin line art in the theme's text colour, a few orange accents; no image files; our own drawings: IngeTrazo's look was the reference, from a screenshot only); `settings.rs` units and toolbar side;
