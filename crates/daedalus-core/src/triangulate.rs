@@ -1,6 +1,10 @@
 //! Ear-clipping triangulation of planar polygons, so concave faces (an L-shaped
 //! room drawn with the Line tool) render, pick and export correctly.
 
+mod bridge;
+
+use bridge::bridged;
+
 /// Triangulates one planar face ring (vertex indices into `positions`) by ear
 /// clipping. Triangles keep the ring's winding. Degenerate input falls back to
 /// a fan so that every face still produces `ring.len() - 2` triangles.
@@ -79,210 +83,6 @@ fn without_folds(tris: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
         }
     }
     out
-}
-
-/// The outline of a face with holes with every hole joined to it (see [`triangulate_with_holes`]), and its points flattened
-/// (counter-clockwise).
-fn bridged(positions: &[[f64; 3]], outer: &[u32], holes: &[Vec<u32>]) -> (Vec<u32>, Vec<[f64; 2]>) {
-    let (ax, ay) = match dominant_axis(newell(positions, outer)) {
-        0 => (1, 2),
-        1 => (2, 0),
-        _ => (0, 1),
-    };
-    let flat = |v: u32| {
-        let p = positions[v as usize];
-        [p[ax], p[ay]]
-    };
-    let area = |r: &[u32]| signed_area_2d(&r.iter().map(|&v| flat(v)).collect::<Vec<_>>());
-    // worked with the outline counter-clockwise (x mirrored if it is not) and every hole clockwise
-    let mirror = if area(outer) < 0.0 { -1.0 } else { 1.0 };
-    let pt = |v: u32| {
-        let q = flat(v);
-        [q[0] * mirror, q[1]]
-    };
-    // the outline as it grows, and its points
-    let mut ring: Vec<u32> = outer.to_vec();
-    let mut at: Vec<[f64; 2]> = ring.iter().map(|&v| pt(v)).collect();
-    let mut hs: Vec<Vec<u32>> = holes
-        .iter()
-        .filter(|h| h.len() >= 3)
-        .map(|h| {
-            let mut h = h.clone();
-            if area(&h) * mirror > 0.0 {
-                h.reverse();
-            }
-            h
-        })
-        .collect();
-    let reach = |h: &Vec<u32>| h.iter().map(|&v| pt(v)[0]).fold(f64::MIN, f64::max);
-    hs.sort_by(|a, b| reach(b).total_cmp(&reach(a)));
-    // the holes through each vertex that two loops share (holes touching each other or the outline at a corner)
-    let mut through: Vec<(u32, usize)> =
-        outer.iter().map(|&v| (v, usize::MAX)).chain(hs.iter().enumerate().flat_map(|(i, h)| h.iter().map(move |&v| (v, i)))).collect();
-    through.sort_unstable();
-    through.dedup();
-    let touching: std::collections::HashMap<u32, Vec<usize>> = through
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter(|w| w.len() > 1)
-        .map(|w| (w[0].0, w.iter().filter(|e| e.1 != usize::MAX).map(|e| e.1).collect()))
-        .collect();
-    let mut done = vec![false; hs.len()];
-    // the loops just joined (None: the outline), whose shared corners may hold holes still to join
-    let mut fresh: Vec<Option<usize>> = if touching.is_empty() { Vec::new() } else { vec![None] };
-    let mut next = 0;
-    loop {
-        // a hole touching the outline as it is so far (a corner both run through) is joined there, with no bridge: bridged
-        // elsewhere, the outline would pass that corner once along each loop, and the face's two corners there would overlap
-        while let Some(l) = fresh.pop() {
-            for &v in l.map_or(outer, |i| hs[i].as_slice()) {
-                for &j in touching.get(&v).map_or(&[][..], Vec::as_slice) {
-                    if !done[j] && join_at(&mut ring, &mut at, &hs[j], v, &pt) {
-                        done[j] = true;
-                        fresh.push(Some(j));
-                    }
-                }
-            }
-        }
-        // then the hole reaching furthest along x of those left, bridged
-        while next < hs.len() && done[next] {
-            next += 1;
-        }
-        let Some(h) = hs.get(next) else { break };
-        done[next] = true;
-        if !touching.is_empty() {
-            fresh.push(Some(next));
-        }
-        // M: the hole's corner furthest along x
-        let mi = (0..h.len()).max_by(|&a, &b| pt(h[a])[0].total_cmp(&pt(h[b])[0])).expect("three corners");
-        let m = pt(h[mi]);
-        let n = ring.len();
-        // the nearest edge of the outline (holes joined so far included) met by a ray from M along +x
-        let mut hit: Option<(f64, usize)> = None;
-        for (i, (&a, &b)) in at.iter().zip(at.iter().cycle().skip(1)).enumerate() {
-            if (a[1] - m[1]) * (b[1] - m[1]) > 0.0 || a[1] == b[1] {
-                continue;
-            }
-            let x = a[0] + (m[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-            if x >= m[0] && hit.is_none_or(|(bx, _)| x < bx) {
-                hit = Some((x, i));
-            }
-        }
-        let pi = match hit {
-            // the ray meets the edge at its end: that corner itself (the triangle M, I, P has no area, and the corners
-            // further along the ray would all count as blocking it)
-            Some((_, i)) if at[i][1] == m[1] => i,
-            Some((_, i)) if at[(i + 1) % n][1] == m[1] => (i + 1) % n,
-            Some((x, i)) => {
-                let j = (i + 1) % n;
-                // the end of that edge further along x, unless another corner inside the triangle M, I, P would block the
-                // bridge: then the one of those at the smallest angle from the ray
-                let p = if at[i][0] >= at[j][0] { i } else { j };
-                let (pp, ip) = (at[p], [x, m[1]]);
-                let blocking = (0..n).filter(|&k| k != p && ring[k] != ring[p] && at[k][0] > m[0] && in_triangle(at[k], m, ip, pp)).min_by(
-                    |&a, &b| {
-                        let ang = |k: usize| {
-                            let q = at[k];
-                            ((q[1] - m[1]).abs() / (q[0] - m[0]), (q[0] - m[0]).powi(2) + (q[1] - m[1]).powi(2))
-                        };
-                        ang(a).partial_cmp(&ang(b)).unwrap_or(std::cmp::Ordering::Equal)
-                    },
-                );
-                blocking.unwrap_or(p)
-            }
-            // nothing to the right (a hole touching the outline): the nearest corner
-            None => (0..n)
-                .min_by(|&a, &b| {
-                    let d = |k: usize| (at[k][0] - m[0]).powi(2) + (at[k][1] - m[1]).powi(2);
-                    d(a).total_cmp(&d(b))
-                })
-                .expect("an outline"),
-        };
-        // the corner may be on the outline twice (a bridge to an earlier hole left from it): the copy whose corner opens
-        // toward M, or the new bridge would cross the old one
-        let pi = {
-            let v = ring[pi];
-            let copies: Vec<usize> = (0..n).filter(|&k| ring[k] == v).collect();
-            copies.iter().copied().find(|&k| in_cone(at[(k + n - 1) % n], at[k], at[(k + 1) % n], m)).unwrap_or(pi)
-        };
-        // where two edges meet the ray within rounding of each other (a hole a hair from another), the rounded meeting points
-        // can pick the wrong one: a bridge that is not clear goes to the nearest corner right of M that is
-        let pi = if clear(&at, m, pi) {
-            pi
-        } else {
-            let d = |k: usize| (at[k][0] - m[0]).powi(2) + (at[k][1] - m[1]).powi(2);
-            let mut right: Vec<usize> = (0..n).filter(|&k| at[k][0] > m[0]).collect();
-            right.sort_by(|&a, &b| d(a).total_cmp(&d(b)).then(a.cmp(&b)));
-            right.into_iter().find(|&k| clear(&at, m, k)).unwrap_or(pi)
-        };
-        // the hole from M round to M again, between the bridge's two sides
-        let walk: Vec<u32> = h[mi..].iter().chain(&h[..mi]).copied().chain([h[mi]]).collect();
-        let mut joined = Vec::with_capacity(n + walk.len());
-        joined.extend_from_slice(&ring[..=pi]);
-        joined.extend_from_slice(&walk);
-        joined.extend_from_slice(&ring[pi..]);
-        let mut joined_at = Vec::with_capacity(joined.len());
-        joined_at.extend_from_slice(&at[..=pi]);
-        joined_at.extend(walk.iter().map(|&v| pt(v)));
-        joined_at.extend_from_slice(&at[pi..]);
-        (ring, at) = (joined, joined_at);
-    }
-    (ring, at)
-}
-
-/// Joins `hole` (clockwise, its points from `pt`) into the outline `ring` (points `at`) at vertex `v`, which both run through:
-/// at the place of `v` in the outline whose corner holds the hole's corner there, the hole is walked from `v` round to `v`
-/// again. False, and nothing changed, when no place of `v` holds it.
-fn join_at(ring: &mut Vec<u32>, at: &mut Vec<[f64; 2]>, hole: &[u32], v: u32, pt: &impl Fn(u32) -> [f64; 2]) -> bool {
-    let (n, m) = (ring.len(), hole.len());
-    let place = (0..n).filter(|&k| ring[k] == v).find_map(|k| {
-        let (prev, here, next) = (at[(k + n - 1) % n], at[k], at[(k + 1) % n]);
-        let holds = |j: usize| in_cone(prev, here, next, pt(hole[(j + 1) % m])) && in_cone(prev, here, next, pt(hole[(j + m - 1) % m]));
-        (0..m).find(|&j| hole[j] == v && holds(j)).map(|j| (k, j))
-    });
-    let Some((k, j)) = place else { return false };
-    let walk: Vec<u32> = hole[j + 1..].iter().chain(&hole[..j]).copied().chain([v]).collect();
-    at.splice(k + 1..k + 1, walk.iter().map(|&w| pt(w)));
-    ring.splice(k + 1..k + 1, walk);
-    true
-}
-
-/// Whether a bridge from M (at `m`) to the corner at place `p` of an outline with points `at` is clear: it leaves that
-/// corner into the face (M lies in the corner, unless the two are one point: a hole touching the outline there through a
-/// vertex of its own), and it crosses no edge of the outline and runs through no other corner of it.
-fn clear(at: &[[f64; 2]], m: [f64; 2], p: usize) -> bool {
-    let n = at.len();
-    let q = at[p];
-    if q == m {
-        return true;
-    }
-    if !in_cone(at[(p + n - 1) % n], q, at[(p + 1) % n], m) {
-        return false;
-    }
-    let (lo, hi) = ([m[0].min(q[0]), m[1].min(q[1])], [m[0].max(q[0]), m[1].max(q[1])]);
-    let apart = |x: f64, y: f64| (x > 0.0 && y < 0.0) || (x < 0.0 && y > 0.0);
-    let ahead =
-        |c: [f64; 2], from: [f64; 2], to: [f64; 2]| (c[0] - from[0]) * (to[0] - from[0]) + (c[1] - from[1]) * (to[1] - from[1]) > 0.0;
-    at.iter().zip(at.iter().cycle().skip(1)).all(|(&a, &b)| {
-        // an edge clear of the bridge's box cannot meet it
-        if a[0].max(b[0]) < lo[0] || a[0].min(b[0]) > hi[0] || a[1].max(b[1]) < lo[1] || a[1].min(b[1]) > hi[1] {
-            return true;
-        }
-        let (sa, sb) = (cross_2d(m, q, a), cross_2d(m, q, b));
-        let on_bridge = sa == 0.0 && a != m && a != q && ahead(a, m, q) && ahead(a, q, m);
-        !on_bridge && !(apart(sa, sb) && apart(cross_2d(a, b, m), cross_2d(a, b, q)))
-    })
-}
-
-/// Whether point `b` lies in the open corner at `a` between its neighbours `prev` and `next`, the outline running
-/// counter-clockwise (O'Rourke's InCone).
-fn in_cone(prev: [f64; 2], a: [f64; 2], next: [f64; 2], b: [f64; 2]) -> bool {
-    let left = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| cross_2d(p, q, r) > 0.0;
-    let left_on = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| cross_2d(p, q, r) >= 0.0;
-    if left_on(a, next, prev) {
-        left(a, b, prev) && left(b, a, next)
-    } else {
-        !(left_on(a, b, next) && left_on(b, a, prev))
-    }
 }
 
 /// Ear clipping of `ring` (vertex numbers, a number may come twice along a bridge) with its points `pts`, wound as
@@ -387,7 +187,9 @@ enum Ear {
 /// ear or not, and what blocks it) is kept until it can change: when a neighbour is cut off (its triangle is another one
 /// then) or the corner blocking it goes (corners only ever go, which cannot make an ear stop being one). The first ear
 /// along the ring is then the first of the ears known, unless a corner before it still to be tested turns out to be one.
-/// And a triangle is tested only against the corners near it (see [`Grid::near`]), which answers as testing them all does.
+/// And a triangle is tested only against the corners near it (see [`Grid::near`]), which answers as testing them all does,
+/// after the corner that blocked it the last time, if any (which corner blocks it does not change the answer): beside a fan
+/// of cuts, as along a strip of holes, a corner keeps a long thin triangle that the same corner mostly still blocks.
 fn ears_fast(ring: &[u32], pts: &[[f64; 2]], orientation: f64, kind: Ring) -> (Vec<[u32; 3]>, Vec<usize>) {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
@@ -403,6 +205,8 @@ fn ears_fast(ring: &[u32], pts: &[[f64; 2]], orientation: f64, kind: Ring) -> (V
     // has been tested again)
     let mut blocking = vec![u32::MAX; n];
     let mut arena: Vec<(u32, u32)> = Vec::new();
+    // the corner that blocked each corner the last time it was tested
+    let mut blocked_by = vec![u32::MAX; n];
     // corners to test and ears known, the first along the ring on top (entries out of date are skipped)
     let mut unknown: BinaryHeap<Reverse<usize>> = (0..n).map(Reverse).collect();
     let mut known: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
@@ -426,7 +230,9 @@ fn ears_fast(ring: &[u32], pts: &[[f64; 2]], orientation: f64, kind: Ring) -> (V
                 Ear::Reflex
             } else {
                 let blocks = |p: usize| alive[p] && !kind.corner(ring, p, a, b, c) && in_triangle(pts[p], pa, pb, pc);
+                let last = blocked_by[b] as usize;
                 let found = match grid.as_ref().and_then(|g| g.near(pa, pb, pc)) {
+                    _ if last < n && blocks(last) => Some(last),
                     Some(mut near) => near.find(|&p| blocks(p)),
                     None => {
                         let mut v = head;
@@ -444,6 +250,7 @@ fn ears_fast(ring: &[u32], pts: &[[f64; 2]], orientation: f64, kind: Ring) -> (V
                 Ear::Blocked(q) => {
                     arena.push((b as u32, blocking[q as usize]));
                     blocking[q as usize] = (arena.len() - 1) as u32;
+                    blocked_by[b] = q;
                 }
                 _ => {}
             }
@@ -507,8 +314,8 @@ const GRID_REACH: f64 = 1e100;
 /// underflow, where even [`cross_2d`] is not exact; not worth bounding).
 const GRID_SMALLEST: f64 = 1e-100;
 
-/// A ring's points sorted into square cells, so the corners near a triangle are found without looking at all of them.
-struct Grid {
+/// A grid of square cells over a ring's points, about one point a cell: which cells a triangle, a segment or a point reaches.
+struct Cells {
     lo: [f64; 2],
     /// Cells per unit of length, and the size of a cell.
     inv: f64,
@@ -517,15 +324,12 @@ struct Grid {
     loose: f64,
     cols: usize,
     rows: usize,
-    /// Where each cell's points (row by row) start in `items`, and one more at the end.
-    start: Vec<u32>,
-    items: Vec<u32>,
 }
 
-impl Grid {
-    /// About one cell per point. None when a point is not a finite number within [`GRID_REACH`] or the points are all
-    /// within [`GRID_SMALLEST`] of each other (every corner is then tested).
-    fn new(pts: &[[f64; 2]]) -> Option<Grid> {
+impl Cells {
+    /// None when a point is not a finite number within [`GRID_REACH`] or the points are all within [`GRID_SMALLEST`] of each
+    /// other (every corner is then tested).
+    fn new(pts: &[[f64; 2]]) -> Option<Cells> {
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for p in pts {
             for k in 0..2 {
@@ -536,34 +340,19 @@ impl Grid {
                 hi[k] = hi[k].max(p[k]);
             }
         }
-        let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+        let size = w.max(h);
         if size.is_nan() || size < GRID_SMALLEST {
             return None;
         }
-        let side = (pts.len() as f64).sqrt().ceil();
-        let inv = side / size;
-        let along = |k: usize| (((hi[k] - lo[k]) * inv) as usize).min(side as usize) + 1;
-        let cell = 1.0 / inv;
+        // as many cells as points over the points' box (a long thin one too), but no more along a side than points
+        let n = pts.len() as f64;
+        let cell = (w * h / n).sqrt().max(size / n);
+        let inv = 1.0 / cell;
+        let along = |k: usize| (((hi[k] - lo[k]) * inv) as usize).min(pts.len()) + 1;
         let reach = lo[0].abs().max(lo[1].abs()).max(hi[0].abs()).max(hi[1].abs());
         let loose = 1e-9 * (cell + reach);
-        let mut g = Grid { lo, inv, cell, loose, cols: along(0), rows: along(1), start: Vec::new(), items: Vec::new() };
-        let cell: Vec<usize> = pts.iter().map(|p| g.row(p[1]) * g.cols + g.col(p[0])).collect();
-        let mut start = vec![0u32; g.cols * g.rows + 1];
-        for &c in &cell {
-            start[c + 1] += 1;
-        }
-        for i in 1..start.len() {
-            start[i] += start[i - 1];
-        }
-        let mut fill = start.clone();
-        let mut items = vec![0u32; pts.len()];
-        for (i, &c) in cell.iter().enumerate() {
-            items[fill[c] as usize] = i as u32;
-            fill[c] += 1;
-        }
-        g.start = start;
-        g.items = items;
-        Some(g)
+        Some(Cells { lo, inv, cell, loose, cols: along(0), rows: along(1) })
     }
 
     /// The column of x: never smaller for a larger x, so rounding cannot put a point on the wrong side of a query's edge.
@@ -575,28 +364,23 @@ impl Grid {
         (((y - self.lo[1]) * self.inv) as isize).clamp(0, self.rows as isize - 1) as usize
     }
 
-    /// The points (places in the ring) in the cells round triangle `a`, `b`, `c` (one with an area): every point inside it or
-    /// on its sides, the only ones for which `in_triangle` (its signs exact) comes out true, and some more. None for a speck,
-    /// which is then tested against every point. Row by row, the columns the triangle spans in that row's band, both grown by
-    /// more than rounding can move a point out of its cell, and one cell more each way; not the whole of its box, which a long
-    /// thin triangle mostly does not cover.
-    fn near(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<impl Iterator<Item = usize> + '_> {
+    /// The cells round triangle `a`, `b`, `c` (a segment when two corners are one point), as each row and the columns from
+    /// and to in it (none when from > to): every point inside it or on its sides lies in one of them (in the cell `col` and
+    /// `row` give), and some more. Row by row, the columns the triangle spans in that row's band, both grown by more than
+    /// rounding can move a point out of its cell, and `more` cells more each way; not the whole of its box, which a long thin
+    /// triangle mostly does not cover.
+    fn spans(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2], more: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         let (x0, x1) = (a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]));
         let (y0, y1) = (a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]));
-        if (x1 - x0).max(y1 - y0) < GRID_SMALLEST {
-            return None;
-        }
         let grow = self.loose;
-        let (c0, c1) = (self.col(x0 - grow).saturating_sub(1), (self.col(x1 + grow) + 1).min(self.cols - 1));
-        let (r0, r1) = (self.row(y0 - grow).saturating_sub(1), (self.row(y1 + grow) + 1).min(self.rows - 1));
-        Some((r0..=r1).flat_map(move |row| {
+        let (c0, c1) = (self.col(x0 - grow).saturating_sub(more), (self.col(x1 + grow) + more).min(self.cols - 1));
+        let (r0, r1) = (self.row(y0 - grow).saturating_sub(more), (self.row(y1 + grow) + more).min(self.rows - 1));
+        (r0..=r1).map(move |row| {
             let (lo, hi) = self.across(row, grow, [(a, b), (b, c), (c, a)]);
             let (from, to) =
-                if lo <= hi { (self.col(lo - grow).saturating_sub(1).max(c0), (self.col(hi + grow) + 1).min(c1)) } else { (1, 0) };
-            let k = row * self.cols;
-            let (s, e) = if from <= to { (self.start[k + from] as usize, self.start[k + to + 1] as usize) } else { (0, 0) };
-            self.items[s..e].iter().map(|&i| i as usize)
-        }))
+                if lo <= hi { (self.col(lo - grow).saturating_sub(more).max(c0), (self.col(hi + grow) + more).min(c1)) } else { (1, 0) };
+            (row, from, to)
+        })
     }
 
     /// How far the triangle with these `sides` reaches left and right within row `row`'s band of the grid grown by `grow`
@@ -621,6 +405,58 @@ impl Grid {
             }
         }
         (lo, hi)
+    }
+}
+
+/// Whether triangle `a`, `b`, `c` is a speck, smaller than [`GRID_SMALLEST`] across: tested against every corner, not only
+/// the ones in the cells round it.
+fn speck(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let (x0, x1) = (a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]));
+    let (y0, y1) = (a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]));
+    (x1 - x0).max(y1 - y0) < GRID_SMALLEST
+}
+
+/// A ring's points sorted into [`Cells`], so the corners near a triangle are found without looking at all of them.
+struct Grid {
+    cells: Cells,
+    /// Where each cell's points (row by row) start in `items`, and one more at the end.
+    start: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Grid {
+    /// None when the points do not fit [`Cells`].
+    fn new(pts: &[[f64; 2]]) -> Option<Grid> {
+        let cells = Cells::new(pts)?;
+        let cell: Vec<usize> = pts.iter().map(|p| cells.row(p[1]) * cells.cols + cells.col(p[0])).collect();
+        let mut start = vec![0u32; cells.cols * cells.rows + 1];
+        for &c in &cell {
+            start[c + 1] += 1;
+        }
+        for i in 1..start.len() {
+            start[i] += start[i - 1];
+        }
+        let mut fill = start.clone();
+        let mut items = vec![0u32; pts.len()];
+        for (i, &c) in cell.iter().enumerate() {
+            items[fill[c] as usize] = i as u32;
+            fill[c] += 1;
+        }
+        Some(Grid { cells, start, items })
+    }
+
+    /// The points (places in the ring) in the cells round triangle `a`, `b`, `c` (one with an area, see [`Cells::spans`], a
+    /// cell more each way): every point inside it or on its sides, the only ones for which `in_triangle` (its signs exact)
+    /// comes out true, and some more. None for a [`speck`], which is then tested against every point.
+    fn near(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<impl Iterator<Item = usize> + '_> {
+        if speck(a, b, c) {
+            return None;
+        }
+        Some(self.cells.spans(a, b, c, 1).flat_map(move |(row, from, to)| {
+            let k = row * self.cells.cols;
+            let (s, e) = if from <= to { (self.start[k + from] as usize, self.start[k + to + 1] as usize) } else { (0, 0) };
+            self.items[s..e].iter().map(|&i| i as usize)
+        }))
     }
 }
 
@@ -904,7 +740,7 @@ mod tests {
     }
 
     /// Repeatable pseudo-random numbers (SplitMix64).
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
 
     impl Rng {
         fn next(&mut self) -> u64 {
@@ -916,17 +752,17 @@ mod tests {
         }
 
         /// In [0, 1).
-        fn unit(&mut self) -> f64 {
+        pub(super) fn unit(&mut self) -> f64 {
             (self.next() >> 11) as f64 / (1u64 << 53) as f64
         }
 
-        fn below(&mut self, n: usize) -> usize {
+        pub(super) fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize
         }
     }
 
     /// A star-shaped ring round the origin: `n` corners at increasing angles, distances between `1 - jag` and 1.
-    fn star(rng: &mut Rng, n: usize, jag: f64) -> Vec<[f64; 2]> {
+    pub(super) fn star(rng: &mut Rng, n: usize, jag: f64) -> Vec<[f64; 2]> {
         let mut angles: Vec<f64> = (0..n).map(|_| rng.unit() * std::f64::consts::TAU).collect();
         angles.sort_by(f64::total_cmp);
         angles
