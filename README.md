@@ -32,7 +32,7 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 
 | Tool | Key | Use |
 |---|---|---|
-| Select | Space | click a face, an edge or a line (Ctrl adds, Shift toggles); drag a box: left to right takes what is wholly inside, right to left what it touches (Ctrl+Shift takes out); Delete erases it |
+| Select | Space | click a face, an edge or a line (Ctrl adds, Shift toggles); drag a box: left to right takes what is wholly inside, right to left what it touches (Ctrl+Shift takes out); drag screen text to move it; Delete erases it |
 | Line | L | click corners; click the start point to close the loop into a face |
 | Rectangle | R | two corners, or type `width,height` after the first |
 | Circle | C | centre, then radius (click or type); type `24s` to set segments |
@@ -91,8 +91,10 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   both are one undo step, and say why when there is nothing to trim back to or nothing ahead.
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
-- Text: click what it points at, then where it goes, and type. 3D Text: type the words, height and depth, then click a face
-  or the ground. Axes: pick a new origin, red and green direction; Tools > Reset Axes.
+- Text: click what it points at, then where it goes, and type; Enter starts a new line, and a click away (or Ctrl+Enter)
+  finishes. Clicked in empty space it makes screen text, fixed to the view: drag it with Select or Move to move it, or click
+  it with Move and click where it goes (one undo step; Esc puts it back). 3D Text: type the words, height and depth, then
+  click a face or the ground. Axes: pick a new origin, red and green direction; Tools > Reset Axes.
 
 ## Solid inspector
 Checks whether a model is a valid solid (open borders, non-manifold edges, flipped or inverted
@@ -159,7 +161,7 @@ no source from those projects is used.
 - Solid operations (Solid Tools; Outer Shell, Union and Intersect take a selection of any number of solids; Subtract, Trim and Split take two at a time) and a watertightness guard (Solid Inspector)
 - Native save format; SKP read through `skp-convert` instead of the SDK
 - Sheet metal in the model and STEP export; flat patterns to DXF
-- Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry)
+- Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry, moved by dragging it); either may run over several lines
 - Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed)
 
 Known limitations: no sheet layouts with vector PDF/DXF output.

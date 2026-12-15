@@ -8,7 +8,7 @@
 
 use crate::icons::{self, Icon, Planned};
 use crate::render::{FaceStyle, Style};
-use crate::tools::{Snap, Tool, AXIS_COLORS};
+use crate::tools::{Snap, Tool, AXIS_COLORS, LABEL_FONT, SCREEN_TEXT_FONT};
 use egui::{Align, Color32, Layout, Pos2, RichText, Stroke};
 
 /// Hide's shortcut (SketchUp gives Hide none; H alone is Pan).
@@ -1266,7 +1266,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
     if !v.texts.is_empty() {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("text-labels")));
         for (pos, text) in &v.texts {
-            let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), Color32::from_gray(25));
+            let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(LABEL_FONT), Color32::from_gray(25));
             let r = egui::Rect::from_center_size(*pos, galley.size() + egui::vec2(10.0, 6.0));
             painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
             painter.rect_stroke(r, 2.0, Stroke::new(1.0_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
@@ -1278,7 +1278,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
     if !v.screen_texts.is_empty() {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("screen-texts")));
         for (pos, text) in &v.screen_texts {
-            let font = egui::FontId::proportional(18.0);
+            let font = egui::FontId::proportional(SCREEN_TEXT_FONT);
             let shadow = painter.layout_no_wrap(text.clone(), font.clone(), Color32::from_rgba_unmultiplied(255, 255, 255, 200));
             let galley = painter.layout_no_wrap(text.clone(), font, Color32::from_gray(25));
             let at = *pos - galley.size() / 2.0;

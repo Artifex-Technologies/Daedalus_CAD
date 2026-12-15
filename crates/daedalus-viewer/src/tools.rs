@@ -352,6 +352,21 @@ const RUBBER_BAND: [f32; 4] = [0.05, 0.05, 0.05, 1.0];
 const PUSH_GUIDE: [f32; 4] = [0.2, 0.4, 0.9, 1.0];
 const PROTRACTOR: [f32; 4] = [0.3, 0.3, 0.75, 1.0];
 
+/// The sizes (points) text is drawn in: text with a leader, on its plate, and screen text.
+pub const LABEL_FONT: f32 = 13.0;
+pub const SCREEN_TEXT_FONT: f32 = 18.0;
+
+/// Whether the mouse at `cursor` is on text drawn centred at `centre` (both in pixels) in a font `size` points tall, `ppp`
+/// pixels to a point: inside the box its words fill, from its longest line (a character a little over half the size wide)
+/// and how many lines it has (each a quarter taller than the size), with some room round it. Words shorter than four
+/// characters get the box of four, so they are not too small to take hold of.
+pub fn on_text(text: &str, size: f32, centre: (f32, f32), cursor: (f32, f32), ppp: f32) -> bool {
+    let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(4) as f32;
+    let half_wide = (longest * size * 0.55 / 2.0 + 6.0) * ppp;
+    let half_tall = (text.lines().count().max(1) as f32 * size * 1.25 / 2.0 + 4.0) * ppp;
+    (cursor.0 - centre.0).abs() <= half_wide && (cursor.1 - centre.1).abs() <= half_tall
+}
+
 /// The mouse resolved by the viewer: hits on geometry, snaps, or the ground.
 #[derive(Debug, Clone, Copy)]
 pub struct Hit {
@@ -552,6 +567,18 @@ enum Op {
     },
 }
 
+/// Screen text taken hold of by Select or Move, to move it.
+#[derive(Debug, Clone, Copy)]
+struct HeldText {
+    /// Its number in the notes, and where it was (fractions of the view's width and height).
+    index: usize,
+    from: [f64; 2],
+    /// Where the mouse took hold of it, in pixels.
+    grab: (f32, f32),
+    /// Move clicked it without a drag: it follows the mouse until the next click, as SketchUp's Move does.
+    carried: bool,
+}
+
 /// Convert to Sheet Metal under way: the solid's instance, the point on its face that stays put, the points on the bend edges.
 pub type Converting = (usize, Option<[f64; 3]>, Vec<[f64; 3]>);
 
@@ -605,6 +632,11 @@ pub struct Tools {
     pub edit_label: Option<usize>,
     /// Screen text just placed (its number in the notes): the viewer opens it for typing.
     pub edit_screen_text: Option<usize>,
+    /// Screen text being moved: dragged with Select or Move, or carried by Move after a click.
+    held_text: Option<HeldText>,
+    /// The left button went down for screen text (to take hold of it, or to put down what Move carries): its release is the
+    /// text's, even when the text was let go meanwhile (Esc, an undo, another tool), and so no tool's click and no Select box.
+    text_press: bool,
     op: Op,
     /// Last push/pull (original face, distance, and the model's state it left), so a value typed right after it re-does it
     /// at that distance, as in SketchUp; only while the model is still as the push left it (else the undo would take back
@@ -631,6 +663,8 @@ impl Default for Tools {
             axes: Axes::default(),
             edit_label: None,
             edit_screen_text: None,
+            held_text: None,
+            text_press: false,
             solid_first: None,
             solid_made: Vec::new(),
             sheet: SheetPicks::default(),
@@ -657,10 +691,15 @@ impl Tools {
         self.last_push = None;
         self.copy = false;
         self.last_copy = None;
+        self.held_text = None;
     }
 
     /// Esc: abandons the current operation (or clears the selection).
     pub fn cancel(&mut self) {
+        // screen text being moved goes back where it was, and nothing else is let go
+        if self.held_text.take().is_some() {
+            return;
+        }
         if matches!(self.op, Op::Idle) {
             self.selected.clear();
             self.instances.clear();
@@ -684,8 +723,9 @@ impl Tools {
         self.hover_instance = None;
         self.last_push = None;
         self.last_copy = None;
-        // an instance number may mean another group now
+        // an instance number may mean another group now, and a screen text's number another text
         self.solid_first = None;
+        self.held_text = None;
         self.sheet = SheetPicks::default();
         self.solid_made.clear();
     }
@@ -1086,7 +1126,10 @@ impl Tools {
     pub fn highlight_instances(&self) -> Vec<usize> {
         match (self.tool, &self.op) {
             (Tool::Eraser, Op::Idle) => self.hover_instance.into_iter().collect(),
-            (t, Op::Idle) if t.transforms() && !self.has_selection() => self.hover_instance.into_iter().collect(),
+            // what Move would take under the mouse is not lit while it moves screen text
+            (t, Op::Idle) if t.transforms() && !self.has_selection() && self.held_text.is_none() => {
+                self.hover_instance.into_iter().collect()
+            }
             (t, _) if t.transforms() && !self.has_selection() => self.live_transform().map(|(t, _)| t.inst.clone()).unwrap_or_default(),
             _ => self.instances.clone(),
         }
@@ -1097,7 +1140,7 @@ impl Tools {
             (Tool::PushPull, Op::Idle) => self.hover_face.into_iter().collect(),
             (Tool::Eraser, Op::Idle) => Vec::new(),
             (Tool::PushPull, _) => Vec::new(),
-            (t, Op::Idle) if t.transforms() && !self.has_selection() => self.hover_face.into_iter().collect(),
+            (t, Op::Idle) if t.transforms() && !self.has_selection() && self.held_text.is_none() => self.hover_face.into_iter().collect(),
             _ => self.selected.clone(),
         }
     }
@@ -1238,7 +1281,6 @@ impl Tools {
         }
     }
 
-    /// Left click. Returns a status message for errors the user should see.
     /// Whether a click here would make screen text: the Text tool, at its first click, in empty space (nothing of the model
     /// under the mouse, only the ground or the sky), as SketchUp's Text tool does.
     pub fn makes_screen_text(&self, c: &Cursor) -> bool {
@@ -1254,6 +1296,70 @@ impl Tools {
         self.edit_screen_text = Some(model.notes().screen_texts.len() - 1);
     }
 
+    /// The left button goes down, the mouse at `at` (pixels), on screen text `under` (its number) if any. Select and Move
+    /// take hold of that text to drag it (and Move to carry it after a click), when no move is under way; while Move carries
+    /// text, the press is the click that puts it down. Returns whether the press is the text's (see
+    /// [`Tools::screen_text_pressed`]).
+    pub fn press_screen_text(&mut self, model: &Model, under: Option<usize>, at: (f32, f32)) -> bool {
+        if self.held_text.is_none() && matches!(self.tool, Tool::Select | Tool::Move) && matches!(self.op, Op::Idle) {
+            let text = under.and_then(|i| Some((i, model.notes().screen_texts.get(i)?)));
+            self.held_text = text.map(|(i, t)| HeldText { index: i, from: [t.x, t.y], grab: at, carried: false });
+        }
+        self.text_press = self.held_text.is_some();
+        self.text_press
+    }
+
+    /// Whether screen text is being moved (dragged, or carried by Move).
+    pub fn holds_screen_text(&self) -> bool {
+        self.held_text.is_some()
+    }
+
+    /// Whether the left button is down for screen text: until it comes up, the mouse is the text's, even when Esc, an undo
+    /// or another tool let the text go meanwhile.
+    pub fn screen_text_pressed(&self) -> bool {
+        self.text_press
+    }
+
+    /// The screen text being moved, with the mouse at `cursor` in a view `view` pixels wide and tall: its number, and where
+    /// it is drawn (fractions of the view): as far from where it was as the mouse went from where it took hold, kept inside
+    /// the view.
+    pub fn held_screen_text(&self, cursor: (f32, f32), view: (f32, f32)) -> Option<(usize, [f64; 2])> {
+        let h = self.held_text?;
+        let x = h.from[0] + f64::from((cursor.0 - h.grab.0) / view.0.max(1.0));
+        let y = h.from[1] + f64::from((cursor.1 - h.grab.1) / view.1.max(1.0));
+        Some((h.index, [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]))
+    }
+
+    /// The left button comes up; `moved`: the mouse went far enough to make it a drag. A drag puts the screen text it held
+    /// down under the mouse, as one undo step, and so does the click after Move picked it up. A click picks it up with Move
+    /// (it follows the mouse until the next click) and lets it go where it was with Select. Returns whether the release was
+    /// the text's (false: a press that was not, or a plain click, for the tool to take); a press whose text was let go
+    /// meanwhile (Esc, an undo, another tool) ends here and does nothing more.
+    pub fn release_screen_text(&mut self, model: &mut Model, cursor: (f32, f32), view: (f32, f32), moved: bool) -> bool {
+        if !std::mem::take(&mut self.text_press) {
+            return false;
+        }
+        let Some(h) = self.held_text else { return true };
+        if !moved && !h.carried {
+            if self.tool == Tool::Move {
+                self.held_text = Some(HeldText { carried: true, ..h });
+                return true;
+            }
+            self.held_text = None;
+            return false;
+        }
+        let to = self.held_screen_text(cursor, view);
+        self.held_text = None;
+        if let Some((i, [x, y])) = to.filter(|&(i, p)| model.notes().screen_texts.get(i).is_some_and(|t| [t.x, t.y] != p)) {
+            model.edit_notes(|n| {
+                n.screen_texts[i].x = x;
+                n.screen_texts[i].y = y;
+            });
+        }
+        true
+    }
+
+    /// Left click. Returns a status message for errors the user should see.
     pub fn click(&mut self, model: &mut Model, c: &Cursor) -> Result<(), String> {
         self.hover(c);
         let marker = self.marker(c);
@@ -2032,6 +2138,11 @@ impl Tools {
 
     /// SketchUp-style hint for the status bar.
     pub fn status(&self) -> &'static str {
+        match self.held_text {
+            Some(HeldText { carried: true, .. }) => return "Click where the text goes. Esc puts it back.",
+            Some(_) => return "Let go where the text goes. Esc puts it back.",
+            None => {}
+        }
         match (self.tool, &self.op) {
             (Tool::Select, _) => "Click or drag to select (left to right: wholly inside; right to left: touching). Ctrl adds, Shift toggles, a triple-click takes everything joined. Double-click a group to edit it.",
             (Tool::RotatedRectangle, Op::Idle) => "Select first corner.",
@@ -2058,7 +2169,7 @@ impl Tools {
             (Tool::Offset, _) => "Move in to set the distance and click, or type it.",
             (Tool::Pie, Op::Pie { start: None, .. }) => "Select start of the arc, or type a radius.",
             (Tool::Pie, _) => "Select end of the arc, or type an angle in degrees.",
-            (Tool::Move, Op::Idle) => "Pick a point to move from. Moves the selection, or the face under the mouse.",
+            (Tool::Move, Op::Idle) => "Pick a point to move from. Moves the selection, or the face under the mouse. Screen text: drag it, or click it.",
             (Tool::Move, _) if self.copy => "Copy: pick where the copy goes, or type a distance. Then type x5 for an array, /5 to divide.",
             (Tool::Move, _) => "Pick the point to move to, or type a distance. Close to an axis it locks onto it. Ctrl copies.",
             (Tool::Rotate, Op::Idle) => "Pick the center of rotation. Turns the selection, or the face under the mouse.",
@@ -2079,7 +2190,7 @@ impl Tools {
             (Tool::Text, Op::Idle) => {
                 "Click what the text points at (a face shows its area, a corner its position), or empty space for text fixed to the view."
             }
-            (Tool::Text, _) => "Click where the text goes. Then type the words and press Enter.",
+            (Tool::Text, _) => "Click where the text goes. Type the words (Enter starts a new line), then click away or press Ctrl+Enter.",
             (Tool::Axes, Op::Idle) => "Pick the new origin of the drawing axes. Tools > Reset Axes puts them back.",
             (Tool::Axes, Op::Axes { red: None, .. }) => "Pick the direction of the red axis.",
             (Tool::Axes, _) => "Pick the direction of the green axis (blue follows).",
@@ -3796,6 +3907,9 @@ mod tests {
         assert!(t.makes_screen_text(&sky) && t.makes_screen_text(&ground), "the sky and the bare ground are empty space");
         assert!(!t.makes_screen_text(&top), "a face is something to point at");
         assert!(!t.makes_screen_text(&ground_hit([2.0, 0.0, 0.0], Snap::Endpoint)), "so is a corner");
+        let on = |line, instance| Cursor { hit: ground.hit.map(|h| Hit { line, instance, ..h }), ..ground };
+        assert!(!t.makes_screen_text(&on(Some(0), None)), "and a line lying on the ground");
+        assert!(!t.makes_screen_text(&on(None, Some(0))), "and a group");
         let before = m.flatten();
         t.add_screen_text(&mut m, 0.25, 1.5);
         let n = m.notes();
@@ -3809,6 +3923,144 @@ mod tests {
         // and a Text click already under way (the second, placing the words) does not
         t.click(&mut m, &top).unwrap();
         assert!(!t.makes_screen_text(&sky));
+    }
+
+    #[test]
+    fn the_mouse_is_on_text_inside_the_box_its_words_fill() {
+        let at = (400.0, 300.0);
+        let on = |text: &str, size: f32, dx: f32, dy: f32, ppp: f32| on_text(text, size, at, (at.0 + dx, at.1 + dy), ppp);
+        assert!(on("Enter text", SCREEN_TEXT_FONT, 0.0, 0.0, 1.0), "its middle");
+        assert!(on("Enter text", SCREEN_TEXT_FONT, -45.0, 10.0, 1.0), "the start of its words");
+        assert!(!on("Enter text", SCREEN_TEXT_FONT, 80.0, 0.0, 1.0), "past their end");
+        assert!(!on("Enter text", SCREEN_TEXT_FONT, 0.0, 25.0, 1.0), "below its line");
+        // a second line makes it taller, a longer line wider
+        assert!(on("Enter\ntext", SCREEN_TEXT_FONT, 0.0, 25.0, 1.0));
+        assert!(on("Enter some longer text", SCREEN_TEXT_FONT, 80.0, 0.0, 1.0));
+        // smaller words (text with a leader) fill a smaller box; two pixels to a point make it twice as big
+        assert!(!on("Enter text", LABEL_FONT, 45.0, 0.0, 1.0));
+        assert!(on("Enter text", LABEL_FONT, 45.0, 0.0, 2.0));
+    }
+
+    #[test]
+    fn screen_text_dragged_with_select_follows_the_mouse_and_lands_as_one_undo_step() {
+        let (mut t, mut m) = with(Tool::Text);
+        t.add_screen_text(&mut m, 0.25, 0.5);
+        t.set_tool(Tool::Select);
+        let view = (1024.0, 512.0);
+        let place = |m: &Model| (m.notes().screen_texts[0].x, m.notes().screen_texts[0].y);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        assert!(t.holds_screen_text() && t.screen_text_pressed());
+        assert_eq!(t.status(), "Let go where the text goes. Esc puts it back.");
+        // while dragged it is drawn as far from where it was as the mouse went, kept inside the view; the model waits
+        assert_eq!(t.held_screen_text((512.0, 384.0), view), Some((0, [0.5, 0.75])));
+        assert_eq!(t.held_screen_text((5000.0, -50.0), view), Some((0, [1.0, 0.0])));
+        assert_eq!(place(&m), (0.25, 0.5));
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, true));
+        assert!(!t.holds_screen_text() && !t.screen_text_pressed());
+        assert_eq!(place(&m), (0.5, 0.75));
+        // dragged away and back again: nothing changed, so no undo step
+        assert!(t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, true));
+        // a drag that did not start on text is Select's box
+        assert!(!t.press_screen_text(&m, None, (100.0, 100.0)));
+        assert!(!t.release_screen_text(&mut m, (300.0, 300.0), view, true));
+        // one undo step: undo puts it back, and the step before it takes the text out
+        assert!(m.undo());
+        assert_eq!(place(&m), (0.25, 0.5));
+        assert!(m.undo() && m.notes().screen_texts.is_empty() && !m.can_undo());
+    }
+
+    #[test]
+    fn screen_text_let_go_during_a_drag_takes_the_rest_of_the_press_with_it() {
+        let (mut m, top) = box_model();
+        let mut t = Tools::default();
+        t.set_tool(Tool::Text);
+        t.add_screen_text(&mut m, 0.25, 0.5);
+        let view = (1024.0, 512.0);
+        let place = |m: &Model| (m.notes().screen_texts[0].x, m.notes().screen_texts[0].y);
+        let face: Vec<usize> = top.hit.and_then(|h| h.face).into_iter().collect();
+        // Esc: the text goes back and the selection stays; the release is neither Select's box nor its click
+        t.set_tool(Tool::Select);
+        t.select(&m, face.first().copied(), None, false, false, false);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        t.cancel();
+        assert!(!t.holds_screen_text() && t.screen_text_pressed());
+        assert_eq!(t.selected, face, "Esc lets go of the text, nothing else");
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, true));
+        assert!(!t.screen_text_pressed());
+        assert_eq!(place(&m), (0.25, 0.5));
+        // an undo (the text's number may mean another text then) and another tool let go of it the same way
+        let let_go: [fn(&mut Tools); 2] = [Tools::model_changed, |t| t.set_tool(Tool::Line)];
+        for let_go in let_go {
+            t.set_tool(Tool::Select);
+            assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+            let_go(&mut t);
+            assert!(!t.holds_screen_text());
+            assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, true), "the release is still the text's");
+            assert_eq!(place(&m), (0.25, 0.5));
+        }
+        // Move carrying it: Esc between the press that puts it down and its release puts it back, and the release does
+        // nothing more
+        t.set_tool(Tool::Move);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        assert!(t.release_screen_text(&mut m, (256.0, 256.0), view, false));
+        assert!(t.press_screen_text(&m, None, (512.0, 384.0)));
+        t.cancel();
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+        assert!(!t.holds_screen_text() && !t.screen_text_pressed());
+        assert_eq!(place(&m), (0.25, 0.5));
+        // the next press is a new one: off the text, its release is the tool's
+        assert!(!t.press_screen_text(&m, None, (512.0, 384.0)));
+        assert!(!t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+    }
+
+    #[test]
+    fn screen_text_clicked_with_move_is_carried_to_the_next_click() {
+        let (mut m, top) = box_model();
+        let mut t = Tools::default();
+        t.set_tool(Tool::Text);
+        t.add_screen_text(&mut m, 0.25, 0.5);
+        let view = (1024.0, 512.0);
+        let place = |m: &Model| (m.notes().screen_texts[0].x, m.notes().screen_texts[0].y);
+        // Select: a click lets go of it where it was, and is Select's own click (a double-click types into it)
+        t.set_tool(Tool::Select);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        assert!(!t.release_screen_text(&mut m, (257.0, 256.0), view, false));
+        assert!(!t.holds_screen_text());
+        assert_eq!(place(&m), (0.25, 0.5));
+        // Move: a click picks it up, it follows the mouse, and the next click puts it down
+        t.set_tool(Tool::Move);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        assert!(t.release_screen_text(&mut m, (256.0, 256.0), view, false));
+        assert!(t.holds_screen_text() && !t.screen_text_pressed());
+        assert_eq!(t.status(), "Click where the text goes. Esc puts it back.");
+        t.hover(&top);
+        assert!(t.highlight().is_empty(), "the face under the mouse is not lit as what Move would take");
+        assert_eq!(t.held_screen_text((512.0, 384.0), view), Some((0, [0.5, 0.75])));
+        assert!(t.press_screen_text(&m, None, (512.0, 384.0)), "the next press is the click that puts it down");
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+        assert!(!t.holds_screen_text());
+        assert_eq!(place(&m), (0.5, 0.75));
+        assert_eq!(t.highlight(), top.hit.and_then(|h| h.face).into_iter().collect::<Vec<_>>(), "and once it is down, it is again");
+        // Esc while it is carried puts it back
+        assert!(t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+        t.cancel();
+        assert!(!t.holds_screen_text());
+        assert_eq!(place(&m), (0.5, 0.75));
+        // so does an undo (its number may mean another text then)
+        assert!(t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+        t.model_changed();
+        assert!(!t.holds_screen_text());
+        // halfway through moving the box, a press is the move's own second click
+        t.click(&mut m, &top).unwrap();
+        assert!(t.is_busy() && !t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        // no other tool takes hold of it, and a text that is not there cannot be held
+        t.set_tool(Tool::Line);
+        assert!(!t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        t.set_tool(Tool::Move);
+        assert!(!t.press_screen_text(&m, Some(1), (512.0, 384.0)));
     }
 
     #[test]
