@@ -24,7 +24,7 @@ laser/waterjet and bending services). SketchUp's tools and controls are the mode
   `push_pull`, `erase_face`), `Model` (document with atomic undo/redo), `sketch` (workplanes,
   rectangle, circle, polygon), `constraint` (sketches held in shape by constraints and dimensions, and their solver),
   `triangulate` (ear clipping for concave faces) and `scan` (3D scans: point clouds, their
-  clean-up and a mesh made of one)
+  clean-up, a mesh made of one, lining one up with a model, how far it lies from it, and shapes fitted to it)
 - `daedalus-io`: format importers/exporters behind `MeshImporter` / `MeshExporter`
 - `daedalus-app`: CLI that prints mesh stats
 - `daedalus-viewer`: the modeler (wgpu + egui). `cargo run -p daedalus-viewer [-- model.stl]`
@@ -115,11 +115,13 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 
 ## Solid inspector
 Checks whether a model is a valid solid (open borders, non-manifold edges, flipped or inverted
-faces, duplicate and zero-area faces, short edges, stray vertices, stray lines) and repairs what it can: welds
+faces, duplicate and zero-area faces, tangled faces (a face crossing or folding back on itself, or an opening crossing or
+outside its outline or inside another opening; a sliver thinner than the tolerance is not one), short edges, stray
+vertices, stray lines) and repairs what it can: welds
 vertices within the tolerance, fills holes (including two holes meeting at a corner and holes that are not flat),
 takes out fins and internal faces that make an edge non-manifold, and keeps loose lines (they may be a drawing not finished
 yet), paint, hidden faces and layers. Where only real solid faces meet at an edge (two solids touching along it) nothing is
-guessed away: the inspector reports it.
+guessed away: the inspector reports it. A tangled face is left as it is too (no fix is clear), and reported.
 ```sh
 cargo run -p daedalus-app -- inspect model.stl                 # report; exit code 1 if not a solid
 cargo run -p daedalus-app -- inspect model.stl --fix fixed.stl # repair and write
@@ -182,7 +184,7 @@ no source from those projects is used.
 - 3D printing: 3MF export and a print check (bed size, filament, overhangs, thin walls), then on to OrcaSlicer
 - Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed; the faces picked are found again by their identities). When CalculiX (`ccx`) is installed, the panel also runs the same cubes in it (Run in CalculiX, its result shown like our own) and exports the study as a CalculiX input deck to run elsewhere (both with Run's limits on the number of cubes); without it those buttons are not there
 - Constraints and dimensions (in the core so far; the modeler has no sketch tools for them yet, and a `.ddls` does not keep sketches): sketches of points, lines, circles and arcs on a workplane, held in shape by coincident, horizontal, vertical, parallel, perpendicular, equal, tangent, point-on-a-line or circle and fixed constraints and by driving dimensions (distance, length, radius, angle) whose values may be formulas of named parameters (`width/2`, with the Dynamic Components' formulas). Every edit (a dimension or parameter changed, a point dragged) solves the sketch again with the least movement, by our own damped least-squares solver; a constraint that conflicts is refused and named, with the sketch left as it was, and a report says how many degrees of freedom are left, what is still free to move and which constraints are redundant. A solved sketch gives loose lines, its arcs and circles as segments that are recognised as arcs and circles again
-- 3D scans (in the core so far; the modeler does not show point clouds or offer these steps yet): point clouds read from PLY, XYZ and PTS files, cropped to a box, cleared of the table the object stood on (the plane holding the most points, found by RANSAC) and of outliers (points much farther from their nearest neighbours than the rest), thinned to one point per cell of a voxel grid, given normals (fitted to each point's neighbours and turned to agree across the surface) and made a mesh by ball pivoting (Bernardini et al. 1999), our own implementation from the paper
+- 3D scans (in the core so far; the modeler does not show point clouds or offer these steps yet): point clouds read from PLY, XYZ and PTS files, cropped to a box, cleared of the table the object stood on (the plane holding the most points, found by RANSAC) and of outliers (points much farther from their nearest neighbours than the rest), thinned to one point per cell of a voxel grid, given normals (fitted to each point's neighbours and turned to agree across the surface) and made a mesh by ball pivoting (Bernardini et al. 1999), our own implementation from the paper; lined up with a model from three or more matching points picked on each (Horn's closed form) and then closely by iterating closest points (ICP, point to plane); compared with the model to check a printed or machined part against its design (each point's signed distance to it, coloured by tolerance bands: within, above, below, out of range; with the max, min, mean, median, RMS and the share within tolerance); and a plane, a sphere or a cylinder fitted to chosen points and made a face or a solid to start a model from
 
 Known limitations: no sheet layouts with vector PDF/DXF output.
 
@@ -216,7 +218,11 @@ highest stress is at the foot of the upright, and the bend is drawn larger so it
 As in SketchUp, neighbouring faces that lie in one plane are one face: pushing a face of a solid again leaves no seam, and
 Repair (Tools > Repair Solid) turns an imported mesh's triangle pairs back into the faces they were drawn as; a face that was
 hidden, painted or on a layer stays so. Tools > Merge Coplanar Faces does
-it by hand. A group whose outline would have a hole is left as it is until faces with holes are supported.
+it by hand. Faces that together go round an opening become one face with that opening (a block's wall pushed out past the
+slab's edge and back again leaves the slab's top one face round the block's foot). Faces of different paint, Hide or layer
+stay apart, and a group whose border passes a corner twice is left as it is. Erasing the edge between two faces in one
+plane joins them, as in SketchUp, round any opening the two make together and whatever their paint, Hide or layer (the
+joined face keeps one face's).
 
 ## Toolbar
 Icons in SketchUp's manner (a pencil for Line, a red box with an arrow for Push/Pull, the red and green orbit arrows), each

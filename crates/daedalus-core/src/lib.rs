@@ -1,5 +1,6 @@
 //! Core geometry types for Daedalus CAD.
 
+mod bvh;
 mod collapse;
 pub mod constraint;
 pub mod csg;

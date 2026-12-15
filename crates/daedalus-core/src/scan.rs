@@ -15,11 +15,21 @@
 //!
 //! Neighbours are found with a k-d tree. Everything is deterministic: RANSAC draws its points from a fixed linear
 //! congruential generator, and no result depends on the order of a hash map.
+//!
+//! A scan and a model: [`align`] lines the scan up with the model, [`deviation`] measures how far it lies from it, and
+//! [`fit`] fits a plane, a sphere or a cylinder to points chosen on it, to start a model from.
 
 use crate::{Mesh, Paint, Plane};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
+
+pub mod align;
+pub mod deviation;
+pub mod fit;
+mod surface;
+#[cfg(test)]
+mod synthetic;
 
 type V = [f64; 3];
 
@@ -532,6 +542,13 @@ impl Pivoting<'_> {
 /// The centroid of `points` and the way they spread least (the eigenvector of the smallest eigenvalue of their
 /// covariance): the plane that fits them best by least squares.
 fn least_squares_plane(points: &[V]) -> (V, V) {
+    let (middle, _, directions) = spread(points);
+    (middle, directions[0])
+}
+
+/// The centroid of `points` and how they spread about it (principal component analysis): the eigenvalues of their scatter
+/// matrix (the sums of the products of their coordinates about the centroid), smallest first, and the matching directions.
+fn spread(points: &[V]) -> (V, [f64; 3], [V; 3]) {
     let middle = scale(points.iter().fold([0.0; 3], |s, &p| add(s, p)), 1.0 / points.len() as f64);
     let mut m = [[0.0; 3]; 3];
     for &p in points {
@@ -542,47 +559,90 @@ fn least_squares_plane(points: &[V]) -> (V, V) {
             }
         }
     }
-    (middle, least_eigenvector(m))
+    let (values, v) = symmetric_eigen(m);
+    let mut order = [0, 1, 2];
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    (middle, order.map(|k| values[k]), order.map(|k| [v[0][k], v[1][k], v[2][k]]))
 }
 
-/// The eigenvector of the smallest eigenvalue of the symmetric matrix `a`, of unit length (cyclic Jacobi rotations, as Golub
-/// and Van Loan give them).
-fn least_eigenvector(mut a: [[f64; 3]; 3]) -> V {
-    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    for _ in 0..32 {
-        let off = a[0][1].powi(2) + a[0][2].powi(2) + a[1][2].powi(2);
-        if off <= 1e-30 * (a[0][0].powi(2) + a[1][1].powi(2) + a[2][2].powi(2)) {
-            break;
-        }
-        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
-            let apq = a[p][q];
-            if apq == 0.0 {
-                continue;
-            }
-            // the rotation in the p-q plane that clears a[p][q]
-            let theta = (a[q][q] - a[p][p]) / (2.0 * apq);
-            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
-            let c = 1.0 / (t * t + 1.0).sqrt();
-            let s = t * c;
-            a[p][p] -= t * apq;
-            a[q][q] += t * apq;
-            a[p][q] = 0.0;
-            a[q][p] = 0.0;
-            let r = 3 - p - q;
-            let (arp, arq) = (a[r][p], a[r][q]);
-            a[r][p] = c * arp - s * arq;
-            a[p][r] = a[r][p];
-            a[r][q] = s * arp + c * arq;
-            a[q][r] = a[r][q];
-            for row in &mut v {
-                let (vp, vq) = (row[p], row[q]);
-                row[p] = c * vp - s * vq;
-                row[q] = s * vp + c * vq;
+/// The normal equations (A^T A x = A^T b) of the least squares problem whose equations are `rows`, each (a, b) for a . x = b.
+fn normal_equations<const N: usize>(rows: impl IntoIterator<Item = ([f64; N], f64)>) -> ([[f64; N]; N], [f64; N]) {
+    let (mut m, mut r) = ([[0.0; N]; N], [0.0; N]);
+    for (a, b) in rows {
+        for ((row, ri), &ai) in m.iter_mut().zip(&mut r).zip(&a) {
+            *ri += ai * b;
+            for (cell, &aj) in row.iter_mut().zip(&a) {
+                *cell += ai * aj;
             }
         }
     }
-    let k = (0..3).min_by(|&x, &y| a[x][x].total_cmp(&a[y][y])).unwrap_or(0);
-    [v[0][k], v[1][k], v[2][k]]
+    (m, r)
+}
+
+/// How far across their widest direction points may spread, against how far they spread along it, and still count as lying
+/// on one line (or across their two widest directions, in one plane): a millionth, too little to fix a turn about the line
+/// or a shape across the plane that could be trusted.
+const FLAT: f64 = 1e-6;
+
+/// Whether points that spread as `spread` says (from [`spread`]) lie on one line, or are all one point.
+fn on_a_line(spread: [f64; 3]) -> bool {
+    spread[1] <= FLAT * FLAT * spread[2]
+}
+
+/// Whether points that spread as `spread` says (from [`spread`]) lie in one plane.
+fn in_a_plane(spread: [f64; 3]) -> bool {
+    spread[0] <= FLAT * FLAT * spread[2]
+}
+
+/// The eigenvalues of the symmetric matrix `a` and its eigenvectors, of unit length, as the columns of the second matrix
+/// (column `k` goes with value `k`): cyclic Jacobi rotations, as Golub and Van Loan give them.
+fn symmetric_eigen<const N: usize>(mut a: [[f64; N]; N]) -> ([f64; N], [[f64; N]; N]) {
+    let mut v = [[0.0; N]; N];
+    for (k, row) in v.iter_mut().enumerate() {
+        row[k] = 1.0;
+    }
+    for _ in 0..32 {
+        let (mut off, mut diagonal) = (0.0, 0.0);
+        for (p, row) in a.iter().enumerate() {
+            diagonal += row[p].powi(2);
+            for x in &row[p + 1..] {
+                off += x.powi(2);
+            }
+        }
+        if off <= 1e-30 * diagonal {
+            break;
+        }
+        for p in 0..N {
+            for q in p + 1..N {
+                let apq = a[p][q];
+                if apq == 0.0 {
+                    continue;
+                }
+                // the rotation in the p-q plane that clears a[p][q]
+                let theta = (a[q][q] - a[p][p]) / (2.0 * apq);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                a[p][p] -= t * apq;
+                a[q][q] += t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for r in (0..N).filter(|&r| r != p && r != q) {
+                    let (arp, arq) = (a[r][p], a[r][q]);
+                    a[r][p] = c * arp - s * arq;
+                    a[p][r] = a[r][p];
+                    a[r][q] = s * arp + c * arq;
+                    a[q][r] = a[r][q];
+                }
+                for row in &mut v {
+                    let (vp, vq) = (row[p], row[q]);
+                    row[p] = c * vp - s * vq;
+                    row[q] = s * vp + c * vq;
+                }
+            }
+        }
+    }
+    (std::array::from_fn(|k| a[k][k]), v)
 }
 
 /// A linear congruential generator (Knuth's MMIX constants): the same draws on every run.
@@ -706,6 +766,7 @@ impl<'a> KdTree<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::synthetic::{gauss, uniform};
     use super::*;
     use std::collections::{HashMap, HashSet};
     use std::f64::consts::{PI, TAU};
@@ -721,15 +782,6 @@ mod tests {
     const BOX: ([f64; 3], [f64; 3]) = ([-0.15, -0.15, -0.05], [0.15, 0.15, 0.25]);
     /// How far from the table's plane a point is taken as part of it.
     const BASE: f64 = 0.002;
-
-    fn uniform(g: &mut Lcg) -> f64 {
-        g.next() as f64 / (1u64 << 31) as f64
-    }
-
-    /// A number from the standard normal distribution (Box and Muller).
-    fn gauss(g: &mut Lcg) -> f64 {
-        (-2.0 * (1.0 - uniform(g)).ln()).sqrt() * (TAU * uniform(g)).cos()
-    }
 
     /// A synthetic scan and which of its points are what, by their numbers.
     struct Scan {

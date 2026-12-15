@@ -1,7 +1,7 @@
-//! Push/Pull on the faces of a built-up solid (DAE-40, DAE-18, DAE-89): a block on a slab, a pocket in it, pushed back flush
-//! or through, and a block wall pushed sideways, onto another block or past the slab's edge. Every case checks the volume,
-//! the face and vertex counts, that the mesh is a valid closed solid by its own checks and every face a valid face, and that
-//! the pull is one undo step.
+//! Push/Pull on the faces of a built-up solid (DAE-40, DAE-18, DAE-89, DAE-97): a block on a slab, a pocket in it, pushed
+//! back flush or through, and a block wall pushed sideways, onto another block or past the slab's edge and back. Every case
+//! checks the volume, the face and vertex counts, that the mesh is a valid closed solid by its own checks and every face a
+//! valid face, and that the pull is one undo step.
 
 use daedalus_core::inspect::{inspect, IssueKind};
 use daedalus_core::Model;
@@ -45,8 +45,8 @@ fn find_face(m: &Model, n: [f64; 3], d: f64, holes: usize) -> usize {
         .unwrap_or_else(|| panic!("no face with normal {n:?} at {d} with {holes} holes"))
 }
 
-/// A valid closed solid by the mesh's own checks: nothing that breaks a solid, no duplicate, zero-area or stray faces, no
-/// vertices left over or doubled.
+/// A valid closed solid by the mesh's own checks: nothing that breaks a solid, no duplicate, zero-area, stray or tangled faces
+/// (every face one a solid can have, which volume and Euler do not see), no vertices left over or doubled.
 fn assert_valid(m: &Model, volume: f64, faces: usize, vertices: usize) {
     let mesh = m.mesh();
     assert!(mesh.is_closed(), "closed");
@@ -65,117 +65,16 @@ fn assert_valid(m: &Model, volume: f64, faces: usize, vertices: usize) {
                     | IssueKind::UnusedVertex
                     | IssueKind::CoincidentVertices
                     | IssueKind::ShortEdge
+                    | IssueKind::TangledFace
             )
         })
         .map(|i| format!("{:?} faces {:?} vertices {:?}", i.kind, i.faces, i.vertices))
         .collect();
     assert!(bad.is_empty(), "issues: {bad:?}");
     assert!(report.is_solid(), "a valid solid");
-    assert_faces_valid(m);
     assert!((mesh.signed_volume() - volume).abs() < 1e-6, "volume {} not {volume}", mesh.signed_volume());
     assert_eq!(mesh.face_count(), faces, "faces");
     assert_eq!(mesh.vertex_count(), vertices, "vertices");
-}
-
-fn sub2(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-fn cross2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    a[0] * b[1] - a[1] * b[0]
-}
-
-/// How far point `p` is from the segment `a`-`b`.
-fn to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let (d, e) = (sub2(b, a), sub2(p, a));
-    let t = ((e[0] * d[0] + e[1] * d[1]) / (d[0] * d[0] + d[1] * d[1])).clamp(0.0, 1.0);
-    let q = sub2(e, [d[0] * t, d[1] * t]);
-    (q[0] * q[0] + q[1] * q[1]).sqrt()
-}
-
-/// Whether the segments `a`-`b` and `c`-`d` cross or touch.
-fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| cross2(sub2(q, p), sub2(r, p));
-    let crossed = side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0;
-    crossed || [to_segment(c, a, b), to_segment(d, a, b), to_segment(a, c, d), to_segment(b, c, d)].iter().any(|&g| g < 1e-9)
-}
-
-/// Twice the area of the ring, positive when it runs counter-clockwise.
-fn area2(ring: &[[f64; 2]]) -> f64 {
-    (0..ring.len()).map(|i| cross2(ring[i], ring[(i + 1) % ring.len()])).sum()
-}
-
-/// Whether `p` lies inside the ring (even-odd).
-fn inside2(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
-    let mut inside = false;
-    for i in 0..ring.len() {
-        let (u, v) = (ring[i], ring[(i + 1) % ring.len()]);
-        if (u[1] > p[1]) != (v[1] > p[1]) && p[0] < u[0] + (p[1] - u[1]) * (v[0] - u[0]) / (v[1] - u[1]) {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
-/// Every face is one a solid can have, which volume, Euler and the mesh's own checks do not see: no corner twice in a loop,
-/// no two edges of its loops crossing or touching but at a corner they share (an outline crossing itself, a hole across the
-/// outline), its holes running the other way round from the outline, inside it and outside each other.
-fn assert_faces_valid(m: &Model) {
-    let mesh = m.mesh().to_mesh();
-    for f in 0..mesh.faces.len() {
-        let n = m.mesh().face_normal(f);
-        // the face's plane in 2D, seen from the side it faces
-        let axis = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-        let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-        let u = cross(n, axis);
-        let l = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
-        let u = u.map(|c| c / l);
-        let v = cross(n, u);
-        let flat = |i: u32| {
-            let p = mesh.positions[i as usize];
-            [p[0] * u[0] + p[1] * u[1] + p[2] * u[2], p[0] * v[0] + p[1] * v[1] + p[2] * v[2]]
-        };
-        let loops: Vec<&Vec<u32>> = mesh.loops(f).collect();
-        let mut edges = Vec::new();
-        for r in &loops {
-            let mut corners = r.to_vec();
-            corners.sort_unstable();
-            corners.dedup();
-            assert_eq!(corners.len(), r.len(), "face {f}: a corner twice in a loop {r:?}");
-            edges.extend((0..r.len()).map(|i| (r[i], r[(i + 1) % r.len()])));
-        }
-        for (i, &(a, b)) in edges.iter().enumerate() {
-            for &(c, d) in &edges[i + 1..] {
-                let shared: Vec<u32> = [a, b].into_iter().filter(|x| *x == c || *x == d).collect();
-                assert!(shared.len() < 2, "face {f}: the edge {a}-{b} twice");
-                if let [o] = shared[..] {
-                    // meeting at that corner only: not running back along each other from it
-                    let p = if a == o { b } else { a };
-                    let q = if c == o { d } else { c };
-                    let (dp, dq) = (sub2(flat(p), flat(o)), sub2(flat(q), flat(o)));
-                    let along = dp[0] * dq[0] + dp[1] * dq[1] > 0.0 && cross2(dp, dq).abs() < 1e-9;
-                    assert!(!along, "face {f}: the edges {a}-{b} and {c}-{d} overlap");
-                } else {
-                    assert!(!segments_meet(flat(a), flat(b), flat(c), flat(d)), "face {f}: the edges {a}-{b} and {c}-{d} meet");
-                }
-            }
-        }
-        let ring = |r: &[u32]| -> Vec<[f64; 2]> { r.iter().map(|&i| flat(i)).collect() };
-        let outline = ring(&mesh.faces[f]);
-        assert!(area2(&outline) > 0.0, "face {f}: the outline runs round the face's normal");
-        let holes: Vec<Vec<[f64; 2]>> = mesh.holes_of(f).iter().map(|h| ring(h)).collect();
-        for (k, h) in holes.iter().enumerate() {
-            assert!(area2(h) < 0.0, "face {f}: hole {k} runs the other way round");
-            for i in 0..h.len() {
-                let (p, q) = (h[i], h[(i + 1) % h.len()]);
-                let mid = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
-                assert!(inside2(&outline, mid), "face {f}: hole {k} reaches outside the outline");
-                for (j, other) in holes.iter().enumerate() {
-                    assert!(j == k || !inside2(other, mid), "face {f}: hole {k} reaches into hole {j}");
-                }
-            }
-        }
-    }
 }
 
 /// The block 1..3 on the slab, 1 high.
@@ -763,47 +662,105 @@ fn a_slab_top_stretched_mostly_past_its_edge_keeps_its_paint_and_identity() {
 }
 
 #[test]
-fn an_overhang_pushed_back_to_where_its_wall_stood_leaves_a_seam_in_the_slab_top() {
-    // the overhang's wall pushed back 1.5, to x = 3: its bottom turns round into the slab's top, beside the rest of it. The
-    // block and the slab hold what they held (20), but the slab's top stays two faces with a seam between them, x = 3..4 apart
-    // from the U round the block: the `merge` module joins coplanar faces only into a face without an opening, and together
-    // these two would hold the block's foot as one
+fn an_overhang_pushed_back_to_where_its_wall_stood_leaves_the_block_on_the_slab_as_it_was() {
+    // DAE-97: the overhang's wall pushed back 1.5, to x = 3: its bottom turns round into a piece of the slab's top, x 3..4,
+    // beside the U round the rest of the block's foot. The two join into one face round the foot as an opening, and the
+    // corners where the slab's edge met the foot, now in the middle of straight edges, go: the block on the slab as it was
     let (mut m, _) = block();
     let top_id = m.mesh().face_id(find_face(&m, [0.0, 0.0, 1.0], 1.0, 1));
     let wall = find_face(&m, [1.0, 0.0, 0.0], 3.0, 0);
     m.push_pull(wall, 1.5).unwrap();
     let wall = find_face(&m, [1.0, 0.0, 0.0], 4.5, 0);
     m.push_pull(wall, -1.5).unwrap();
-    // the 11 faces of the block on the slab and the piece of the slab's top the bottom became, x 3..4: 12. Corners: the 16, and
-    // the two where the slab's edge met the block's foot: 18
-    assert_valid(&m, 20.0, 12, 18);
+    // 11 faces and 16 corners, as the block was made
+    assert_valid(&m, 20.0, 11, 16);
+    // 24 edges and the slab's top with one opening: 16 - 24 + 11 - 1 = 2
     assert_eq!(m.mesh().euler_characteristic(), 2);
     let wall = find_face(&m, [1.0, 0.0, 0.0], 3.0, 0);
     assert_eq!(spans(&m, wall), [[3.0, 3.0], [1.0, 3.0], [1.0, 2.0]]);
-    let up: Vec<usize> =
-        (0..m.mesh().face_count()).filter(|&f| m.mesh().face_normal(f)[2] > 0.5 && spans(&m, f)[2] == [1.0, 1.0]).collect();
-    assert_eq!(up.len(), 2, "the slab's top in two faces");
-    let u = m.mesh().face_index(top_id).expect("the U keeps the slab top's identity");
-    assert_eq!(m.mesh().face_vertices(u).len(), 10, "a U round the block's foot, through the foot's corners at x = 3");
-    let piece = up.into_iter().find(|&f| f != u).expect("the piece beside it");
-    assert_eq!(spans(&m, piece), [[3.0, 4.0], [1.0, 3.0], [1.0, 1.0]]);
-    assert_one_undo_step(&mut m, (23.0, 12), (20.0, 12));
+    let top = find_face(&m, [0.0, 0.0, 1.0], 1.0, 1);
+    assert_eq!(m.mesh().face_index(top_id), Some(top), "the slab's top keeps its identity");
+    assert_eq!(m.mesh().face_vertices(top).len(), 4, "the slab's top is a plain square round the foot again");
+    assert_eq!(m.mesh().face_holes(top)[0].len(), 4, "with the block's foot as its opening");
+    let side = find_face(&m, [1.0, 0.0, 0.0], 4.0, 0);
+    assert_eq!(m.mesh().face_vertices(side).len(), 4, "the slab's side is a plain rectangle again");
+    assert_one_undo_step(&mut m, (23.0, 12), (20.0, 11));
 }
 
 #[test]
-fn an_overhang_pushed_back_can_be_pushed_out_over_the_edge_again() {
-    // from the state the overhang pushed back leaves (above, the slab's top in two faces, the U still holding the corners of
-    // the block's foot), the wall pushed out past the edge again, by any distance, hangs over as the first time: the piece
-    // beside the U turns wholly round into the overhang's bottom (a new face, as a part turned round always is), and the U's
-    // edges that ran to the foot's corners run out to the wall and straight back, and go
+fn the_slab_edge_an_overhang_cut_is_whole_again_with_its_layer_hide_and_colour_when_pushed_back() {
+    // DAE-97 with DAE-50 and DAE-90: the slab's top edge at x = 4, on a layer of its own, hidden and coloured, is cut where the
+    // block's foot crosses it when the wall is pushed past it (each piece keeps what the edge had), and is one edge again when
+    // the wall is pushed back: the corners between the pieces go, and the edge keeps its layer, Hide flag and colour
+    let (mut m, _) = block();
+    let l = m.add_layer("L").unwrap();
+    let corner = |m: &Model, p: [f64; 3]| m.mesh().to_mesh().positions.iter().position(|&q| q == p).expect("a corner there") as u32;
+    let edge = [corner(&m, [4.0, 0.0, 1.0]), corner(&m, [4.0, 4.0, 1.0])];
+    let mut coloured = m.mesh().to_mesh();
+    coloured.set_edge_color(edge[0], edge[1], Some([0, 0, 255]));
+    m.set_mesh(daedalus_core::HalfEdgeMesh::from_mesh(&coloured).unwrap());
+    m.assign_layer(&[], &[edge], &[], l).unwrap();
+    m.hide(&[], &[edge], &[]).unwrap();
+    let wall = find_face(&m, [1.0, 0.0, 0.0], 3.0, 0);
+    m.push_pull(wall, 1.5).unwrap();
+    let wall = find_face(&m, [1.0, 0.0, 0.0], 4.5, 0);
+    m.push_pull(wall, -1.5).unwrap();
+    assert_valid(&m, 20.0, 11, 16);
+    let [a, b] = [corner(&m, [4.0, 0.0, 1.0]), corner(&m, [4.0, 4.0, 1.0])];
+    let mesh = m.mesh().to_mesh();
+    assert!(mesh.all_edges().contains(&(a.min(b), a.max(b))), "the slab's edge is one edge again");
+    assert_eq!((mesh.edge_layer(a, b), mesh.edge_hide_flag(a, b), mesh.edge_color(a, b)), (l as u16, true, Some([0, 0, 255])));
+}
+
+#[test]
+fn a_slab_top_joined_round_the_foot_again_stays_on_its_layer() {
+    // DAE-97 with DAE-50: the push back above with another layer current. The joined slab top is the slab's top (it keeps its
+    // identity), not a face the push made, and nothing else is made: every face and edge stays on Layer0
+    let (mut m, _) = block();
+    let wall = find_face(&m, [1.0, 0.0, 0.0], 3.0, 0);
+    m.push_pull(wall, 1.5).unwrap();
+    let c = m.add_layer("C").unwrap();
+    m.set_current_layer(c);
+    let wall = find_face(&m, [1.0, 0.0, 0.0], 4.5, 0);
+    m.push_pull(wall, -1.5).unwrap();
+    assert_valid(&m, 20.0, 11, 16);
+    let mesh = m.mesh().to_mesh();
+    let on_c: Vec<usize> = (0..mesh.faces.len()).filter(|&f| mesh.layer_of(f) != 0).collect();
+    assert!(on_c.is_empty(), "faces put on the current layer: {on_c:?}");
+    let moved: Vec<[[f64; 3]; 2]> = mesh
+        .all_edges()
+        .into_iter()
+        .filter(|&(a, b)| mesh.edge_layer(a, b) != 0)
+        .map(|(a, b)| [mesh.positions[a as usize], mesh.positions[b as usize]])
+        .collect();
+    assert!(moved.is_empty(), "edges put on the current layer: {moved:?}");
+}
+
+#[test]
+fn an_overhang_pushed_back_on_a_painted_slab_top_leaves_a_seam_and_can_be_pushed_out_again() {
+    // the slab's top painted: the piece the overhang's bottom turns round into is a new face, unpainted, so it stays apart from
+    // the U round the rest of the foot (faces of different paint are not joined), and the U holds the corners of the foot. From
+    // there the wall pushed out past the edge again, by any distance, hangs over as the first time: the piece turns wholly
+    // round into the overhang's bottom (a new face, as a part turned round always is), and the U's edges that ran to the
+    // foot's corners run out to the wall and straight back, and go
+    let red = Some(daedalus_core::Paint::from([200, 10, 10]));
     for d in [1.2, 1.5, 3.0] {
         let (mut m, _) = block();
-        let top_id = m.mesh().face_id(find_face(&m, [0.0, 0.0, 1.0], 1.0, 1));
+        let top = find_face(&m, [0.0, 0.0, 1.0], 1.0, 1);
+        let top_id = m.mesh().face_id(top);
+        m.paint(&[top], red).unwrap();
         let wall = find_face(&m, [1.0, 0.0, 0.0], 3.0, 0);
         m.push_pull(wall, 1.5).unwrap();
         let wall = find_face(&m, [1.0, 0.0, 0.0], 4.5, 0);
         m.push_pull(wall, -1.5).unwrap();
+        // the 11 faces of the block on the slab and the piece, x 3..4: 12. Corners: the 16, and the two where the slab's edge
+        // met the block's foot: 18
+        assert_valid(&m, 20.0, 12, 18);
+        assert_eq!(m.mesh().euler_characteristic(), 2);
+        let u = m.mesh().face_index(top_id).expect("the U keeps the slab top's identity");
+        assert_eq!(m.mesh().face_vertices(u).len(), 10, "a U round the block's foot, through the foot's corners at x = 3");
         let piece = (0..m.mesh().face_count()).find(|&f| spans(&m, f) == [[3.0, 4.0], [1.0, 3.0], [1.0, 1.0]]).expect("the piece");
+        assert_eq!(m.mesh().to_mesh().color_of(piece), None, "the piece is unpainted");
         let piece_id = m.mesh().face_id(piece);
         let wall = find_face(&m, [1.0, 0.0, 0.0], 3.0, 0);
         m.push_pull(wall, d).unwrap();
@@ -816,6 +773,7 @@ fn an_overhang_pushed_back_can_be_pushed_out_over_the_edge_again() {
         let top = find_face(&m, [0.0, 0.0, 1.0], 1.0, 0);
         assert_eq!(m.mesh().face_index(top_id), Some(top), "the U keeps the slab top's identity, pushed {d}");
         assert_eq!(m.mesh().face_vertices(top).len(), 8, "the slab's top a U round the block's foot, pushed {d}");
+        assert_eq!(m.mesh().to_mesh().color_of(top), red, "and keeps its paint, pushed {d}");
     }
 }
 

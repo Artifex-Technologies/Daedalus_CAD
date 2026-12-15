@@ -57,7 +57,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - `crates/daedalus-core`: `Mesh` (interchange, `pick_face`, `edges`), `HalfEdgeMesh` (topology, `push_pull`,
   `split_face`, `erase_face`), `collapse` (what a push leaves tidied: welds, corners landed along edges, faces stretched over their own edges traced
   again by winding number (a block's foot pushed past the slab's edge: the part past it the overhang's bottom), faces landed on
-  faces back to back taken apart), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `constraint` (2D sketches held in shape: points, lines, circles and arcs by
+  faces back to back taken apart), `Model` (document + undo/redo), `merge` (coplanar faces: a group's border traced into one outline round any openings; a border passing a corner twice is left; a point on a straight edge goes only when the edges either side carry the same colour, layer, Hide flag and softness, which the joined edge keeps), `sketch` (workplanes and shapes), `constraint` (2D sketches held in shape: points, lines, circles and arcs by
   centre, radius and angles on a workplane; geometric constraints and driving dimensions, whose values are text worked out
   by `dynamic::number` (lengths with units, angles in degrees, formulas of the sketch's named parameters); `constraint/solve.rs`:
   each constraint's residuals in metres with exact derivatives carried by dual numbers, solved part by part (parts share no
@@ -72,14 +72,29 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   both (a line's end joined to an arc's, a point put on the line and the circle) is held as a radius square to the line, or
   two radii in line: as a distance it is a double root there and the solve ends only near it. `to_mesh`/`update_mesh` give loose
   lines, arcs as equal segments that `curve` recognises; no viewer tools and no `.ddls` lines yet), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
-  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair), `sheetmetal` (flat patterns), `printcheck` (3D print check: bed fit,
+  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair; `TangledFace` is the check that every face is one a solid can have: loops not crossing, folding back or touching (within a thousandth of the tolerance, so a sliver thinner than the tolerance is a face) but at shared corners, openings inside the outline and outside each other; repair leaves it), `sheetmetal` (flat patterns), `printcheck` (3D print check: bed fit,
   filament, overhangs (a face resting all over on the bed or another part's top is none), thin walls by rays cast inward
-  through a box tree of the triangles; parts are checked one by one, not joined), `scan` (3D scans: `PointCloud` with optional
+  through a box tree of the triangles (`bvh`, private, shared with `scan`: a ray's first hit, triangles near a point, and
+  the nearest triangle with where on it the nearest point is, corner, edge or inside, by Ericson's regions); parts are
+  checked one by one, not joined), `scan` (3D scans: `PointCloud` with optional
   colours and normals; `crop`, `remove_base` (RANSAC plane, then what is near or under it), `remove_outliers` (statistical, k
   nearest), `thin` (voxel grid, averaged), `estimate_normals` (PCA, turned along a minimum spanning tree as Hoppe et al., each
   piece then facing out, or up when it has no clear outside), `ball_pivot` (Bernardini et al. 1999, from the paper) with
   `ball_radius` from the spacing; each a pure function, neighbours from a private k-d tree, RANSAC's draws from a fixed LCG so
-  every run is the same; tested on synthetic scans of a cylinder)
+  every run is the same; tested on synthetic scans of a cylinder. Scan to model, in `scan/`: `align::from_pairs` (Horn 1987,
+  unit quaternions, from three or more picked pairs; points on a line refused; always a turn, never a mirror) then
+  `align::refine` (ICP, point to plane as Chen and Medioni 1991: pairs farther apart than `reach` left out, stops when a step
+  moves no point more than 1e-7 of the points' spread or after 100 steps; the normal equations solved through their
+  eigenvectors, so a way the pairs do not hold, as a slide along a face, is left still); `deviation` (signed distance to the
+  model, the side at an edge or corner from angle-weighted pseudo-normals, Bærentzen and Aanæs 2005; `Bands` below, above and
+  range, their colours and `report`: max, min, mean, median, RMS, share within); `fit` (plane by least squares, its
+  `outline` the smallest rectangle round the points on it, Freeman and Shapira 1975, a face for `Model::add_polygon`; sphere
+  and cylinder by Levenberg-Marquardt over the distances, from Kåsa's algebraic fit; the cylinder needs six points (five lie
+  on up to six cylinders) and has many minima with few, so it is fitted from the three principal directions and 100 over
+  half a sphere, each on at most 200 of the points (drawn by the fixed LCG), the best then on all of them; `Sphere::solid`
+  and `Cylinder::solid` closed solids with soft edges for `Model::place_group`); `surface` the model's triangles, pseudo-normals and
+  box tree; `synthetic` the tests' scans. The eigen solver (`symmetric_eigen`, N x N Jacobi), `spread` (PCA) and
+  `normal_equations` are in `scan.rs`)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
   invisible "Soft edges" layer, the model's layers as PRESENTATION_LAYER_ASSIGNMENTs (a copy by the AXIS2_PLACEMENT_3D placing it, the colour in the description "Daedalus layer r g b", a layer that is off in an INVISIBILITY, what is on it written all the same, inside a Dynamic Component too (flattened with every layer on, a group's Layer0 content on the group's layer); `save_scene_with` leaves out only what Hide hides for STEP); STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down; `image_io` holds that, for FBX too); 3MF in `threemf.rs`, write only, with its own ZIP writer (parts stored

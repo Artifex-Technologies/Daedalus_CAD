@@ -175,7 +175,7 @@ fn plane(m: &Mesh, ring: &[u32]) -> Option<(V3, f64)> {
 }
 
 /// Twice the area of `ring`, signed by the way round it runs about `n`.
-fn area_about(m: &Mesh, ring: &[u32], n: V3) -> f64 {
+pub(crate) fn area_about(m: &Mesh, ring: &[u32], n: V3) -> f64 {
     let mut s = [0.0f64; 3];
     for i in 0..ring.len() {
         let (p, q) = (m.positions[ring[i] as usize], m.positions[ring[(i + 1) % ring.len()] as usize]);

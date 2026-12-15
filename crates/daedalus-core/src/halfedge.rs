@@ -493,7 +493,8 @@ impl HalfEdgeMesh {
     /// Erases edges, given as vertex pairs (Delete on selected edges), as SketchUp does: a loose line goes; an edge between
     /// two faces lying in one plane joins them into one face; any other edge takes the faces on it with it (and the faces
     /// joined to those by hidden seams, which are one face with a hole), their other edges staying as loose lines where no
-    /// face is left. Returns how many edges were kept because the two faces either side could not become one simple face.
+    /// face is left. Returns how many edges were kept because the two faces either side could not become one face (an outline
+    /// round any openings, theirs and those they make together).
     /// Vertices are kept so indices stay valid.
     pub fn erase_edges(&mut self, edges: &[[u32; 2]]) -> Result<usize, TopologyError> {
         use std::collections::HashSet;
@@ -516,17 +517,14 @@ impl HalfEdgeMesh {
                 continue;
             }
             if let [a, b] = faces[..] {
-                let joined = crate::merge::join_pair(&m, a, b, tol);
-                if let Some(ring) = joined {
+                if let Some((ring, holes)) = crate::merge::join_pair(&m, a, b, tol) {
                     let (lo, hi) = (a.min(b), a.max(b));
-                    let (_, theirs) = m.remove_face_loops(hi);
+                    m.remove_face_loops(hi);
                     m.faces[lo] = ring;
-                    let mut holes = m.holes_of(lo).to_vec();
-                    holes.extend(theirs);
                     m.set_holes(lo, holes);
                     continue;
                 }
-                // in one plane but not one simple face (it would have a hole): left as it is, rather than lose both
+                // in one plane but not one face (their border pinched at a corner): left as it is, rather than lose both
                 if crate::merge::coplanar(&m, a, b, tol) {
                     kept += 1;
                     continue;
@@ -1320,6 +1318,60 @@ mod tests {
         let mut ring = h.face_vertices(0);
         ring.sort_unstable();
         assert_eq!(ring, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn erasing_the_edge_between_faces_of_different_paint_hide_or_layer_joins_them_all_the_same() {
+        // DAE-97 review: merging keeps such faces apart, the Eraser joins them as SketchUp does; the joined face keeps the
+        // first one's paint, Hide flag and layer
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 4, 5]);
+        m.add_face(vec![1, 2, 3, 4]);
+        m.set_color(0, Some([200, 0, 0].into()));
+        m.set_hidden(0, true);
+        m.set_layer(0, 2);
+        assert_eq!(crate::merge::merge_coplanar(&m, 1e-9).0.faces.len(), 2, "merging keeps them apart");
+        let mut h = HalfEdgeMesh::from_mesh(&m).unwrap();
+        assert_eq!(h.erase_edges(&[[4, 1]]), Ok(0));
+        let after = h.to_mesh();
+        assert_eq!(after.faces.len(), 1);
+        assert_eq!((after.color_of(0), after.hide_flag(0), after.layer_of(0)), (Some([200, 0, 0].into()), true, 2));
+    }
+
+    #[test]
+    fn erasing_the_edge_between_two_faces_round_an_opening_joins_them_into_a_face_with_that_opening() {
+        // DAE-97: a 3 x 3 square with the opening 1..2 in it, cut in two along x = 1.5 (above and below the opening): the two
+        // halves share the edges 1-7 and 10-4. Erasing one joins them, as in SketchUp, and the other goes with it
+        let mut m = Mesh::new();
+        for [x, y] in [
+            [0.0, 0.0],
+            [1.5, 0.0],
+            [3.0, 0.0],
+            [3.0, 3.0],
+            [1.5, 3.0],
+            [0.0, 3.0],
+            [1.0, 1.0],
+            [1.5, 1.0],
+            [2.0, 1.0],
+            [2.0, 2.0],
+            [1.5, 2.0],
+            [1.0, 2.0],
+        ] {
+            m.add_vertex([x, y, 0.0]);
+        }
+        m.add_face(vec![0, 1, 7, 6, 11, 10, 4, 5]);
+        m.add_face(vec![1, 2, 3, 4, 10, 9, 8, 7]);
+        let mut h = HalfEdgeMesh::from_mesh(&m).unwrap();
+        let id = h.face_id(0);
+        assert_eq!(h.erase_edges(&[[1, 7]]), Ok(0));
+        assert_eq!(h.face_count(), 1);
+        assert_eq!(h.face_id(0), id, "the first face's identity");
+        assert_eq!(h.face_vertices(0), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(h.face_holes(0), vec![vec![6, 11, 10, 9, 8, 7]], "the opening, run the other way round");
+        assert!(h.lines.is_empty(), "the other edge between them is not left as a line");
     }
 
     #[test]
