@@ -231,9 +231,9 @@ fn open_any(path: &Path, up: UpAxis) -> Result<Opened, IoError> {
     Ok(Opened::whole(Scene::from_mesh(mesh), None))
 }
 
-/// Saves a model: whole to a `.ddls` (or `.daedalus`) file; to STEP as an assembly, in millimetres; to DXF with groups and
-/// components as blocks (see [`dxf::write_scene`]); to OBJ, STL, DAE or GLB its geometry with every instance put in place.
-/// [`save_scene_with`] takes the units and says what was left out.
+/// Saves a model: whole to a `.ddls` (or `.daedalus`) file; to STEP as an assembly with its layers, in millimetres; to DXF
+/// with groups and components as blocks (see [`dxf::write_scene`]); to OBJ, STL, DAE or GLB its geometry with every instance
+/// put in place. [`save_scene_with`] takes the units and says what was left out.
 pub fn save_scene(scene: &daedalus_core::scene::Scene, path: &Path) -> Result<(), IoError> {
     save_scene_with(scene, path, &SaveOptions::default()).map(|_| ())
 }
@@ -260,14 +260,20 @@ impl Default for SaveOptions {
 pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &SaveOptions) -> Result<Vec<String>, IoError> {
     use formats::Format;
     finite_write(scene)?;
-    // only a .ddls keeps what is hidden; every other format is written without it (DXF leaves it out itself: it keeps what is on
-    // a layer that is off, on that layer)
+    // only a .ddls keeps what Hide hides; every other format is written without it (DXF leaves it out itself). DXF and STEP
+    // keep what is on a layer that is off, on that layer still off; the others leave it out too
     let shown;
-    let scene = if scene.has_hidden() && !matches!(Format::of(path), Some(Format::Native | Format::Dxf)) {
-        shown = scene.without_hidden();
-        &shown
-    } else {
-        scene
+    let scene = match Format::of(path) {
+        Some(Format::Native | Format::Dxf) => scene,
+        _ if !scene.has_hidden() => scene,
+        Some(Format::Step) => {
+            shown = without_hide(scene);
+            &shown
+        }
+        _ => {
+            shown = scene.without_hidden();
+            &shown
+        }
     };
     match Format::of(path) {
         Some(Format::Native) => {
@@ -299,6 +305,22 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
             None => "no file extension".into(),
         })),
     }
+}
+
+/// `scene` without what Hide hides: what is on a layer that is off stays, on that layer, still off.
+fn without_hide(scene: &daedalus_core::scene::Scene) -> daedalus_core::scene::Scene {
+    let mut kept = every_layer_on(scene).without_hidden();
+    kept.layers.clone_from(&scene.layers);
+    kept.sync_layers();
+    kept
+}
+
+/// A copy of `scene` with every layer switched on.
+pub(crate) fn every_layer_on(scene: &daedalus_core::scene::Scene) -> daedalus_core::scene::Scene {
+    let mut on = scene.clone();
+    on.layers.iter_mut().for_each(|l| l.visible = true);
+    on.sync_layers();
+    on
 }
 
 /// Exports a mesh, choosing the exporter from the file extension.

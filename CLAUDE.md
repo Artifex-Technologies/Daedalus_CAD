@@ -60,7 +60,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair), `sheetmetal` (flat patterns)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
-  invisible "Soft edges" layer; STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree; run its tests with `--features fbx`), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
+  invisible "Soft edges" layer, the model's layers as PRESENTATION_LAYER_ASSIGNMENTs (a copy by the AXIS2_PLACEMENT_3D placing it, the colour in the description "Daedalus layer r g b", a layer that is off in an INVISIBILITY, what is on it written all the same, inside a Dynamic Component too (flattened with every layer on, a group's Layer0 content on the group's layer); `save_scene_with` leaves out only what Hide hides for STEP); STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree; run its tests with `--features fbx`), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
 - `crates/daedalus-app`: CLI (`inspect`, `flatten`, stats)
 - `crates/daedalus-sheet`: exact solids (B-rep) on SolidCraft's kernel (MIT/Apache, git dependency pinned to commit
@@ -101,7 +101,9 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag. Hiding changes what is
   drawn, picked and exported, not the solid: the Solid Tools work on `Scene::flatten_instance_whole` and `csg` carries the
-  faces' and edges' Hide flags and layers into what they make (the Stress Test reads `Model::parts`, what is shown). View >
+  faces' and edges' Hide flags and layers into what they make (the Stress Test reads the part whole too, `Piece::placed_whole`,
+  and draws its supports and loads without what is hidden; its result covers the whole part). Colour by Layer leaves the
+  Stress Test's colours alone (`pieces::append_stress` gives its faces no layer, `pieces::layer_colours` maps the rest). View >
   Hidden Geometry draws what is hidden outside the open context faded from `Scene::hidden_geometry` (`Mesh::hidden_only`);
   what is hidden inside a group picks as that group.
   The open path never

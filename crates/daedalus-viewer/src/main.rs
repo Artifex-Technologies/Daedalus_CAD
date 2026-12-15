@@ -876,14 +876,9 @@ impl State {
             let mut stress = self.stress.as_mut();
             for (i, placed) in &parts.inside {
                 // the part under a stress test: painted with its supports and loads, or drawn as the result
-                if let Some((sm, st)) = stress.as_mut().filter(|s| s.is_part(open, *i) && moving.is_none()).and_then(|s| s.display(state)) {
-                    let base = self.display.positions.len() as u32;
-                    tris.extend(st.iter().map(|ts| ts.iter().map(|tri| tri.map(|v| v + base)).collect::<Vec<_>>()));
-                    edges.extend(sm.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
-                    // its colours are what it shows: Colour by Layer leaves them
-                    shown.extend(std::iter::repeat_n(None, sm.faces.len()));
-                    self.display.append(sm);
-                    self.owners.extend(std::iter::repeat_n(*i, sm.faces.len()));
+                if let Some(drawn) = stress.as_mut().filter(|s| s.is_part(open, *i) && moving.is_none()).and_then(|s| s.display(state)) {
+                    self.owners.extend(std::iter::repeat_n(*i, drawn.0.faces.len()));
+                    pieces::append_stress(&mut self.display, tris, edges, &mut shown, drawn);
                     continue;
                 }
                 let mut place = |xf: Option<&daedalus_core::scene::Xform>, owners: &mut Vec<usize>, display: &mut Mesh, lit_now: bool| {
@@ -945,13 +940,7 @@ impl State {
         // the ones before, so the lists add up in order: what `self.display.visible_edges()` gives, without sorting it all)
         self.sync_textures();
         let tiles: Vec<[f64; 2]> = self.model.textures().iter().map(|t| t.size).collect();
-        let by_layer: Vec<Option<[u8; 3]>> = if self.color_by_layer {
-            let layers = self.model.layers();
-            let color = |l: u16| layers.get(l as usize).map_or(daedalus_core::scene::layer_color(l as usize), |x| x.color);
-            shown.iter().map(|l| l.map(color)).collect()
-        } else {
-            Vec::new()
-        };
+        let by_layer = if self.color_by_layer { pieces::layer_colours(&shown, self.model.layers()) } else { Vec::new() };
         self.gpu.set_scene(
             &self.display,
             &self.tris,

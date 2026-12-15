@@ -139,7 +139,8 @@ pub struct Stress {
     /// The model state the part was read at (a change to the model makes a new part to read).
     pub state: u64,
     name: String,
-    /// The part in model coordinates (metres), face numbers as the display numbers the instance's faces.
+    /// The part in model coordinates (metres), every face of it (one hidden, or on a layer that is off, still hidden here, so
+    /// that it is not drawn): the supports and loads are its face numbers, as the part's `face_of` are.
     mesh: Mesh,
     part: Part,
     thickness_mm: Option<f64>,
@@ -172,7 +173,8 @@ pub struct Stress {
 type ReadPart = (String, Vec<String>, Mesh, Part, Option<f64>);
 
 /// Instance `i` of the context inside the groups and components `open` (instance numbers from the top) as a part: its faces in
-/// model coordinates, closed all round.
+/// model coordinates, closed all round. A face hidden, or on a layer that is off, is still part of the solid (as the Solid
+/// Tools have it): it is tested, and kept hidden for drawing.
 fn read_part(model: &Model, open: &[usize], i: usize) -> Result<ReadPart, String> {
     let doc = model.document();
     let inst = *doc.ctx(open).and_then(|c| c.instances.get(i)).ok_or("that is not a group or component here")?;
@@ -183,24 +185,21 @@ fn read_part(model: &Model, open: &[usize], i: usize) -> Result<ReadPart, String
     let pieces = inside.into_iter().find(|(j, _)| *j == i).map(|(_, p)| p).ok_or("that group is not here")?;
     let mut mesh = Mesh::new();
     for p in &pieces {
-        mesh.append(&p.placed());
+        mesh.append(&p.placed_whole());
     }
+    mesh.layers_off = doc.layers_off();
     // the faces' identities, so picks can follow their faces through an edit
     mesh.face_ids = Scene::part_face_ids(&pieces);
     let closed = HalfEdgeMesh::from_mesh(&mesh).map(|h| h.is_closed()).unwrap_or(false);
     if !closed || mesh.faces.is_empty() {
-        // the test works on what is drawn: a face hidden, or on a layer that is off, leaves a gap
-        if (0..def.ctx.mesh.faces.len()).any(|f| def.ctx.mesh.is_hidden(f)) {
-            return Err(format!("{} has hidden faces: unhide them (open it, then Edit > Unhide > All) to test it", def.name));
-        }
         return Err(format!(
             "{} is not a solid (it must be closed all round, every edge between two faces); Tools > Solid Inspector finds the gaps",
             def.name
         ));
     }
     let mut part = Part::default();
-    for (f, tris) in mesh.face_triangles().iter().enumerate() {
-        for t in tris {
+    for f in 0..mesh.faces.len() {
+        for t in mesh.triangulate_face(f) {
             part.triangles.push(t.map(|v| mesh.positions[v as usize]));
             part.face_of.push(f);
         }
@@ -553,6 +552,10 @@ impl Stress {
         }
         for &f in loads {
             m.set_color(f, Some(Paint { rgb: LOAD, texture: None }));
+        }
+        // drawn as it is shown: without what is hidden
+        if m.has_hidden() {
+            m = m.without_hidden();
         }
         let t = m.face_triangles();
         self.painted = Some((m, t));
@@ -913,22 +916,39 @@ mod tests {
         assert_eq!(parse_force("5 parsecs"), None);
     }
 
+    /// DAE-91: a part with a hidden face, and one on a layer that is off, is tested whole, as the Solid Tools read a solid,
+    /// and drawn as it is shown.
     #[test]
-    fn a_part_with_a_hidden_face_is_named_as_such() {
-        // a 2 x 1 x 1 box group with its top hidden: the Stress Test works on what is shown, and says why it stops
-        let mut m = Model::new();
-        m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        m.push_pull(0, 1.0).unwrap();
-        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
-        m.hide(&[top], &[], &[]).unwrap();
-        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
-        let g = m.make_group(&all, &[], false).unwrap();
-        let err = read_part(&m, &[], g).err().unwrap();
-        assert!(err.contains("hidden faces"), "{err}");
+    fn a_part_with_a_hidden_face_is_tested_whole() {
+        // the bar of the test above with its top hidden and a side on a layer that is off
+        let (mut m, g) = bar(0.1);
         m.open(g).unwrap();
-        assert!(m.unhide_all());
+        let facing = |m: &Model, axis: usize| (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[axis] > 0.9).unwrap();
+        let top = facing(&m, 2);
+        m.hide(&[top], &[], &[]).unwrap();
+        let side = facing(&m, 1);
+        let off = m.add_layer("Off").unwrap();
+        m.assign_layer(&[side], &[], &[], off).unwrap();
+        m.set_layer_visible(off, false).unwrap();
         m.close_all();
-        assert!(read_part(&m, &[], g).is_ok());
+        let mut s = Stress::new(&m, g).unwrap();
+        assert_eq!(s.mesh.faces.len(), 6, "every face, the hidden ones too");
+        let volume = daedalus_fea::voxel::mesh_volume(&s.part.triangles);
+        assert!((volume - 1e-5).abs() < 1e-12, "closed all round: {volume}");
+        let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
+        let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
+        assert!(s.pick([lo[0], mid(1), mid(2)]).contains("1 support"));
+        s.hold = false;
+        assert!(s.pick([hi[0], mid(1), mid(2)]).contains("1 load"));
+        let (drawn, _) = s.display(m.state()).expect("painted while being set up");
+        assert_eq!(drawn.faces.len(), 4, "the hidden face and the one on the layer that is off are not drawn");
+        s.set_settings(Settings { divisions: 40, ..s.settings() });
+        s.run(m.state()).unwrap();
+        solve(&mut s);
+        let v = s.view(&m);
+        assert_eq!(v.error, None);
+        let r = v.result.unwrap();
+        assert!((r.max_mm - 0.2015).abs() < 0.01, "as the bar with nothing hidden: tip {} mm", r.max_mm);
     }
 
     #[test]

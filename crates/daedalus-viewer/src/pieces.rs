@@ -6,7 +6,7 @@
 //! pieces it changed, not every group and component in the model. What is drawn is exactly what splitting everything again
 //! would give: a face's triangles and edges depend on that face alone, and the meshes are the same ones `Model::parts` makes.
 
-use daedalus_core::scene::{Piece, Xform};
+use daedalus_core::scene::{layer_color, Layer, Piece, Xform};
 use daedalus_core::{Mesh, Paint};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -149,6 +149,29 @@ pub fn append(
         Some(xf) => display.append(&p.mesh.transformed(xf)),
         None => display.append(&p.mesh),
     }
+}
+
+/// Adds the part a Stress Test draws (its geometry and each face's triangles) like [`append`] does a piece. Its colours are
+/// what it shows (the supports and loads, or the result), so Colour by Layer leaves its faces alone.
+pub fn append_stress(
+    display: &mut Mesh,
+    tris: &mut Tris,
+    edges: &mut Vec<(u32, u32)>,
+    shown: &mut Vec<Option<u16>>,
+    (mesh, its): (&Mesh, &[Vec<[u32; 3]>]),
+) {
+    shown.extend(std::iter::repeat_n(None, mesh.faces.len()));
+    let base = display.positions.len() as u32;
+    tris.extend(its.iter().map(|ts| ts.iter().map(|t| t.map(|v| v + base)).collect::<Vec<_>>()));
+    edges.extend(mesh.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
+    display.append(mesh);
+}
+
+/// The colour each face shows with Colour by Layer: its layer's (from `shown`, as [`append`] fills it), or none for a face
+/// that keeps its own colours.
+pub fn layer_colours(shown: &[Option<u16>], layers: &[Layer]) -> Vec<Option<[u8; 3]>> {
+    let colour = |l: u16| layers.get(l as usize).map_or(layer_color(l as usize), |x| x.color);
+    shown.iter().map(|l| l.map(colour)).collect()
 }
 
 fn bits(xf: &Xform) -> [u64; 12] {
@@ -507,5 +530,53 @@ mod tests {
             [2, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0].map(Some),
             "the first copy's faces on A, the second's on Layer0, face 0 on B"
         );
+    }
+
+    /// DAE-91: with Colour by Layer, the part a Stress Test paints keeps the test's colours (its supports and loads, or the
+    /// result) while the faces round it take their layer's.
+    #[test]
+    fn colour_by_layer_leaves_the_stress_test_s_colours_alone() {
+        // two 100 x 10 x 10 mm bars as groups on layer A; the first under a stress test, held at one end
+        let mut m = Model::new();
+        let mut groups = Vec::new();
+        for y in [0.0, 0.05] {
+            m.add_rectangle([0.0, y, 0.0], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0]).unwrap();
+            m.push_pull(0, 0.01).unwrap();
+            let faces: Vec<usize> = (0..m.mesh().face_count()).collect();
+            groups.push(m.make_group(&faces, &[], false).unwrap());
+        }
+        let a = m.add_layer("A").unwrap();
+        m.assign_layer(&[], &[], &groups, a).unwrap();
+        let mut stress = crate::stressui::Stress::new(&m, groups[0]).unwrap();
+        let (lo, hi) = m.document().flatten().bounds().unwrap();
+        assert!(stress.pick([lo[0], 0.005, (lo[2] + hi[2]) / 2.0]).contains("1 support"));
+        let parts = m.with_part_pieces(|inside, outside| PieceCache::default().build(inside, outside));
+        let (mut display, mut tris, mut edges, mut shown) = (Mesh::new(), Tris::new(), Vec::new(), Vec::new());
+        let mut test_faces = 0..0;
+        for (i, placed) in &parts.inside {
+            match Some(&mut stress).filter(|s| s.is_part(&[], *i)).and_then(|s| s.display(m.state())) {
+                Some(drawn) => {
+                    let from = display.faces.len();
+                    append_stress(&mut display, &mut tris, &mut edges, &mut shown, drawn);
+                    test_faces = from..display.faces.len();
+                }
+                None => {
+                    for p in placed {
+                        append(&mut display, &mut tris, &mut edges, &mut shown, p, None);
+                    }
+                }
+            }
+        }
+        assert_eq!((shown.len(), tris.len(), test_faces.len()), (12, 12, 6));
+        let colours = layer_colours(&shown, m.layers());
+        let colour_a = m.layers()[a].color;
+        for (f, colour) in colours.iter().enumerate() {
+            if test_faces.contains(&f) {
+                assert_eq!(*colour, None, "face {f}: the test's own colours");
+            } else {
+                assert_eq!(*colour, Some(colour_a), "face {f}: its layer's");
+            }
+        }
+        assert!(test_faces.clone().any(|f| display.color_of(f).is_some()), "the support is painted");
     }
 }

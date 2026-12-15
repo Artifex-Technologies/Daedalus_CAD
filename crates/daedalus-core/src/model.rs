@@ -1521,8 +1521,8 @@ impl Model {
 
     /// Hide on a selection of the open context: `faces`, `edges` (vertex pairs) and `instances` (groups and components) are
     /// hidden, as one undo step. Hidden things are not drawn, picked, snapped to or exported; they are saved, and the Solid
-    /// Tools still count a hidden face or edge as part of the solid it is in, as SketchUp's do (the Stress Test works on what
-    /// is shown). Returns how many things were hidden.
+    /// Tools (and the Stress Test) still count a hidden face or edge as part of the solid it is in, as SketchUp's do. Returns
+    /// how many things were hidden.
     pub fn hide(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Result<usize, TopologyError> {
         self.set_hidden(faces, edges, instances, true)
     }
