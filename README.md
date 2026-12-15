@@ -145,6 +145,7 @@ no source from those projects is used.
 - Native save format; SKP read through `skp-convert` instead of the SDK
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry)
+- 3D printing: 3MF export and a print check (bed size, filament, overhangs, thin walls), then on to OrcaSlicer
 - Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study and each case's last result are saved in the `.ddls` and drawn again on opening (marked old when the part has changed)
 
 Known limitations: no sheet layouts with vector PDF/DXF output.
@@ -160,6 +161,7 @@ highest stress is at the foot of the upright, and the bend is drawn larger so it
 | STL, OBJ | import + export | hand-written parsers; neither says which way is up, so File > Up axis for OBJ and STL turns a Y-up file to Z-up on opening (Z up is the default), and Save writes a file opened that way back Y-up; STL's corners closer than a millionth of the model's size are welded into one vertex on import (a triangle that collapses is left out) |
 | DXF | import + export | ASCII and binary. Reads `3DFACE`, polyface and polygon meshes, `SOLID`, `TRACE` and `HATCH` (its boundary as a face, islands as holes), `LINE`, `ARC`, `CIRCLE`, `ELLIPSE`, `SPLINE` (control points, knots and weights, or fit points), `LWPOLYLINE` and `POLYLINE` (bulges too; curves as segments, which are one arc or circle again where they are one), and `BLOCK`s placed by `INSERT` (scale, rotation, extrusion direction, and rows and columns of copies) as components; `TEXT`, `MTEXT` and shown `ATTRIB`s as text, aligned and linear `DIMENSION`s as dimensions (other kinds, and one with its own text, drawn from their block), `POINT` as a guide point and `XLINE` and `RAY` as guide lines; `$INSUNITS` sets the scale and the units shown. Every entity goes on the layer it names, as a layer of the model (layer `0`, or one named Layer0 in any case, is Layer0; layers frozen or off in the LAYER table come in switched off), and written back on it, with a layer table (a layer switched off is written off, with what is on it). Faces are joined again across invisible edges (`3DFACE` edge flags, a polyface mesh's negative indices): pieces in one plane become one face, holes too, and an edge between faces at an angle is a soft edge. Every other entity (ACIS solids such as `3DSOLID` and `REGION`, leaders, images...) is named in a message on opening, with how many, and a line lying on one on another layer is read once, on the first one's layer, and noted. Writes each face as one `3DFACE` (a triangle or a convex quad) or as triangles whose edges inside it are invisible (soft and hidden edges invisible too), so a DXF saved and opened again has the same faces; loose arcs and circles as `ARC` and `CIRCLE` (they open again with a segment every 7.5 degrees), other loose lines as `LINE`; groups and components as `BLOCK`s placed by `INSERT`s (a group opens as a component; one placed with a shear or an uneven scale, and a Dynamic Component, as its geometry); text notes as `TEXT`, one per line (without the leader) and dimensions as aligned `DIMENSION`s with their `*D` block, text 1/50 of the model's largest side high; what Hide hides is left out, and named. Save writes the lengths in the units shown (feet and inches as feet) with their `$INSUNITS` line, so a drawing in inches stays in inches |
 | GLB, glTF (glTF 2.0 binary, and the JSON form with the buffer embedded as a data URI) | export | triangles, one primitive per paint colour (`baseColorFactor`), loose lines as lines; flat normals, except that faces joined by soft edges share the average of their face normals at those vertices (smooth shading along soft edges only); Y-up and metres, as glTF is (the model is turned from Z-up on the way out); textures are not written |
+| 3MF (`.3mf`) | export | for 3D printers' slicers. Our own writer (`daedalus-io/src/threemf.rs`, from the 3MF Core Specification and the ZIP format's): the package's `[Content_Types].xml`, `_rels/.rels` and `3D/3dmodel.model`, stored uncompressed (as 3MF allows; no compression library). Each group or component at the top of the model is an object, and each copy of a component a build item placing that one object with its transform (a mirrored copy and a Dynamic Component are written out as objects of their own); groups and components inside it are written into it, and the loose faces are one object more. Faces as triangles, paint as base materials (`displaycolor`); Save writes lengths in the units shown (feet and inches as inches), Export in millimetres; what Hide hides and layers switched off are left out, as are lines, guides, notes and textures |
 | DAE | import + export | triangles, polylist, polygons; nodes place each geometry (`matrix`, `translate`, `rotate`, `scale`, nested nodes, `instance_node`); a face takes its material's diffuse colour (a file with no visual scene is read geometry by geometry, painted by the first `instance_geometry` that binds materials to it); `<unit meter>` scales to metres and `<up_axis>` (Y_UP, the COLLADA default, or X_UP) is turned to Z-up; textures are not read |
 | JPEG/PNG/TIFF/BMP/DIB | load | `image` crate |
 | PSD | load | flattened composite only (`psd` crate) |
@@ -206,7 +208,7 @@ notices below). Here a house modelled in SketchUp, opened in Daedalus:
 Files are meant to be shared, so they should not need Daedalus to be opened. File > Save (Ctrl+S) keeps the format a model
 was opened in when Daedalus writes it (STEP, `.ddls`, OBJ, STL, DAE, DXF) and writes the file in place, with no dialog; a
 `.daedalus` file is saved back under its own name. A new model asks where, with STEP chosen to start with; `.ddls` (keeps
-everything), OBJ, STL, DAE and DXF are offered too. A SketchUp model (`.skp`, or `.dskp`) is saved beside itself as STEP,
+everything), OBJ, STL, DAE, DXF, glTF and 3MF are offered too. A SketchUp model (`.skp`, or `.dskp`) is saved beside itself as STEP,
 never over the `.skp`, and so is a STEP file Daedalus read only in part (surfaces it does not read); after that, Save goes to the file
 chosen. When the format cannot hold everything, a notice says what was left out (STEP: notes, textures, Dynamic Component
 formulas, sheet-metal steps; STL: groups and components, colours, lines, the faces' shapes, the unit, and so on), with a
@@ -223,6 +225,30 @@ closing the window asks before throwing them away.
 
 The demo models in these pictures are drawn by `cargo run -p daedalus-io --example demo_models -- FOLDER`, and the bracket
 and the tray by `cargo run -p daedalus-sheet --example feature_models -- FOLDER`, with the same calls the tools make.
+
+## 3D printing
+File > 3D Print opens a panel that checks the model for a 3D printer, as it prints (what is shown, groups and components in
+place, its lowest point on the bed):
+- the bed: a short list of common printers' build sizes, or another size typed in; the model fits it as it lies, turned a
+  quarter, or not at all;
+- its volume, and for a filament (PLA, PETG, ABS, ASA or TPU, 1.75 mm) its mass and the length of filament it takes, printed
+  solid (a slicer's infill makes both less);
+- overhangs: faces looking down that lean out further than an angle from upright (45 degrees to start with), except those
+  lying all over on the bed or on the top of another group or component;
+- thin walls: faces where the part behind them is thinner than a size (0.8 mm to start with, two lines of a 0.4 mm nozzle),
+  measured by casting rays into the part from points spread over each face.
+
+Each group or component is checked as a part of its own, not joined to the others. A part standing on another does not
+overhang where it stands, but where two overlap the overlap counts twice in the volume, mass and filament, a face inside the
+other part is found as an overhang or a thin wall as it would be on its own, and a wall made of two parts side by side is
+measured part by part.
+
+While the panel is open and Show on the model is ticked, overhangs are painted orange on the model and thin walls violet;
+that paint is only shown, never part of the model. After an edit the panel says the model changed, and Check again checks
+it anew. When OrcaSlicer is installed (`orca-slicer` or `OrcaSlicer` in the PATH, or its flatpak
+`io.github.softfever.OrcaSlicer`), Open in OrcaSlicer writes the model as 3MF in millimetres into `~/.cache/daedalus/print`
+and opens it there; without OrcaSlicer the button is not shown. OrcaSlicer (AGPL-3.0) is a program of its own that Daedalus
+only starts with a file: none of its code is in Daedalus. File > Save As and File > Export write 3MF too (see Format status).
 
 ## Version
 

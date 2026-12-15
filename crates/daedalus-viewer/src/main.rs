@@ -8,9 +8,11 @@ mod layersui;
 mod pieces;
 #[cfg(target_os = "linux")]
 mod portal;
+mod printui;
 mod render;
 mod settings;
 mod sheetui;
+mod slicer;
 mod stressui;
 mod text3d;
 mod theme;
@@ -107,6 +109,9 @@ struct State {
     /// The Stress Test panel is open, and the test under way (its part, picks, settings and last result).
     stress_open: bool,
     stress: Option<stressui::Stress>,
+    /// The 3D Print panel is open, and its settings and last check.
+    print_open: bool,
+    print: printui::Print,
     /// The Outliner is open; its rows, for the model state they were read at.
     outliner_open: bool,
     /// The Layers and Scenes panels are open; the name typed in them, the scene last gone to.
@@ -282,6 +287,8 @@ impl State {
             sheet_open: false,
             stress_open: false,
             stress: None,
+            print_open: false,
+            print: printui::Print::default(),
             sheet_tab: 0,
             flange_defaults: (20.0, 90.0, 0, false, false),
             fold_defaults: (false, 90.0, 10.0, 0, false),
@@ -452,6 +459,10 @@ impl State {
                     });
                 }
             }
+        }
+        // the 3D Print panel checks the new document
+        if self.print_open {
+            self.check_print();
         }
         // an import is a new, unsaved document; an opened file (with its study) or an empty one is unchanged
         self.saved = if mesh.positions.is_empty() || self.path.is_some() { self.state_key() } else { (u64::MAX, 0, 0) };
@@ -925,8 +936,10 @@ impl State {
         // the ones before, so the lists add up in order: what `self.display.visible_edges()` gives, without sorting it all)
         self.sync_textures();
         let tiles: Vec<[f64; 2]> = self.model.textures().iter().map(|t| t.size).collect();
+        // 3D Print: the overhangs and thin walls painted on a copy of what is drawn
+        let painted = if self.print_open { self.print.painted(&self.display, (self.doc, self.model.state())) } else { None };
         self.gpu.set_scene(
-            &self.display,
+            painted.as_ref().unwrap_or(&self.display),
             &self.tris,
             &self.edges,
             &highlight,
@@ -2542,6 +2555,30 @@ impl State {
         self.refresh();
     }
 
+    /// 3D Print: checks the model as it prints (what is shown, every group and component in place).
+    fn check_print(&mut self) {
+        self.print.check(self.document().flatten(), (self.doc, self.model.state()));
+    }
+
+    /// 3D Print's Open in OrcaSlicer: the model as 3MF, in millimetres, written into Daedalus's cache folder (named after the
+    /// document) and opened there.
+    fn open_in_slicer(&mut self) {
+        let Some(slicer) = self.print.slicer().cloned() else { return };
+        let folder = crate::slicer::folder();
+        let stem =
+            self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
+        let file = folder.join(format!("{stem}.3mf"));
+        let opts = daedalus_io::threemf::WriteOptions { units: daedalus_core::units::Units::Millimetres, name: short(&file) };
+        let opened = daedalus_io::threemf::write(&self.document(), &opts)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, bytes)).map_err(|e| e.to_string()))
+            .and_then(|()| slicer.open(&file));
+        self.message = Some(match opened {
+            Ok(()) => format!("Opening {} in OrcaSlicer.", short(&file)),
+            Err(e) => format!("Not opened in OrcaSlicer: {e}."),
+        });
+    }
+
     /// The geometry being edited, without the groups and what lies outside.
     fn display_active(&self) -> Mesh {
         match &self.readonly {
@@ -2944,6 +2981,23 @@ impl State {
                     self.refresh();
                 }
             }
+            UiAction::PrintPanel => {
+                self.print_open = !self.print_open;
+                if self.print_open {
+                    self.print.find_slicer();
+                    self.check_print();
+                }
+                self.refresh();
+            }
+            UiAction::PrintSet(s) => {
+                self.print.set(s);
+                self.refresh();
+            }
+            UiAction::PrintCheck => {
+                self.check_print();
+                self.refresh();
+            }
+            UiAction::OpenInSlicer => self.open_in_slicer(),
             UiAction::SheetTab(t) => self.sheet_tab = t,
             UiAction::ConvertSheet(t, k, r, preset) => self.convert_sheet(t, k, r, preset),
             UiAction::ConvertReset => {
@@ -3239,6 +3293,8 @@ impl State {
             table_note: self.bend_table_note.clone(),
             stress_open: self.stress_open,
             stress: self.stress.as_ref().map(|s| s.view(self.model.state())),
+            print_open: self.print_open,
+            print: self.print_open.then(|| self.print.view((self.doc, self.model.state()))),
             converting: self.convert.as_ref().and_then(|(i, fixed, bends)| {
                 let def = self.model.instances().get(*i)?.def;
                 Some((self.model.definition(def)?.name.clone(), fixed.is_some(), bends.len()))

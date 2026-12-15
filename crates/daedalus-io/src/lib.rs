@@ -23,6 +23,7 @@ pub mod obj;
 pub mod skp;
 pub mod step;
 pub mod stl;
+pub mod threemf;
 mod weld;
 
 #[derive(Debug)]
@@ -208,7 +209,8 @@ fn open_scene_only(path: &Path) -> Result<daedalus_core::scene::Scene, IoError> 
 }
 
 /// Saves a model: whole to a `.ddls` (or `.daedalus`) file; to STEP as an assembly, in millimetres; to DXF with groups and
-/// components as blocks (see [`dxf::write_scene`]); to OBJ, STL, DAE or GLB its geometry with every instance put in place.
+/// components as blocks (see [`dxf::write_scene`]); to 3MF with each group and component at the top as an object (see
+/// [`threemf::write`]); to OBJ, STL, DAE or GLB its geometry with every instance put in place.
 /// [`save_scene_with`] takes the units and says what was left out.
 pub fn save_scene(scene: &daedalus_core::scene::Scene, path: &Path) -> Result<(), IoError> {
     save_scene_with(scene, path, &SaveOptions::default()).map(|_| ())
@@ -217,8 +219,8 @@ pub fn save_scene(scene: &daedalus_core::scene::Scene, path: &Path) -> Result<()
 /// How [`save_scene_with`] saves.
 #[derive(Debug, Clone, Copy)]
 pub struct SaveOptions {
-    /// The units lengths are shown in: a STEP file is written in them (feet and inches as inches), a DXF file in them with
-    /// its `$INSUNITS` line (feet and inches as feet), a `.ddls` file records them.
+    /// The units lengths are shown in: a STEP or 3MF file is written in them (feet and inches as inches), a DXF file in them
+    /// with its `$INSUNITS` line (feet and inches as feet), a `.ddls` file records them.
     pub units: daedalus_core::units::Units,
     /// Which way is up in an OBJ or STL file written: a model opened Y-up is turned back so the file is as it was.
     pub up: UpAxis,
@@ -261,6 +263,11 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
             std::fs::write(path, written.text)?;
             Ok(written.left_out)
         }
+        Some(Format::ThreeMf) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            std::fs::write(path, threemf::write(scene, &threemf::WriteOptions { units: opts.units, name })?)?;
+            Ok(formats::left_out(Format::ThreeMf, scene))
+        }
         Some(f) => {
             let lost = formats::left_out(f, scene);
             let mut mesh = scene.flatten();
@@ -280,8 +287,8 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
 /// Exports a mesh, choosing the exporter from the file extension.
 pub fn export_mesh(mesh: &Mesh, path: &Path) -> Result<(), IoError> {
     let ext = extension(path).ok_or_else(|| IoError::Unsupported("no file extension".into()))?;
-    let exporters: [&dyn MeshExporter; 8] =
-        [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &gltf::Gltf, &gltf::GltfText, &step::Step];
+    let exporters: [&dyn MeshExporter; 9] =
+        [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &gltf::Gltf, &gltf::GltfText, &step::Step, &threemf::ThreeMf];
     let exporter =
         exporters.iter().find(|e| e.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
     if !mesh.positions.iter().flatten().all(|v| v.is_finite()) {

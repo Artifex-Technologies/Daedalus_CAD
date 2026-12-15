@@ -1017,7 +1017,9 @@ pub fn ray_triangle(origin: [f64; 3], dir: [f64; 3], tri: [[f64; 3]; 3]) -> Opti
     let e2 = sub(tri[2], tri[0]);
     let p = cross(dir, e2);
     let det = dot(e1, p);
-    if det.abs() < 1e-9 {
+    // a ray along the triangle's plane, or a triangle of no area, misses; measured against the sizes of the triangle and the
+    // ray, so a triangle a hundredth of a millimetre across is met as surely as one a metre across
+    if det * det <= 1e-24 * dot(e1, e1) * dot(e2, e2) * dot(dir, dir) {
         return None;
     }
     let inv = 1.0 / det;
@@ -1160,6 +1162,25 @@ mod tests {
         let (face, _) = h.pick_face([0.5, 0.5, -5.0], [0.0, 0.0, 1.0]).unwrap();
         assert_eq!(face, 0);
         assert!(h.pick_face([5.0, 5.0, 5.0], [0.0, 0.0, -1.0]).is_none());
+    }
+
+    #[test]
+    fn a_ray_meets_a_tiny_triangle_as_surely_as_a_large_one() {
+        // sides of a hundredth of a millimetre, a metre and a kilometre: met straight on, at a slant and grazing, at the
+        // same point a quarter of the way in
+        for s in [1e-5, 1.0, 1000.0] {
+            let tri = [[0.0, 0.0, 0.0], [s, 0.0, 0.0], [0.0, s, 0.0]];
+            let hit = [s / 4.0, s / 4.0, 0.0];
+            for dir in [[0.0, 0.0, -1.0], [0.0, 0.6, -0.8], [0.999_95, 0.0, -0.01]] {
+                let len = dot(dir, dir).sqrt();
+                let from = [0, 1, 2].map(|a| hit[a] - dir[a] / len * s);
+                let t = ray_triangle(from, dir.map(|c| c / len), tri);
+                assert!(t.is_some_and(|t| (t - s).abs() <= s * 1e-9), "{s} {dir:?}: {t:?}");
+            }
+            // along its plane, and a triangle of no area: no hit
+            assert_eq!(ray_triangle([-s, s / 4.0, 0.0], [1.0, 0.0, 0.0], tri), None, "{s}");
+            assert_eq!(ray_triangle([s / 4.0, 0.0, s], [0.0, 0.0, -1.0], [[0.0; 3], [s, 0.0, 0.0], [2.0 * s, 0.0, 0.0]]), None);
+        }
     }
 
     #[test]
