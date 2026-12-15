@@ -581,7 +581,7 @@ impl State {
                     }
                     self.replace(&r.scene, file);
                     self.message = Some(format!("{verb} {} (lengths in {}).", short(path), self.tools.units.name().to_lowercase()));
-                    self.not_all_read(path, &r.skipped, &r.notes, "STEP", import);
+                    self.not_all_read(path, &r.skipped, &r.notes, Some("STEP"), import);
                 }
                 Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
             }
@@ -596,32 +596,36 @@ impl State {
                     }
                     self.replace(&r.scene, file);
                     self.message = Some(format!("{verb} {}.", short(path)));
-                    self.not_all_read(path, &r.skipped, &r.notes, "DXF", import);
+                    self.not_all_read(path, &r.skipped, &r.notes, Some("DXF"), import);
                 }
                 Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
             }
             return;
         }
-        match daedalus_io::open_scene_units_up(path, self.import_up) {
-            Ok((m, units)) => {
+        match daedalus_io::open_scene_read(path, self.import_up) {
+            Ok(o) => {
                 // a .ddls file says the units it was saved in (version 7); an older one keeps the units shown
-                if let Some(u) = units {
+                if let Some(u) = o.units {
                     self.tools.units = u;
                 }
                 let opened = file.is_some();
-                self.replace(&m, file);
+                self.replace(&o.scene, file);
                 if opened && daedalus_io::UpAxis::applies_to(path) {
                     self.file_up = self.import_up;
                 }
                 self.message = Some(format!("{verb} {}.", short(path)));
+                // DAE and FBX files say what they hold that Daedalus does not read (FBX has no format: Save asks for STEP)
+                let format = daedalus_io::formats::Format::of(path).map(|f| f.extension().to_uppercase());
+                self.not_all_read(path, &o.skipped, &o.notes, format.as_deref(), import);
             }
             Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
         }
     }
 
     /// After opening a file Daedalus read only in part: says what is not in the model (`skipped`) and what was passed over
-    /// (`notes`), and, for a file that is opened rather than imported, that Save writes a new `format` file beside it.
-    fn not_all_read(&mut self, path: &Path, skipped: &[String], notes: &[String], format: &str, import: bool) {
+    /// (`notes`), and, for a file that is opened rather than imported, that Save writes a new `format` file beside it (None: a
+    /// format Daedalus does not write, which Save never writes over).
+    fn not_all_read(&mut self, path: &Path, skipped: &[String], notes: &[String], format: Option<&str>, import: bool) {
         if skipped.is_empty() && notes.is_empty() {
             return;
         }
@@ -632,7 +636,7 @@ impl State {
             lines.extend(skipped.iter().map(|l| format!("•  {l}")));
         }
         lines.extend(notes.iter().map(|l| format!("Also: {l}.")));
-        if !skipped.is_empty() && !import {
+        if let Some(format) = format.filter(|_| !skipped.is_empty() && !import) {
             lines.push(format!("Save writes a new {format} file beside it, so the file stays whole."));
         }
         let title = if skipped.is_empty() { format!("{} is read", short(path)) } else { format!("{} is not all read", short(path)) };
