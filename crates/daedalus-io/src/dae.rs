@@ -1245,6 +1245,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tga_dds_or_psd_texture_shows_its_images_average_colour() {
+        use image_io::tests::{purple_dds, purple_psd, purple_tga};
+        let dir = image_folder("formats");
+        for (name, bytes) in
+            [("raw.tga", purple_tga(false)), ("packed.TGA", purple_tga(true)), ("dxt.dds", purple_dds()), ("layers.psd", purple_psd())]
+        {
+            std::fs::write(dir.join("tex").join(name), bytes).unwrap();
+            let r = read(file(Z_UP, &textured(SAMPLER_14, "samp", &format!("tex/{name}")), BOUND).as_bytes(), Some(&dir)).unwrap();
+            assert_eq!(r.mesh.color_of(0), Some(Paint::from([128, 0, 128])), "{name}");
+            assert_eq!(r.skipped, ["1 material's image texture (faces show each image's average colour)"], "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_texture_in_a_slot_other_than_diffuse_is_named() {
         // a diffuse colour beside specular, transparent and (in an exporter's own technique) bump textures
         let libs = r##"<library_images><image id="img"><init_from>tex/a.png</init_from></image></library_images>
