@@ -1,5 +1,5 @@
 use crate::collapse::Welded;
-use crate::halfedge::KeptMesh;
+use crate::halfedge::{KeptMesh, Part};
 use crate::scene::{Context, Definition, Instance, InstanceId, Layer, Notes, Page, PageCamera, Piece, Scene, Texture, Xform};
 use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError, VertexId};
 use std::sync::Arc;
@@ -25,19 +25,19 @@ fn merge_in_place(m: &mut HalfEdgeMesh, face: Option<usize>, touched: impl Fn(us
 /// (new identities) are merged, so a line drawn elsewhere stays. Made on the faces near the push alone
 /// ([`HalfEdgeMesh::edit_near`]) unless it would cross a face on its way: what that does (refused, through the solid and out
 /// the other side, landed on another solid) depends on the whole of the solids involved. Returns where the face pushed
-/// went, None when it is gone (pushed flat onto a face with the same corners): then only what the push made is merged; and
-/// the corners the push welded onto others (see [`Welded`]).
-fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<(Option<usize>, Welded), TopologyError> {
+/// went, None when it is gone (pushed flat onto a face with the same corners): then only what the push made is merged; the
+/// corners the push welded onto others (see [`Welded`]); and the part it was made on, if it was.
+fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<(Option<usize>, Welded, Option<Part>), TopologyError> {
     match push_near(m, face, distance) {
-        Some(done) => Ok(done),
-        None => pushed_whole(m, face, distance),
+        Some((f, welded, part)) => Ok((f, welded, Some(part))),
+        None => pushed_whole(m, face, distance).map(|(f, welded)| (f, welded, None)),
     }
 }
 
 /// [`pushed`] on the faces near the push; None, and the mesh as it was, when it is not made there. The welds are by identity,
 /// so they hold on the whole mesh as on the part, but for the identities the part gave corners that had none (`Part::gave`):
 /// left out, as the whole mesh leaves out a corner with none.
-pub(crate) fn push_near(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Option<(Option<usize>, Welded)> {
+pub(crate) fn push_near(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Option<(Option<usize>, Welded, Part)> {
     let region = m.push_region(face, distance)?;
     let ((f, mut welded), part) = m.edit_near(region, |p, part| {
         let f = part.of(face)?;
@@ -47,7 +47,7 @@ pub(crate) fn push_near(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Opt
         pushed_whole(p, f, distance).ok()
     })?;
     welded.retain(|&(x, y)| !part.gave(x) && !part.gave(y));
-    Some((f.map(|f| part.placed(f)), welded))
+    Some((f.map(|f| part.placed(f)), welded, part))
 }
 
 /// [`pushed`] on the whole mesh.
@@ -701,6 +701,15 @@ impl Model {
         self.edit_with(false, true, |m, _, _| f(m))
     }
 
+    /// An edit of the geometry being edited that may be made on a part of it: `f` also returns the part it was made on, if it
+    /// was ([`HalfEdgeMesh::edit_near`]), and nothing else changed, so what it made is found there.
+    fn edit_on_part<R>(
+        &mut self,
+        f: impl FnOnce(&mut HalfEdgeMesh) -> Result<(R, Option<Part>), TopologyError>,
+    ) -> Result<R, TopologyError> {
+        self.edit_parts(false, true, |m, _, _| f(m))
+    }
+
     /// An edit that may change the scene too (groups, notes): one undo step, undone whole when it fails.
     fn edit_scene<R>(
         &mut self,
@@ -718,6 +727,17 @@ impl Model {
         makes: bool,
         f: impl FnOnce(&mut HalfEdgeMesh, &mut Scene, &[usize]) -> Result<R, TopologyError>,
     ) -> Result<R, TopologyError> {
+        self.edit_parts(scene, makes, |m, s, open| f(m, s, open).map(|r| (r, None)))
+    }
+
+    /// [`Model::edit_with`] for an edit that also returns the part of the geometry it was made on, when all of it was made on
+    /// one (see [`Model::edit_on_part`]).
+    fn edit_parts<R>(
+        &mut self,
+        scene: bool,
+        makes: bool,
+        f: impl FnOnce(&mut HalfEdgeMesh, &mut Scene, &[usize]) -> Result<(R, Option<Part>), TopologyError>,
+    ) -> Result<R, TopologyError> {
         let before = self.snapshot();
         let open = self.open.clone();
         let scene_before = self.scene_revision;
@@ -727,12 +747,12 @@ impl Model {
             self.scene_revision = self.revision;
         }
         match done {
-            Ok(r) => {
+            Ok((r, part)) => {
                 if scene {
                     // what the edit made (a group, a Solid Tool's result) gets its identities
                     self.scene.identify();
                 }
-                self.settle_layers(&before, makes);
+                self.settle_layers(&before, makes, part.as_ref());
                 self.leave_off();
                 self.undo.push((before, self.state, false, Renamed::default()));
                 self.redo.clear();
@@ -756,91 +776,24 @@ impl Model {
     /// After an edit: what it made (`makes`; an edit that only moves what is there makes nothing) is put on the current
     /// layer, and every mesh is told which layers are off. What it made is found by identity in the context open (faces by
     /// theirs, edges and loose lines by their ends', groups by theirs): what was there before the edit is not new, however its
-    /// number moved, and nor is a piece of an edge or line the edit cut (both its ends lie on one that is gone, where it was
-    /// or between where its ends are now when a push moved them; the corner where it was cut is new), nor a piece of a face
-    /// the edit cut along edges that were there (each edge of it was there, whole or in pieces, and it lies in a face that
-    /// was there, facing its way). A new thing the edit already put on a layer (the half of a face split by a line, on its
-    /// face's layer) stays there.
-    fn settle_layers(&mut self, before: &Snapshot, makes: bool) {
+    /// number moved, and nor is a piece of an edge or line the edit cut, nor a piece of a face the edit cut along edges that
+    /// were there (see [`crate::settle::made`]). A new thing the edit already put on a layer (the half of a face split by a
+    /// line, on its face's layer) stays there. When the edit was made on a part of the geometry (`part`), what it made is
+    /// found there; else on the whole geometry, unless the chunks that changed show it made nothing
+    /// ([`KeptMesh::may_have_made`]).
+    fn settle_layers(&mut self, before: &Snapshot, makes: bool, part: Option<&Part>) {
         let cur = self.current_layer();
         if makes && cur != 0 && self.open == before.open {
-            // faces: the new ones still on Layer0
-            let was = before.mesh.mesh();
-            let old: std::collections::HashSet<crate::FaceId> = was.face_ids().iter().copied().collect();
-            let mut new: Vec<usize> =
-                (0..self.mesh.face_count()).filter(|&f| !old.contains(&self.mesh.face_id(f)) && self.mesh.layer_of(f) == 0).collect();
-            // an edge is known by its ends' identities (one without is known by none)
-            let edge_key = |m: &Mesh, (a, b): (u32, u32)| {
-                let (x, y) = (m.vertex_id(a), m.vertex_id(b));
-                (x != 0 && y != 0).then_some([x.min(y), x.max(y)])
+            let tol = crate::mesh::tolerance_within(crate::mesh::bounds_of(self.mesh.positions.iter())) * 10.0;
+            let (faces, edges) = match part {
+                Some(part) => part.made_on_layer0(tol),
+                None if before.mesh.may_have_made(&self.mesh) => {
+                    let was = before.mesh.mesh().to_mesh();
+                    crate::settle::made(&was, &self.mesh.to_mesh(), crate::settle::Outside::default(), tol)
+                }
+                None => (Vec::new(), Vec::new()),
             };
-            let was = was.to_mesh();
-            let there: std::collections::HashSet<[crate::VertexId; 2]> =
-                was.all_edges().into_iter().filter_map(|e| edge_key(&was, e)).collect();
-            let not_there = |&[a, b]: &[u32; 2]| !there.contains(&self.mesh.edge_id([a, b]));
-            // edges: the loose lines that are new, and the edges of the new faces, still on Layer0
-            let layers = &self.mesh.edge_layers;
-            let on_layer0 = |&[a, b]: &[u32; 2]| crate::mesh::edge_layer_of(layers, a, b) == 0;
-            let mut edges: Vec<[u32; 2]> = self.mesh.lines.iter().copied().filter(|e| not_there(e) && on_layer0(e)).collect();
-            if !new.is_empty() || !edges.is_empty() {
-                // the pieces of the edges and lines the edit cut (by a line drawn across one or from its middle, or where a
-                // push stretched one across another, as a block's foot pushed past the slab's edge): each piece lies on the
-                // edge where it was, or where its ends are now when both are still there (a push moved one)
-                let now = self.mesh.to_mesh();
-                let kept: std::collections::HashSet<[crate::VertexId; 2]> =
-                    now.all_edges().into_iter().filter_map(|e| edge_key(&now, e)).collect();
-                let at: std::collections::HashMap<crate::VertexId, [f64; 3]> =
-                    (0..now.positions.len()).map(|v| (now.vertex_id(v as u32), now.positions[v])).collect();
-                let gone: Vec<[[f64; 3]; 2]> = was
-                    .all_edges()
-                    .into_iter()
-                    .filter_map(|e| Some((e, edge_key(&was, e).filter(|k| !kept.contains(k))?)))
-                    .flat_map(|((a, b), [x, y])| {
-                        let then = [was.positions[a as usize], was.positions[b as usize]];
-                        let moved = at.get(&x).zip(at.get(&y)).map(|(&p, &q)| [p, q]).filter(|&ends| ends != then);
-                        std::iter::once(then).chain(moved)
-                    })
-                    .collect();
-                let tol = now.tolerance() * 10.0;
-                let on = |v: u32, [p, q]: [[f64; 3]; 2]| crate::imprint::on_segment(now.positions[v as usize], p, q, tol).is_some();
-                let piece = |&[a, b]: &[u32; 2]| gone.iter().any(|&g| on(a, g) && on(b, g));
-                // the pieces of the faces the edit cut along edges that were there (the slab's top a block's foot pushed
-                // right across it cuts in two): each edge of one was there, whole or in pieces, and it lies in a face that
-                // was there, facing its way. A piece cut off by a new edge (a line drawn across a face, the foot of the
-                // walls a push builds) is made by it
-                let cut_only = |f: usize| {
-                    now.loops(f).all(|r| {
-                        (0..r.len()).all(|i| {
-                            let e = [r[i], r[(i + 1) % r.len()]];
-                            !not_there(&e) || piece(&e)
-                        })
-                    })
-                };
-                let in_a_face_there = |f: usize| {
-                    let Some((n, _)) = crate::imprint::face_plane(&now, &now.faces[f]) else { return false };
-                    // a point inside it: the middle of its largest triangle
-                    let p = |v: u32| now.positions[v as usize];
-                    let size = |t: &[u32; 3]| {
-                        let c = crate::inspect::cross(crate::imprint::sub(p(t[1]), p(t[0])), crate::imprint::sub(p(t[2]), p(t[0])));
-                        crate::inspect::dot(c, c)
-                    };
-                    let Some(t) = now.triangulate_face(f).into_iter().max_by(|s, t| size(s).total_cmp(&size(t))) else { return false };
-                    let mid = [0, 1, 2].map(|k| (p(t[0])[k] + p(t[1])[k] + p(t[2])[k]) / 3.0);
-                    (0..was.faces.len()).any(|g| {
-                        let facing =
-                            crate::imprint::face_plane(&was, &was.faces[g]).is_some_and(|(m, _)| crate::inspect::dot(n, m) > 1.0 - 1e-6);
-                        facing && crate::imprint::on_face(&was, g, mid, tol)
-                    })
-                };
-                new.retain(|&f| !(cut_only(f) && in_a_face_there(f)));
-                let rings = new.iter().flat_map(|&f| {
-                    let ring = &now.faces[f];
-                    (0..ring.len()).map(move |i| [ring[i], ring[(i + 1) % ring.len()]])
-                });
-                edges.extend(rings.filter(|e| not_there(e) && on_layer0(e)));
-                edges.retain(|e| !piece(e));
-            }
-            for f in new {
+            for f in faces {
                 crate::mesh::set_face_layer(&mut self.mesh.face_layers, f, cur);
             }
             for [a, b] in edges {
@@ -1729,9 +1682,11 @@ impl Model {
         let mut ids = instances.to_vec();
         ids.sort_unstable_by(|a, b| b.cmp(a));
         ids.dedup();
-        self.edit_scene(|m, s, open| {
+        self.edit_parts(true, true, |m, s, open| {
             faces.iter().try_for_each(|&f| m.erase_face(f))?;
-            let kept = if edges.is_empty() { 0 } else { m.erase_edges(edges)? };
+            let (kept, part) = if edges.is_empty() { (0, None) } else { m.erase_edges_with_part(edges)? };
+            // what was made is found on the part only when the edges were all that went
+            let part = part.filter(|_| faces.is_empty() && ids.is_empty());
             uncut_openings(m, s, open, &ids)?;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
             for &i in &ids {
@@ -1741,7 +1696,7 @@ impl Model {
                 ctx.instances.remove(i);
             }
             s.purge();
-            Ok(kept)
+            Ok((kept, part))
         })
     }
 
@@ -1925,33 +1880,7 @@ impl Model {
         }
         let layer16 = layer as u16;
         self.edit_scene(|m, s, open| {
-            if let Some(&f) = faces.iter().find(|&&f| f >= m.face_count()) {
-                return Err(TopologyError::FaceOutOfRange(f));
-            }
-            let mesh = m.to_mesh();
-            let there: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
-            if let Some(&[a, b]) = edges.iter().find(|&&[a, b]| !there.contains(&(a.min(b), a.max(b)))) {
-                return Err(TopologyError::NonManifoldEdge { from: a, to: b });
-            }
-            let chosen: std::collections::HashSet<usize> = faces.iter().copied().collect();
-            // an edge goes with its faces when every face on it is chosen
-            let mut owners: std::collections::HashMap<(u32, u32), (usize, usize)> = std::collections::HashMap::new();
-            for (f, a, b) in mesh.face_edges() {
-                let e = owners.entry((a.min(b), a.max(b))).or_default();
-                e.0 += 1;
-                e.1 += usize::from(chosen.contains(&f));
-            }
-            for &f in faces {
-                crate::mesh::set_face_layer(&mut m.face_layers, f, layer16);
-            }
-            for (&(a, b), &(all, picked)) in &owners {
-                if all == picked {
-                    crate::mesh::set_edge_layer_in(&mut m.edge_layers, a, b, layer16);
-                }
-            }
-            for &[a, b] in edges {
-                crate::mesh::set_edge_layer_in(&mut m.edge_layers, a, b, layer16);
-            }
+            m.set_layer(faces, edges, layer16)?;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
             for &i in instances {
                 ctx.instances.get_mut(i).ok_or_else(nothing)?.layer = layer16;
@@ -2201,21 +2130,21 @@ impl Model {
     pub fn add_rectangle(&mut self, origin: [f64; 3], u: [f64; 3], v: [f64; 3]) -> Result<usize, TopologyError> {
         let add = |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
         let pts = [origin, add(origin, u), add(add(origin, u), v), add(origin, v)];
-        self.edit(|m| m.add_polygon(&pts))
+        self.edit_on_part(|m| m.add_polygon_with_part(&pts))
     }
 
     /// Adds a closed outline as a new face (Line, Rectangle, Circle and Polygon tools).
     pub fn add_polygon(&mut self, points: &[[f64; 3]]) -> Result<usize, TopologyError> {
-        self.edit(|m| m.add_polygon(points))
+        self.edit_on_part(|m| m.add_polygon_with_part(points))
     }
 
     pub fn erase_face(&mut self, face: usize) -> Result<(), TopologyError> {
-        self.edit(|m| m.erase_face(face))
+        self.edit_on_part(|m| Ok(((), m.erase_face_with_part(face)?)))
     }
 
     /// Line tool: one segment, as one undo step. Returns the face it closed, if it closed one.
     pub fn add_line(&mut self, a: [f64; 3], b: [f64; 3]) -> Result<Option<usize>, TopologyError> {
-        self.edit(|m| m.add_line(a, b))
+        self.edit_on_part(|m| m.add_line_with_part(a, b))
     }
 
     /// A shape's outline (Rectangle, Circle, Polygon, Pie ...) drawn as its lines in one undo step, so it joins and cuts what
@@ -2224,7 +2153,7 @@ impl Model {
         if points.len() < 3 {
             return Err(TopologyError::DegenerateFace(self.mesh.face_count()));
         }
-        self.edit(|m| m.add_outline(points))
+        self.edit_on_part(|m| m.add_outline_with_part(points))
     }
 
     /// The arc or circle the edge `a`-`b` of the open context belongs to, if any (see [`crate::curve`]).
@@ -2528,7 +2457,7 @@ impl Model {
     /// Pushes or pulls a face, then merges coplanar faces as SketchUp does (pushing a face of a solid again leaves no seam).
     /// Returns the pushed face's index after the merge (0 when it is gone: pushed flat onto a face with the same corners).
     pub fn push_pull(&mut self, face: usize, distance: f64) -> Result<usize, TopologyError> {
-        let (f, welded) = self.edit(|m| pushed(m, face, distance))?;
+        let (f, welded) = self.edit_on_part(|m| pushed(m, face, distance).map(|(f, welded, part)| ((f, welded), part)))?;
         // a face landed on another has its corners welded onto the corners there: the edges ending at them are known by
         // other ends
         let renamed = self.undo.last().map(|(before, ..)| renamed_by_welds(&before.mesh, &welded)).unwrap_or_default();
@@ -2546,18 +2475,17 @@ impl Model {
     /// Merges coplanar neighbouring faces (Tools > Merge Coplanar Faces). Returns how many faces went.
     pub fn merge_coplanar(&mut self) -> Result<usize, TopologyError> {
         // nothing to merge: no step is made (an empty one, taken back, would still have cleared Redo)
-        let mut probe = self.mesh.clone();
-        merge_in_place(&mut probe, None, |_| true);
-        // a merge joins faces or takes out points on a straight run: neither, and nothing changed
-        if probe.face_count() == self.mesh.face_count() && probe.vertex_count() == self.mesh.vertex_count() {
+        let Some(merging) = self.mesh.merge_changes() else {
             return Ok(0);
-        }
+        };
         let before = self.mesh.face_count();
-        let n = self.edit(|m| {
-            merge_in_place(m, None, |_| true);
-            Ok(before - m.face_count())
-        })?;
-        Ok(n)
+        self.edit_on_part(|m| {
+            let part = m.merge_near(&merging);
+            if part.is_none() {
+                merge_in_place(m, None, |_| true);
+            }
+            Ok((before - m.face_count(), part))
+        })
     }
 
     /// Move, Rotate and Scale: puts each of `vertices` where `f` sends it, as one undo step. Faces keep their numbers.
@@ -3923,6 +3851,58 @@ mod tests {
         assert!(m.can_redo(), "nothing merged: the redo step is still there");
         assert!(m.redo());
         assert_eq!(m.mesh().face_count(), 2);
+    }
+
+    /// A sheet of 40 x 40 cells 1 apart, as a model: big enough that edits are made on the faces near them.
+    fn big_sheet() -> Model {
+        let mut mesh = Mesh::new();
+        for j in 0..=40u32 {
+            for i in 0..=40u32 {
+                mesh.add_vertex([i as f64, j as f64, 0.0]);
+            }
+        }
+        let at = |i: u32, j: u32| j * 41 + i;
+        for j in 0..40 {
+            for i in 0..40 {
+                mesh.add_face(vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        // painted apart, so no two cells merge
+        for f in 0..mesh.faces.len() {
+            mesh.set_color(f, Some([(f % 200) as u8, (f / 200) as u8, 9].into()));
+        }
+        Model::from_mesh(HalfEdgeMesh::from_mesh(&mesh).unwrap())
+    }
+
+    #[test]
+    fn on_a_big_mesh_what_an_edit_on_a_part_made_goes_on_the_current_layer_and_a_merge_joins_what_a_line_cut() {
+        let mut m = big_sheet();
+        let other = m.add_layer("Other").unwrap();
+        assert!(m.set_current_layer(other));
+        let floating = m.add_polygon(&[[10.2, 10.2, 2.0], [11.8, 10.2, 2.0], [11.8, 11.8, 2.0], [10.2, 11.8, 2.0]]).unwrap();
+        assert_eq!(m.mesh().layer_of(floating), other as u16, "the face drawn is on the current layer");
+        assert_eq!(m.mesh().layer_of(0), 0, "the cells stay on Layer0");
+        assert!(m.set_current_layer(0));
+        let half = m.add_line([11.0, 10.2, 2.0], [11.0, 11.8, 2.0]).unwrap();
+        assert!(half.is_some(), "the line cut the face in two");
+        let count = m.mesh().face_count();
+        assert_eq!(m.merge_coplanar(), Ok(1), "the two halves join again");
+        assert_eq!(m.mesh().face_count(), count - 1);
+        assert_eq!(m.merge_coplanar(), Ok(0), "then nothing is left to merge");
+        assert!(m.undo());
+        assert_eq!(m.mesh().face_count(), count, "the merge undone");
+        // an edge between two cells erased: the cells, in one plane, become one
+        let before = m.mesh().face_count();
+        let e = [41 * 20 + 20, 41 * 21 + 20];
+        assert_eq!(m.erase_all(&[], &[e], &[]), Ok(0));
+        assert_eq!(m.mesh().face_count(), before - 1);
+        // faces put on a layer take the edges no other face shares; an edge that is not there is refused
+        let cells = [0, 1];
+        assert_eq!(m.assign_layer(&cells, &[], &[], other), Ok(2));
+        assert_eq!(m.mesh().edge_layer(0, 1), other as u16, "an edge of the first cell alone");
+        assert_eq!(m.mesh().edge_layer(1, 42), other as u16, "the edge between the two");
+        assert_eq!(m.mesh().edge_layer(2, 43), 0, "the edge the second cell shares with the third");
+        assert!(m.assign_layer(&[], &[[0, 82]], &[], other).is_err());
     }
 
     #[test]
@@ -5447,7 +5427,7 @@ mod tests {
             .find(|&f| m.mesh().face_vertices(f).iter().all(|&v| m.mesh().positions[v as usize][0] == 1.0))
             .expect("the first box's side facing the other");
         let on_part = push_near(&mut m.mesh().clone(), side, 1.0);
-        assert_eq!(on_part.map(|(_, welded)| welded.len()), Some(4), "made on a part, the side's corners welded");
+        assert_eq!(on_part.map(|(_, welded, _)| welded.len()), Some(4), "made on a part, the side's corners welded");
         m.push_pull(side, 1.0).unwrap();
         let shared = at(&m, 2.0).expect("the edge the boxes share");
         assert!(at(&m, 1.0).is_none() && found(&m, &ids[..1]).is_empty(), "known by the other box's corners");
