@@ -57,10 +57,13 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - `crates/daedalus-core`: `Mesh` (interchange, `pick_face`, `edges`), `HalfEdgeMesh` (topology, `push_pull`,
   `split_face`, `erase_face`), `collapse` (what a push leaves tidied: welds, corners landed along edges, faces landed on
   faces back to back taken apart), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
-  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair), `sheetmetal` (flat patterns)
+  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair), `sheetmetal` (flat patterns), `printcheck` (3D print check: bed fit,
+  filament, overhangs (a face resting all over on the bed or another part's top is none), thin walls by rays cast inward
+  through a box tree of the triangles; parts are checked one by one, not joined)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
-  invisible "Soft edges" layer; STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree; run its tests with `--features fbx`), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
+  invisible "Soft edges" layer; STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down); 3MF in `threemf.rs`, write only, with its own ZIP writer (parts stored
+  uncompressed, its own CRC-32: no compression crate); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree; run its tests with `--features fbx`), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
 - `crates/daedalus-app`: CLI (`inspect`, `flatten`, stats)
 - `crates/daedalus-sheet`: exact solids (B-rep) on SolidCraft's kernel (MIT/Apache, git dependency pinned to commit
@@ -89,7 +92,8 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   snapping and the document (open, save, unsaved changes); `filedlg.rs` the built-in file browser (no GTK/Qt dialog);
   `portal.rs` the desktop's own open/save dialog (XDG FileChooser portal: Minos on Yggdrasil; the built-in `filedlg.rs` when
   there is no portal); `icons.rs` the toolbar's vector icons (thin line art in the theme's text colour, a few orange accents; no image files; our own drawings: IngeTrazo's look was the reference, from a screenshot only); `settings.rs` units and toolbar side;
-  `text3d.rs` 3D Text outlines; `frame.rs` the window's own frame on Linux (resize edges; the menu bar is the title bar, see below); `theme.rs` light or
+  `text3d.rs` 3D Text outlines; `printui.rs` the 3D Print panel (its paint is a copy of the drawn faces, never the model's);
+  `slicer.rs` finds OrcaSlicer (PATH or flatpak) and hands it a 3MF, never run in tests; `frame.rs` the window's own frame on Linux (resize edges; the menu bar is the title bar, see below); `theme.rs` light or
   dark chrome from the desktop (XDG portal over zbus on Linux, winit on Windows)
 
 ### Conventions
@@ -125,6 +129,10 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   model without a study it cannot read. Version 2 finds a part inside groups by its path of instance numbers and writes a
   result's surface as shared corners, squares and each case's values at the corners (four significant digits); a study
   version 1 holds (a part in the top level, no result) is still written as version 1.
+- 3MF: each group or component at the top is an object (a component's copies share it, each a build item with its
+  transform; a mirrored copy or Dynamic Component is baked into its own), nested ones are written into it, the loose faces
+  are one more object; paint as `basematerials`; Save writes the units shown (feet and inches as inches), Export and Open
+  in OrcaSlicer millimetres.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
   AP214 reader and writer (writes flat faces).
 - STEP's curved faces (`daedalus-io/src/step/curved.rs`; B-splines in `step/nurbs.rs`, from Cox-de Boor): faces on cylinders,
