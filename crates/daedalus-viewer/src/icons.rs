@@ -23,6 +23,8 @@ pub enum Icon {
     /// Sandbox buttons that act on the selection: From Contours, Add Detail.
     FromContours,
     AddDetail,
+    /// Edit > Hide on the selection.
+    Hide,
     /// A SketchUp tool that has its place in the toolbar but is not built yet (shown greyed out).
     Planned(Planned),
 }
@@ -192,6 +194,13 @@ impl Draw {
         }
     }
 
+    /// An eye's outline, almond-shaped, across the middle.
+    fn eye(&self) {
+        let mut eye = self.arc(0.5, 0.86, 0.52, 35.0, 145.0);
+        eye.extend(self.arc(0.5, 0.14, 0.52, 215.0, 325.0));
+        self.closed(&eye);
+    }
+
     fn magnifier(&self, x: f32, y: f32, r: f32) {
         self.circle(x, y, r);
         let k = r * 0.72;
@@ -334,6 +343,20 @@ impl Draw {
                 self.line(&[(0.5, 0.5), (0.76, 0.24)]);
                 self.head(0.86, 0.14, 1.0, -1.0, 0.18, ink);
             }
+            Icon::Tool(Tool::Mirror) => {
+                // a shape and its mirror image either side of a dashed plane (orange), an arrow over the top from one to the
+                // other
+                let left = [(0.1, 0.88), (0.4, 0.88), (0.4, 0.42)];
+                self.fill(&left, ink.gamma_multiply(0.35));
+                self.closed(&left);
+                self.closed(&[(0.9, 0.88), (0.6, 0.88), (0.6, 0.42)]);
+                for k in 0..4 {
+                    let y = 0.2 + k as f32 * 0.2;
+                    self.line_with(&[(0.5, y), (0.5, y + 0.1)], Stroke::new(1.5_f32, self.accent));
+                }
+                self.line(&self.arc(0.5, 0.36, 0.28, 165.0, 25.0));
+                self.head(0.8, 0.35, 0.42, 0.9, 0.12, ink);
+            }
             Icon::Tool(Tool::TapeMeasure) => {
                 self.circle(0.6, 0.4, 0.28);
                 self.circle(0.6, 0.4, 0.08);
@@ -399,11 +422,15 @@ impl Draw {
                 self.line_with(&[(0.32, 0.96), (0.68, 0.84)], Stroke::new(self.w / 15.0, self.accent));
             }
             Icon::Tool(Tool::LookAround) => {
-                let mut eye = self.arc(0.5, 0.86, 0.52, 35.0, 145.0);
-                eye.extend(self.arc(0.5, 0.14, 0.52, 215.0, 325.0));
-                self.closed(&eye);
+                self.eye();
                 self.circle(0.5, 0.5, 0.14);
                 self.dot(0.5, 0.5);
+            }
+            Icon::Hide => {
+                // an eye struck through in orange
+                self.eye();
+                self.circle(0.5, 0.5, 0.12);
+                self.line_with(&[(0.16, 0.86), (0.84, 0.14)], Stroke::new(self.w / 12.0, self.accent));
             }
             Icon::Tool(Tool::Text) => self.planned(Planned::Text),
             Icon::Tool(Tool::Axes) => self.planned(Planned::Axes),
@@ -695,6 +722,7 @@ pub fn name(icon: Icon) -> String {
         Icon::BackEdges => "Back Edges".into(),
         Icon::FromContours => "From Contours (select contour lines first)".into(),
         Icon::AddDetail => "Add Detail (select ground faces first)".into(),
+        Icon::Hide => format!("Hide ({})", crate::ui::HIDE_SHORTCUT),
         Icon::Planned(Planned::MakeComponent) => "Make Component (G)".into(),
         Icon::Planned(pl) => format!("{} (not built yet)", pl.label()),
     }
