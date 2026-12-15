@@ -5,7 +5,7 @@
 //! it stands on) is cut there, the part past the edge facing the other way. Works on an interchange [`Mesh`] whose face was
 //! just moved by translating its vertices.
 
-use crate::{FaceId, Mesh, TopologyError};
+use crate::{FaceId, Mesh, TopologyError, VertexId};
 use std::collections::{HashMap, HashSet};
 
 type V3 = [f64; 3];
@@ -15,6 +15,10 @@ type Piece = (Vec<u32>, Vec<Vec<u32>>);
 
 /// Directed edges that bound faces, as (from, to).
 type Border = Vec<(u32, u32)>;
+
+/// The corners welded onto corners already there: each one's identity, and the identity of the one it became (which keeps
+/// its own), so an edge ending at one is known by other ends afterwards.
+pub(crate) type Welded = Vec<(VertexId, VertexId)>;
 
 fn dist(a: V3, b: V3) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
@@ -64,9 +68,15 @@ fn remove(m: &mut Mesh, f: usize, track: &mut Option<usize>) {
 /// openings that were closed, puts the corners that came to lie along edges into them, traces again the faces stretched over
 /// their own edges (`facing`: the normals the faces round the moved corners had before, by identity), takes apart faces that
 /// came to lie on each other back to back, traces again the faces whose own loops came to share an edge, and removes the
-/// vertices no longer used. Returns where `face` went (None when it vanished); [`TopologyError::NoValidSolid`] when faces that
-/// landed on each other cannot be taken apart into faces, or a face would overlap itself.
-pub(crate) fn settle(m: &mut Mesh, moved: &[u32], face: usize, facing: &HashMap<FaceId, V3>) -> Result<Option<usize>, TopologyError> {
+/// vertices no longer used. Returns where `face` went (None when it vanished) and the corners welded that had identities;
+/// [`TopologyError::NoValidSolid`] when faces that landed on each other cannot be taken apart into faces, or a face would
+/// overlap itself.
+pub(crate) fn settle(
+    m: &mut Mesh,
+    moved: &[u32],
+    face: usize,
+    facing: &HashMap<FaceId, V3>,
+) -> Result<(Option<usize>, Welded), TopologyError> {
     let tol = m.tolerance();
     let is_moved: HashSet<u32> = moved.iter().copied().collect();
     let mut weld: HashMap<u32, u32> = HashMap::new();
@@ -77,6 +87,7 @@ pub(crate) fn settle(m: &mut Mesh, moved: &[u32], face: usize, facing: &HashMap<
             weld.insert(v, w);
         }
     }
+    let welded: Welded = weld.iter().map(|(&v, &w)| (m.vertex_id(v), m.vertex_id(w))).filter(|&(x, y)| x != 0 && y != 0).collect();
     let mut track = Some(face);
     if !weld.is_empty() {
         collapse_welded(m, &weld, &mut track);
@@ -88,7 +99,7 @@ pub(crate) fn settle(m: &mut Mesh, moved: &[u32], face: usize, facing: &HashMap<
     take_apart(m, &landed, &mut track, tol)?;
     retrace(m, &landed);
     compact(m);
-    Ok(track)
+    Ok((track, welded))
 }
 
 /// Welds the vertices as `weld` says and drops what collapsed: walls that shrank to a line, faces left back to back on the same
