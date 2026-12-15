@@ -543,6 +543,17 @@ enum Op {
     },
 }
 
+/// Convert to Sheet Metal under way: the solid's instance, the point on its face that stays put, the points on the bend edges.
+pub type Converting = (usize, Option<[f64; 3]>, Vec<[f64; 3]>);
+
+/// The Sheet Metal tools' picks, held by instance number: Convert to Sheet Metal under way (its own coordinates, metres),
+/// and the Fold tool's first point once picked (the part's instance and the point, part mm).
+#[derive(Default)]
+pub struct SheetPicks {
+    pub convert: Option<Converting>,
+    pub fold_first: Option<(usize, [f64; 3])>,
+}
+
 pub struct Tools {
     pub tool: Tool,
     pub circle_segments: u32,
@@ -570,6 +581,9 @@ pub struct Tools {
     pub axes: Axes,
     /// Solid Tools, Stamp and Drape: the first group clicked (an instance of the open context), waiting for the second.
     pub solid_first: Option<usize>,
+    /// Convert to Sheet Metal's and the Fold tool's picks: they go with another tool (Convert's stay while Convert is taken
+    /// again) and with any change to the model, as `solid_first` does.
+    pub sheet: SheetPicks,
     /// Sandbox: From Scratch's grid spacing and Smoove's radius (metres; typed before the first click).
     pub grid_spacing: f64,
     pub smoove_radius: f64,
@@ -606,6 +620,7 @@ impl Default for Tools {
             edit_label: None,
             edit_screen_text: None,
             solid_first: None,
+            sheet: SheetPicks::default(),
             grid_spacing: 1.0,
             smoove_radius: 3.0,
             fillet_segments: daedalus_core::fillet::FILLET_SEGMENTS,
@@ -619,6 +634,10 @@ impl Tools {
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
         self.solid_first = None;
+        self.sheet.fold_first = None;
+        if tool != Tool::SheetConvert {
+            self.sheet.convert = None;
+        }
         self.op = Op::Idle;
         self.hover_face = None;
         self.hover_instance = None;
@@ -653,6 +672,7 @@ impl Tools {
         self.last_copy = None;
         // an instance number may mean another group now
         self.solid_first = None;
+        self.sheet = SheetPicks::default();
     }
 
     /// The identities of the selected faces, to find them again after an edit (see [`Tools::reselect`]).
@@ -3221,6 +3241,42 @@ mod tests {
         m.undo();
         t.model_changed();
         assert!(t.solid_first.is_none(), "after an undo the number may mean another group");
+    }
+
+    #[test]
+    fn convert_to_sheet_metal_s_picks_go_with_another_tool_and_with_any_change_to_the_model() {
+        let (mut t, mut m) = grouped_box();
+        let pick = |t: &mut Tools| t.sheet.convert = Some((0, Some([0.0, 0.0, 0.01]), vec![[0.01, 0.0, 0.0]]));
+        t.set_tool(Tool::SheetConvert);
+        pick(&mut t);
+        t.set_tool(Tool::SheetConvert);
+        assert!(t.sheet.convert.is_some(), "Convert taken again keeps what is picked");
+        for tool in [Tool::Fold, Tool::Select] {
+            pick(&mut t);
+            t.set_tool(tool);
+            assert!(t.sheet.convert.is_none(), "{tool:?} lets it go");
+        }
+        // the picked solid deleted while Convert is under way (Delete, as every edit, undo and redo, calls model_changed)
+        t.set_tool(Tool::SheetConvert);
+        pick(&mut t);
+        m.erase_all(&[], &[], &[0]).unwrap();
+        t.model_changed();
+        assert!(t.sheet.convert.is_none(), "its number may mean another solid now");
+    }
+
+    #[test]
+    fn the_fold_tool_s_first_point_goes_with_any_tool_and_with_any_change_to_the_model() {
+        let (mut t, mut m) = grouped_box();
+        for tool in [Tool::Fold, Tool::SheetConvert, Tool::Select] {
+            t.sheet.fold_first = Some((0, [0.0, 10.0, 0.0]));
+            t.set_tool(tool);
+            assert!(t.sheet.fold_first.is_none(), "{tool:?} starts the line again");
+        }
+        t.set_tool(Tool::Fold);
+        t.sheet.fold_first = Some((0, [0.0, 10.0, 0.0]));
+        m.undo();
+        t.model_changed();
+        assert!(t.sheet.fold_first.is_none(), "after an undo the number may mean another part");
     }
 
     #[test]

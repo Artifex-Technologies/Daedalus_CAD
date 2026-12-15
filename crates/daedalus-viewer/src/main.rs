@@ -87,10 +87,8 @@ struct State {
     sheet_open: bool,
     sheet_tab: usize,
     flange_defaults: (f64, f64, usize, bool, bool),
-    /// What the Fold tool adds (a jog, angle degrees, a jog's step mm, a fold's position, down), and its first point (the
-    /// part's instance and the point, part mm) once picked.
+    /// What the Fold tool adds (a jog, angle degrees, a jog's step mm, a fold's position, down).
     fold_defaults: (bool, f64, f64, usize, bool),
-    fold_first: Option<(usize, [f64; 3])>,
     /// What the Hole tool cuts (round, size mm), and whether the Flange tool makes path flanges (with these legs).
     hole_defaults: (bool, [f64; 2]),
     path_defaults: (bool, Vec<[f64; 2]>),
@@ -101,9 +99,6 @@ struct State {
     sheet_cache: Option<(u64, Option<ui::SheetView>)>,
     /// The flat pattern DXF being saved is in inches.
     dxf_inches: bool,
-    /// Convert to Sheet Metal under way: the solid's instance, the point on its face that stays put and on each bend edge
-    /// (its own coordinates, metres).
-    convert: Option<Converting>,
     /// The Stress Test panel is open, and the test under way (its part, picks, settings and last result).
     stress_open: bool,
     stress: Option<stressui::Stress>,
@@ -191,9 +186,9 @@ struct State {
     /// The desktop's file chooser is open; and the name and place it was asked with (for the built-in one, should there be no
     /// portal).
     picking: bool,
-    /// The document as it was when a file chooser opened (its `doc` and model state): an Open or Import answered after the
-    /// model was changed in the meantime does not throw that change away unasked.
-    chooser_from: (u64, u64),
+    /// The document as it was when a file chooser opened (its [`State::state_key`]): an Open or Import answered after the
+    /// model or its Stress Test study was changed in the meantime does not throw that change away unasked.
+    chooser_from: (u64, u64, u64),
     pending_name: String,
     pending_at: Option<PathBuf>,
     /// Text being typed into: which one and the words so far.
@@ -285,14 +280,12 @@ impl State {
             sheet_tab: 0,
             flange_defaults: (20.0, 90.0, 0, false, false),
             fold_defaults: (false, 90.0, 10.0, 0, false),
-            fold_first: None,
             hole_defaults: (true, [6.0, 6.0]),
             path_defaults: (false, vec![[20.0, 90.0], [12.0, 90.0]]),
             bend_table: Vec::new(),
             bend_table_note: Vec::new(),
             sheet_cache: None,
             dxf_inches: false,
-            convert: None,
             outliner_open: false,
             layers_open: false,
             scenes_open: false,
@@ -353,7 +346,7 @@ impl State {
             label_fresh: false,
             proxy,
             picking: false,
-            chooser_from: (0, 0),
+            chooser_from: (0, 0, 0),
             pending_name: String::new(),
             pending_at: None,
             cut_lines: Vec::new(),
@@ -377,10 +370,9 @@ impl State {
         self.state_key() != self.saved
     }
 
-    /// What tells a saved document from a changed one: the document, the model's state and the Stress Test study kept with it.
+    /// What tells a saved document from a changed one (see [`document_key`]); a read-only import's study is not kept with it.
     fn state_key(&self) -> (u64, u64, u64) {
-        let study = if self.readonly.is_none() { self.stress.as_ref().and_then(|s| s.saved_key()).unwrap_or(0) } else { 0 };
-        (self.doc, self.model.state(), study)
+        document_key(self.doc, &self.model, self.stress.as_ref().filter(|_| self.readonly.is_none()))
     }
 
     /// "name — Daedalus", with a dot while there are unsaved changes.
@@ -429,9 +421,6 @@ impl State {
         self.tools.units = units;
         self.flagged.clear();
         self.typed.clear();
-        // Convert's and Fold's picks were of the old document
-        self.convert = None;
-        self.fold_first = None;
         // the Stress Test the file was saved with comes back, its result drawn (marked old when the part has changed)
         self.stress = None;
         if let (Some(text), None) = (&scene.notes.stress, &self.readonly) {
@@ -648,7 +637,7 @@ impl State {
 
     /// [`State::choose`], starting in the folder `at` is in.
     fn choose_at(&mut self, purpose: Purpose, at: Option<&Path>, name: &str) {
-        self.chooser_from = (self.doc, self.model.state());
+        self.chooser_from = self.state_key();
         #[cfg(target_os = "linux")]
         {
             if self.picking {
@@ -709,8 +698,8 @@ impl State {
 
     /// A file chosen in the dialog.
     fn dialog_done(&mut self, purpose: Purpose, path: PathBuf) {
-        if matches!(purpose, Purpose::Open | Purpose::Import) && self.changed() && (self.doc, self.model.state()) != self.chooser_from {
-            // the model was changed while the file was being chosen (the window still takes clicks): not thrown away unasked
+        if stale_choice(purpose, self.saved, self.chooser_from, self.state_key()) {
+            // the model or its study was changed while the file was being chosen (the window still takes clicks): not thrown away unasked
             self.message = Some(format!("{} was not opened: the model changed meanwhile. Save it, or open the file again.", short(&path)));
             return;
         }
@@ -1166,31 +1155,7 @@ impl State {
         let mesh = self.display_active();
         let (faces, edges, inst) = (&self.tools.selected, &self.tools.edges, &self.tools.instances);
         let info = if faces.is_empty() && inst.is_empty() && !edges.is_empty() {
-            let curve = self.readonly.is_none().then(|| self.model.curve_at(edges[0][0], edges[0][1])).flatten().filter(|c| {
-                let mut ce = c.edges();
-                ce.sort_unstable();
-                ce == *edges
-            });
-            match curve {
-                Some(c) => Some(ui::Info::Curve {
-                    arc: !c.closed,
-                    segments: c.segments(),
-                    radius: daedalus_core::units::format(c.radius, units),
-                    length: daedalus_core::units::format(c.length(&mesh), units),
-                    editable: self.readonly.is_none() && daedalus_core::curve::reshapeable(&mesh, &c),
-                    key,
-                }),
-                None if edges.len() == 1 => {
-                    let [a, b] = edges[0];
-                    match (mesh.positions.get(a as usize), mesh.positions.get(b as usize)) {
-                        (Some(&p), Some(&q)) => {
-                            Some(ui::Info::Edge { length: daedalus_core::units::format(DVec3::from(p).distance(DVec3::from(q)), units) })
-                        }
-                        _ => None,
-                    }
-                }
-                None => Some(ui::Info::Many(edges.len())),
-            }
+            edge_info(self.readonly.is_none().then_some(&self.model), &mesh, edges, units, key)
         } else if faces.len() == 1 && edges.is_empty() && inst.is_empty() && faces[0] < mesh.faces.len() {
             let f = faces[0];
             let area: f64 = mesh
@@ -1402,7 +1367,7 @@ impl State {
         let is_part = self.model.definition(def).and_then(|d| d.part.as_deref()).is_some_and(daedalus_sheet::part::is_sheet);
         if !is_part {
             self.message = Some("Fold: click a face of a sheet-metal part (Tools > Sheet Metal makes one of a face).".into());
-            self.fold_first = None;
+            self.tools.sheet.fold_first = None;
             return;
         }
         self.tools.selected.clear();
@@ -1413,10 +1378,10 @@ impl State {
         }
         let local = back.apply(point);
         let pick = [local[0] * 1000.0, local[1] * 1000.0, local[2] * 1000.0];
-        match self.fold_first.take() {
+        match self.tools.sheet.fold_first.take() {
             Some((j, a)) if j == i => {
                 if dist3(a, pick) < 0.5 {
-                    self.fold_first = Some((j, a));
+                    self.tools.sheet.fold_first = Some((j, a));
                     self.message = Some("Fold: click a second point, apart from the first, on the line to fold along.".into());
                     return;
                 }
@@ -1429,7 +1394,7 @@ impl State {
                 }
             }
             _ => {
-                self.fold_first = Some((i, pick));
+                self.tools.sheet.fold_first = Some((i, pick));
                 self.message = Some("Fold: now click a second point on the line to fold along.".into());
             }
         }
@@ -1555,7 +1520,7 @@ impl State {
             return;
         }
         let local = back.apply(point);
-        match &mut self.convert {
+        match &mut self.tools.sheet.convert {
             Some((at, Some(_), bends)) if *at == i => {
                 let mesh = &d.ctx.mesh;
                 let nearest = mesh
@@ -1572,7 +1537,7 @@ impl State {
                 }
             }
             _ => {
-                self.convert = Some((i, Some(local), Vec::new()));
+                self.tools.sheet.convert = Some((i, Some(local), Vec::new()));
                 self.tools.selected.clear();
                 self.tools.instances = vec![i];
                 self.message =
@@ -1585,7 +1550,7 @@ impl State {
     /// Convert to Sheet Metal: the picked solid made a part.
     fn convert_sheet(&mut self, t: f64, k: f64, r: f64, preset: usize) {
         use daedalus_sheet::sheet::RuleValues;
-        let Some((i, Some(fixed), bends)) = self.convert.clone() else {
+        let Some((i, Some(fixed), bends)) = self.tools.sheet.convert.clone() else {
             self.message = Some("Convert: click the face that stays put, then the bend edges.".into());
             return;
         };
@@ -1612,7 +1577,6 @@ impl State {
             .and_then(|(p, f)| self.model.set_part(def, p.to_text(), f).map_err(|e| e.to_string()).map(|()| p));
         match made {
             Ok(p) => {
-                self.convert = None;
                 self.tools.model_changed();
                 self.tools.instances = vec![i];
                 self.sheet_tab = 2;
@@ -2225,10 +2189,6 @@ impl State {
         if matches!(tool, Tool::Flange | Tool::SheetConvert | Tool::Fold | Tool::Hole) {
             self.sheet_open = true;
         }
-        self.fold_first = None;
-        if tool != Tool::SheetConvert {
-            self.convert = None;
-        }
         if tool == Tool::Stress {
             self.stress_open = true;
         }
@@ -2247,8 +2207,6 @@ impl State {
         let changed = if undo { self.model.undo() } else { self.model.redo() };
         if changed {
             // picks by instance or face number may mean other things now
-            self.convert = None;
-            self.fold_first = None;
             self.tools.model_changed();
             self.tools.reselect(&self.model, &keep);
             self.after_edit();
@@ -2947,7 +2905,7 @@ impl State {
             UiAction::SheetTab(t) => self.sheet_tab = t,
             UiAction::ConvertSheet(t, k, r, preset) => self.convert_sheet(t, k, r, preset),
             UiAction::ConvertReset => {
-                self.convert = None;
+                self.tools.sheet.convert = None;
                 self.message = Some("Convert: click the face that stays put.".into());
             }
             UiAction::MakeSheetPart(t, k, r, preset) => self.make_sheet_part(t, k, r, preset),
@@ -3231,7 +3189,7 @@ impl State {
             face_for_part,
             flange_defaults: self.flange_defaults,
             fold_defaults: self.fold_defaults,
-            fold_first: self.fold_first.is_some(),
+            fold_first: self.tools.sheet.fold_first.is_some(),
             hole_defaults: self.hole_defaults,
             path_defaults: self.path_defaults.clone(),
             materials: self.materials(),
@@ -3239,7 +3197,7 @@ impl State {
             table_note: self.bend_table_note.clone(),
             stress_open: self.stress_open,
             stress: self.stress.as_ref().map(|s| s.view(self.model.state())),
-            converting: self.convert.as_ref().and_then(|(i, fixed, bends)| {
+            converting: self.tools.sheet.convert.as_ref().and_then(|(i, fixed, bends)| {
                 let def = self.model.instances().get(*i)?.def;
                 Some((self.model.definition(def)?.name.clone(), fixed.is_some(), bends.len()))
             }),
@@ -3664,13 +3622,53 @@ fn from_sketchup(path: &Path) -> Result<Scene, String> {
 /// Each face's triangles.
 type Tris = Vec<Vec<[u32; 3]>>;
 
-/// Convert to Sheet Metal under way: the solid's instance, the point on its face that stays put, the points on the bend edges.
-type Converting = (usize, Option<[f64; 3]>, Vec<[f64; 3]>);
-
 /// An Outliner row: depth, name, component, path of instance numbers from the top.
 type OutlineRow = (usize, String, bool, Vec<usize>);
 
-/// A file's name for a message (the whole path would run into the Measurements box).
+/// What tells a saved document from a changed one: how many times the whole document was replaced (`doc`), the model's
+/// state and the Stress Test study kept with it.
+fn document_key(doc: u64, model: &Model, study: Option<&stressui::Stress>) -> (u64, u64, u64) {
+    (doc, model.state(), study.and_then(|s| s.saved_key()).unwrap_or(0))
+}
+
+/// Whether a file chosen for `purpose` comes too late: an Open or Import that would throw away, unasked, what was changed
+/// while the chooser was open (each a [`document_key`]: `saved` the document when last saved, `asked` when the chooser
+/// opened, `now` now).
+fn stale_choice(purpose: Purpose, saved: (u64, u64, u64), asked: (u64, u64, u64), now: (u64, u64, u64)) -> bool {
+    matches!(purpose, Purpose::Open | Purpose::Import) && now != saved && now != asked
+}
+
+/// What Entity Info shows when only edges are selected (vertex pairs of `mesh`, the geometry being edited as shown): the arc
+/// or circle they make up, else one edge's length, else how many. `model` is None for a read-only import, which is only
+/// shown (the model is empty then): its curves are not worked out.
+fn edge_info(model: Option<&Model>, mesh: &Mesh, edges: &[[u32; 2]], units: daedalus_core::units::Units, key: u64) -> Option<ui::Info> {
+    let curve = model.and_then(|m| m.curve_at(edges[0][0], edges[0][1])).filter(|c| {
+        let mut ce = c.edges();
+        ce.sort_unstable();
+        ce == edges
+    });
+    match curve {
+        Some(c) => Some(ui::Info::Curve {
+            arc: !c.closed,
+            segments: c.segments(),
+            radius: daedalus_core::units::format(c.radius, units),
+            length: daedalus_core::units::format(c.length(mesh), units),
+            editable: daedalus_core::curve::reshapeable(mesh, &c),
+            key,
+        }),
+        None if edges.len() == 1 => {
+            let [a, b] = edges[0];
+            match (mesh.positions.get(a as usize), mesh.positions.get(b as usize)) {
+                (Some(&p), Some(&q)) => {
+                    Some(ui::Info::Edge { length: daedalus_core::units::format(DVec3::from(p).distance(DVec3::from(q)), units) })
+                }
+                _ => None,
+            }
+        }
+        None => Some(ui::Info::Many(edges.len())),
+    }
+}
+
 /// Volume and surface area of a group or component placed with `xf`, as Entity Info shows them: only when its own faces are
 /// a closed solid (None otherwise, and when it holds other groups too).
 fn solid_info(
@@ -3695,6 +3693,7 @@ fn solid_info(
     Some((daedalus_core::units::format_volume(p.volume, units), daedalus_core::units::format_area(p.surface_area, units)))
 }
 
+/// A file's name for a message (the whole path would run into the Measurements box).
 fn short(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
 }
@@ -3748,6 +3747,78 @@ mod tests {
         assert_eq!(n.title, "Saved house.step");
         assert_eq!(n.lines[1..], ["•  1 guide".to_string(), "•  2 textures".to_string()]);
         assert_eq!(n.copy, Some(PathBuf::from("/m/house.ddls")), "the copy goes beside the file, as .ddls");
+    }
+
+    #[test]
+    fn an_open_or_import_answered_after_the_model_changed_while_choosing_is_refused() {
+        let mut m = Model::new();
+        let saved = document_key(1, &m, None);
+        // a line not saved, asked about when Open was chosen
+        m.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        let asked = document_key(1, &m, None);
+        // another line drawn while the file chooser was open (the window still takes clicks)
+        m.add_line([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+        let now = document_key(1, &m, None);
+        assert!(stale_choice(Purpose::Open, saved, asked, now), "the second line is not thrown away unasked");
+        assert!(stale_choice(Purpose::Import, saved, asked, now));
+        let save = Purpose::SaveAs(daedalus_io::formats::Format::Native);
+        assert!(!stale_choice(save, saved, asked, now), "a save keeps the lines: it goes ahead");
+        assert!(!stale_choice(Purpose::Open, now, asked, now), "saved meanwhile: nothing is lost");
+        assert!(!stale_choice(Purpose::Open, saved, now, now), "changes made before the chooser opened were asked about then");
+        assert!(m.undo());
+        assert!(!stale_choice(Purpose::Open, saved, asked, document_key(1, &m, None)), "undone: the model is as it was when asked");
+        // File > New meanwhile: nothing to lose until the new model is changed too
+        let mut new = Model::new();
+        let renewed = document_key(2, &new, None);
+        assert!(!stale_choice(Purpose::Open, renewed, asked, renewed));
+        new.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        assert!(stale_choice(Purpose::Open, renewed, asked, document_key(2, &new, None)), "a new document meanwhile, changed since");
+    }
+
+    #[test]
+    fn an_open_or_import_answered_after_the_stress_test_study_changed_while_choosing_is_refused() {
+        // a bar as a group, and its Stress Test study as saved with it
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0]).unwrap();
+        m.push_pull(0, 0.01).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        let mut study = stressui::Stress::new(&m, g).unwrap();
+        let saved = document_key(1, &m, Some(&study));
+        // the force changed in the Stress Test panel while the file chooser was open; the model itself is as it was
+        study.set_settings(stressui::Settings { force: 300.0, ..study.settings() });
+        let now = document_key(1, &m, Some(&study));
+        assert!(stale_choice(Purpose::Open, saved, saved, now), "the new force is not thrown away unasked");
+        assert!(stale_choice(Purpose::Import, saved, saved, now));
+    }
+
+    #[test]
+    fn entity_info_on_a_read_only_import_s_edges_reads_the_import_and_offers_nothing_to_type_into() {
+        // a circle of 24 segments, radius 1 m, as one face
+        let mut circle = Mesh::new();
+        let ring = (0..24)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 24.0;
+                circle.add_vertex([a.cos(), a.sin(), 0.0])
+            })
+            .collect();
+        circle.add_face(ring);
+        let whole = |mesh: &Mesh| {
+            let mut e = daedalus_core::curve::curve_through(mesh, 0, 1).unwrap().edges();
+            e.sort_unstable();
+            e
+        };
+        let units = daedalus_core::units::Units::Metres;
+        // in the model, the whole circle selected: its radius and segments can be typed
+        let model = Model::from_scene(Scene::from_mesh(circle.clone())).unwrap();
+        let shown = model.mesh().to_mesh();
+        let info = edge_info(Some(&model), &shown, &whole(&shown), units, 0);
+        assert!(matches!(info, Some(ui::Info::Curve { editable: true, segments: 24, .. })), "{info:?}");
+        // a read-only import (the model is empty then): its own edges are read, and only shown
+        assert_eq!(edge_info(None, &circle, &whole(&circle), units, 0), Some(ui::Info::Many(24)));
+        let side = daedalus_core::units::format(2.0 * (std::f64::consts::PI / 24.0).sin(), units);
+        assert_eq!(edge_info(None, &circle, &[[0, 1]], units, 0), Some(ui::Info::Edge { length: side }));
+        assert_eq!(edge_info(None, &circle, &[[0, 99]], units, 0), None, "an edge the import does not have shows nothing");
     }
 }
 
