@@ -161,12 +161,14 @@ pub enum UiAction {
     ExportFlatDxf(bool),
     ExportPartStep,
     /// Stress Test: the panel opened or shut; clicks mark supports (true) or loads; clear the supports (true) or loads; the
-    /// panel's fields; Run; show the result (and exaggerate the bend); test another part.
+    /// panel's fields; Run; Run in CalculiX and the export for it; show the result (and exaggerate the bend); test another part.
     StressPanel,
     StressPick(bool),
     StressClear(bool),
     StressSet(crate::stressui::Settings),
     StressRun,
+    StressCalculix,
+    StressExportCalculix,
     StressCase(usize),
     StressAddCase,
     StressRemoveCase,

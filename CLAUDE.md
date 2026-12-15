@@ -86,13 +86,25 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   reactions and the coloured surface, for each of the study's load cases (one cube grid and set of supports, a solve per case). A
   case's `temperature` (one for the part, or a heat study's `field`, read by trilinear interpolation, and where another cube
   size's stair steps stand out further, the nearest point's up to two of each study's cubes away) loads the cubes with their
-  thermal strain α (T - T_ref), bubbles included; a plate with sliding supports or a temperature goes to cubes. `thermal`: heat on
+  thermal strain α (T - T_ref), bubbles included; a plate with sliding supports or a temperature goes to cubes. `checked` (the
+  study's checks) and `Filled::system` (the supports) are shared by `run` and `calculix`, so both refuse and hold alike; `fill`
+  (`Filled`: the cubes and their outer squares matched to faces) by `thermal` too. `thermal`: heat on
   the same cubes (one temperature per corner, `hex8::unit_conductance`): faces held at a temperature, convection and heat in
   through faces (each face's squares scaled to its true area), heat made inside; steady by the shared conjugate gradients, over time by
   implicit Euler with lumped capacity; it reports the heat through each condition and the `field` for a stress case (no viewer
   panel yet). `shell`: a flat plate (thin prism, flat top and bottom) is made of
   rectangular shell elements instead (membrane Q4 with incompatible modes + Mindlin plate with MITC4 shear, banded Cholesky, one
-  factor for all cases); bent or stepped sheets still go to the cubes. No dependencies.
+  factor for all cases); bent or stepped sheets still go to the cubes. `calculix`: the same cubes, supports, loads and
+  temperatures as a CalculiX input deck (`.inp`: C3D8I bricks; `*BOUNDARY` on the set SUPPORTS for the nodes held every way,
+  `node, d, d` for a direction only a sliding support holds; a `*STATIC` step per case with `*CLOAD`/`*DLOAD GRAV`; with a
+  temperature, `*EXPANSION, ZERO=T_ref`, `*INITIAL CONDITIONS, TYPE=TEMPERATURE` at T_ref and a `*TEMPERATURE` per step, for
+  `NALL` or each node's from a heat study's field as `run` reads it; a later step's loads and temperature `OP=NEW`; every case
+  worked out before `ccx` starts), `ccx` run on it (found on `PATH` as `ccx`, `ccx_2.x` or `CalculiX`; GPL, so only ever run as a separate program, its
+  source never read) with one deck per case, each in a temporary folder of its own, and its text `.frd` read back by columns
+  into a `Report` like our own (its stress `S` is the one carried, the strain less the thermal strain, as ours); a `Stop` from another thread kills `ccx` and removes the folder before `run` returns (the
+  Stress Test's job does this when it is dropped, so quitting leaves neither behind; the export runs on that thread too). The
+  same cube limits as our own run. The Stress Test panel's CalculiX buttons are hidden when it is not installed, and the test
+  against it skips with a message written straight to stderr (libtest hides a passing test's `eprintln!`). No dependencies.
 - `crates/daedalus-viewer`: wgpu 24 + winit 0.30 + egui 0.31 (pinned together on purpose; egui 0.32 needs wgpu 25).
   `tools.rs` is the GPU-free tool state machine (unit-tested); `edgepick.rs` the edge under the mouse and how far along it a
   click is (GPU-free, tested with a camera and a model); `render.rs` GPU; `ui.rs` egui chrome; `main.rs` events,

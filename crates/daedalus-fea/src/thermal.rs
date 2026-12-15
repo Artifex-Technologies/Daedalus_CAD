@@ -17,7 +17,7 @@
 
 use crate::solve::{self, NONE};
 use crate::voxel::Grid;
-use crate::{face_areas, fill, hex8, outward, surface, Filled, Material, Part, Quad};
+use crate::{face_areas, fill, hex8, outward, Filled, Material, Part, Quad};
 
 /// Faces held at one temperature, °C.
 #[derive(Clone, Debug, PartialEq)]
@@ -374,12 +374,9 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
         return Err("the part has no surface".into());
     }
     let part = &*outward(part);
-    progress(0.02, "filling the part with cubes");
-    let Filled { grid, divisions, volume_error, notes } = fill(part, study.divisions)?;
+    let Filled { grid, divisions, quads, volume_error, notes } = fill(part, study.divisions, "finding the faces", progress)?;
     let h = grid.h;
     let cubes = grid.solid_count();
-    progress(0.05, "finding the faces");
-    let quads = surface(&grid, part);
     let areas = face_areas(part);
     let (index, nodes) = solve::number_nodes(&grid);
     let count = nodes.len();

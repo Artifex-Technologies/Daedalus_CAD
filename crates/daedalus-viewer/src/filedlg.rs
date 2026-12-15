@@ -23,6 +23,8 @@ pub enum Purpose {
     FlatDxf,
     /// A fabricator's bend table (CSV) for the Sheet Metal panel's materials.
     BendTable,
+    /// The Stress Test study as a CalculiX input deck.
+    CalculixDeck,
 }
 
 impl Purpose {
@@ -38,6 +40,7 @@ impl Purpose {
             Purpose::PartStep => "Export STEP",
             Purpose::FlatDxf => "Export flat pattern",
             Purpose::BendTable => "Bend table",
+            Purpose::CalculixDeck => "Export for CalculiX",
         }
     }
 
@@ -64,11 +67,22 @@ impl Purpose {
             Purpose::Step | Purpose::PartStep => &["step", "stp"],
             Purpose::FlatDxf => &["dxf"],
             Purpose::BendTable => &["csv", "txt"],
+            Purpose::CalculixDeck => &["inp"],
         }
     }
 
-    fn writes(self) -> bool {
-        matches!(self, Purpose::SaveAs(_) | Purpose::Copy | Purpose::Export | Purpose::Step | Purpose::PartStep | Purpose::FlatDxf)
+    /// It names a file to write (a save dialog), not one to read.
+    pub fn writes(self) -> bool {
+        matches!(
+            self,
+            Purpose::SaveAs(_)
+                | Purpose::Copy
+                | Purpose::Export
+                | Purpose::Step
+                | Purpose::PartStep
+                | Purpose::FlatDxf
+                | Purpose::CalculixDeck
+        )
     }
 }
 
