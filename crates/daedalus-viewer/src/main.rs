@@ -871,6 +871,10 @@ impl State {
             (None, Some(p)) => p.to_mesh(),
             (None, None) => self.model.mesh().to_mesh(),
         };
+        // inside a painted group or component, what has no colour of its own shows the paint of the nearest one round it
+        if let Some(p) = self.model.open_paint().filter(|_| self.readonly.is_none()) {
+            self.display.paint_unpainted(p);
+        }
         self.active_faces = self.display.faces.len();
         self.active_vertices = self.display.positions.len() as u32;
         // its triangles and edges: kept while the model is unchanged (a highlight or a hover does not split any face again), and

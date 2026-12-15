@@ -20,9 +20,9 @@ mod shapes;
 /// for one arc or circle again where they are one; points closer than [`weld_tolerance`] are one.
 /// Every entity goes on the layer it names (the scene's layers; `0`, or `Layer0` in any case, is Layer0), and an `INSERT` too;
 /// a layer the LAYER table freezes or switches off (negative colour) comes in switched off. Faces and lines take the colour of
-/// what draws them (see [`Builder::colour`]; a polyface mesh's face record may give its face its own). Every other entity is
-/// named in [`Read::skipped`]. Faces are joined again across the edges
-/// `3DFACE`s and polyface meshes mark invisible ([`join_invisible`]).
+/// what draws them (see [`Builder::colour`]; a polyface mesh's face record may give its face its own); a block's copies are
+/// painted the colour they give it (see [`Built`]). Every other entity is named in [`Read::skipped`]. Faces are joined again
+/// across the edges `3DFACE`s and polyface meshes mark invisible ([`join_invisible`]).
 /// Writes faces, loose arcs, circles and lines (in their colours), groups and components as blocks, text and dimensions (see
 /// [`write_scene`]).
 pub struct Dxf;
@@ -34,8 +34,9 @@ pub struct Read {
     pub units: Option<Units>,
     /// What is in the file but was not read, with how many ("3 SPLINE"); empty when all was.
     pub skipped: Vec<String>,
-    /// What was noted on the way: lines on top of lines on another layer, read once; copies of a block shown in the first
-    /// one's colours (past [`MAX_RECOLOURED`]); a drawing that names no units.
+    /// What was noted on the way: lines on top of lines on another layer, read once; blocks opened as one component for each
+    /// set of colours their copies take, and copies of one shown in another's colours (past [`MAX_RECOLOURED`]); a drawing
+    /// that names no units.
     pub notes: Vec<String>,
 }
 
@@ -281,6 +282,12 @@ fn true_colour(e: &Ent) -> Option<[u8; 3]> {
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
+/// Whether entity `e` gives itself a colour: a true colour (420), or a colour number (62) besides BYBLOCK (0) and BYLAYER
+/// (256, or none given).
+fn coloured_itself(e: &Ent) -> bool {
+    true_colour(e).is_some() || !matches!(e.f(62).filter(|c| c.is_finite()).map_or(256, |c| c as i64), 0 | 256)
+}
+
 /// The colour of AutoCAD Colour Index number `n`: 1 to 9 the basic colours; 10 to 249 a wheel of 24 hues 15 degrees apart,
 /// each in five shades from full to dark, every other one half-way to white; 250 to 255 greys.
 fn aci_rgb(n: u32) -> Option<[u8; 3]> {
@@ -351,6 +358,13 @@ struct Inherited {
 
 /// Which of the [`Inherited`] colours were taken: BYBLOCK's, layer 0's.
 type Took = [bool; 2];
+
+impl Inherited {
+    /// Those of these colours a block that takes `took` of them shows: what its definitions in colours are told apart by.
+    fn taken(self, took: Took) -> (Colour, Colour) {
+        (if took[0] { self.block } else { None }, if took[1] { self.layer0 } else { None })
+    }
+}
 
 /// An entity's own coordinate system (OCS), from its extrusion direction, by the DXF "arbitrary axis" rule.
 struct Ocs([[f64; 3]; 3]);
@@ -438,9 +452,9 @@ fn bulge_points(p: [f64; 3], q: [f64; 3], bulge: f64) -> Vec<[f64; 3]> {
 const MAX_MARKS: usize = 100_000;
 
 /// The most vertices, faces, lines and copies placed in them the definitions built again for copies of blocks in colours of
-/// their own may hold in all (a block that takes BYBLOCK, or BYLAYER on layer 0, from INSERTs of different colours is built
-/// once for each): past it, a copy shows the first copy's colours, and the notes say so. A small file could otherwise ask for
-/// its largest block in every colour.
+/// their own may hold in all (a block whose copies its shared definition cannot show is built once for each set of colours,
+/// see [`Built`]): past it, a copy shows the first such definition of its block, and the notes say so. A small file could
+/// otherwise ask for its largest block in every colour.
 const MAX_RECOLOURED: usize = 1_000_000;
 
 /// What a context holds besides geometry: text, dimensions and guides, in its own coordinates. The scene keeps these for the
@@ -540,16 +554,81 @@ fn weld_tolerance(ents: &[Ent]) -> f64 {
     (size.sqrt() * 1e-9).max(reach * 1e-11)
 }
 
-/// A block's definitions, once it is built.
+/// A block's definitions, once it is built. A copy of a block is shown as SketchUp shows a painted component: its colour
+/// from the INSERT (BYBLOCK's, or its layer's for BYLAYER on layer 0) is the copy's paint, which the faces and lines of the
+/// block with no colour of their own show, so its copies are one component. Where a copy's colours do not come down to one
+/// (it takes two different ones), or the block also holds what has no colour (colour 7, or a layer with none) and so would
+/// show the paint too, the copy is a definition built in its colours instead, one for each set of them.
 struct Built {
-    /// The first, built for the first INSERT that placed the block.
-    first: usize,
-    /// Which colours of its INSERT the block takes (BYBLOCK's, layer 0's): what its definitions differ by.
+    /// The definition its copies share, built with no colour taken from an INSERT: what takes one has none, and shows the
+    /// copy's paint. None when no copy can be shown so: a copy placed in the block takes two different colours, one of them
+    /// from the block's own copy (that colour cannot be built into it); that definition is then placed nowhere, and
+    /// dropped once the file is read.
+    shared: Option<usize>,
+    /// Which colours of its INSERT the block takes (BYBLOCK's, layer 0's).
     took: Took,
-    /// Its definitions, the first too, by the colours they were built with where the block takes them (none where not).
-    by_colours: HashMap<(Colour, Colour), usize>,
-    /// The number the next definition built in other colours is named with (`B#2`, `B#3`).
-    next: usize,
+    /// Whether it holds what has no colour and takes none from what places it, which a copy's paint would cover.
+    plain: bool,
+    /// Its definitions built in the colours of an INSERT, by those colours where the block takes them (none where not, see
+    /// [`Inherited::taken`]); each with whether it holds what has no colour (see `plain`).
+    by_colours: HashMap<(Colour, Colour), (usize, bool)>,
+    /// The first of those: what a copy shows past [`MAX_RECOLOURED`].
+    first: Option<(usize, bool)>,
+    /// Its vertices, faces, lines and copies placed: what one more definition in other colours holds.
+    size: usize,
+    /// Its text, dimensions and guides, in its own coordinates: placed with each copy.
+    marks: Rc<Marks>,
+    /// Why it was built in the colours of an INSERT (see [`Why`]).
+    split: [bool; 3],
+}
+
+/// Why a block is built in the colours of an INSERT (see [`Built`]): a copy takes two different colours; the block holds what
+/// has none, which a copy's paint would cover; a copy in it takes two different colours, one from what places the block.
+#[derive(Clone, Copy)]
+enum Why {
+    TwoColours,
+    NoColour,
+    CopyInside,
+}
+
+impl Why {
+    /// Why, as a note says it.
+    fn words(self) -> &'static str {
+        match self {
+            Why::TwoColours => "its copies take two different colours from what places them (BYBLOCK's and layer 0's)",
+            Why::NoColour => {
+                "beside what takes the colour of what places it, it holds lines or faces of no colour, which a copy's paint \
+                 would cover"
+            }
+            Why::CopyInside => "a copy of a block in it takes two different colours, one of them from what places it",
+        }
+    }
+}
+
+/// What the context being built has taken from the copy that places it, and what it holds.
+#[derive(Clone, Copy, Default)]
+struct Noted {
+    /// Which colours of the INSERT placing it it takes (BYBLOCK's, layer 0's).
+    took: Took,
+    /// Whether it holds faces, lines or copies with no colour that take none from that INSERT (see [`Built::plain`]).
+    plain: bool,
+    /// Whether a copy placed in it takes two different colours, one of them from that INSERT (see [`Built::shared`]).
+    mixed: bool,
+}
+
+/// How a copy of a block is shown: the definition it places (None: nothing is placed, only its text, while the block being
+/// built cannot be shared, see [`Noted::mixed`]) and the colour it is painted.
+#[derive(Clone, Copy)]
+struct Shown {
+    def: Option<usize>,
+    paint: Colour,
+}
+
+impl Shown {
+    /// The copy placed by `xf` on `layer`, when there is a definition to place.
+    fn copy(self, xf: Xform, layer: u16) -> Option<Instance> {
+        Some(Instance { def: self.def?, xf, hidden: false, layer, paint: self.paint.map(Paint::from), id: 0 })
+    }
 }
 
 /// Reads blocks and entities into a scene.
@@ -557,27 +636,28 @@ struct Builder<'a> {
     blocks: &'a HashMap<String, Block>,
     /// The LAYER table's colours, by lower-case name.
     colours: &'a HashMap<String, Colour>,
-    /// Each block's definitions once built: one for each set of the colours it takes from the INSERTs that place it.
+    /// Each block's definitions once built: the one its copies share, and those built in the colours of a copy (see
+    /// [`Built`]).
     built: HashMap<String, Built>,
     /// The blocks being built now, inside one another: an INSERT of one of them is of a block inside itself.
     building: Vec<String>,
     /// Whether the block being built now is built again, in other colours: what it holds was counted the first time
     /// (entities skipped, lines on lines, text, dimensions and guides, which it shares with the first definition).
     again: bool,
-    /// Which colours of its INSERT the block being built has taken so far.
-    took: Took,
-    /// INSERTs of a block in colours of their own once the copies built in theirs hold [`MAX_RECOLOURED`]: shown in the first
-    /// copy's colours.
+    /// Whether the block being built now is built as its shared definition (see [`Built`]).
+    sharing: bool,
+    /// What the context being built has taken from what places it, and holds, so far.
+    noted: Noted,
+    /// INSERTs of a block in colours of their own once the copies built in theirs hold [`MAX_RECOLOURED`]: shown in the
+    /// colours of the first one built so.
     recoloured: usize,
     /// The vertices, faces, lines and copies placed of the definitions built again for copies in colours of their own.
     recoloured_size: usize,
+    /// The definitions, each named after its block (`number_names` tells those of one block apart at the end).
     defs: Vec<Definition>,
     skipped: BTreeMap<String, usize>,
     /// The layers met besides "0", in the order met: layer `i + 1` of the scene.
     layers: Vec<String>,
-    /// The text, dimensions and guides of each definition (by number, as `defs`), in its own coordinates: a block's
-    /// definitions in other colours share the first one's.
-    def_marks: Vec<Rc<Marks>>,
     /// How many text, dimensions and guides have been made, copies included (at most [`MAX_MARKS`]).
     marks_made: usize,
     /// Lines that lay on a line already read on another layer: read once, on the first one's layer.
@@ -609,10 +689,11 @@ impl<'a> Builder<'a> {
         marks.append(more);
     }
 
-    /// The text, dimensions and guides of definition `def`, placed by `xf`, added to `marks`; counted before they are copied,
-    /// so a block of text placed many times is never copied past [`MAX_MARKS`].
-    fn place_marks(&mut self, marks: &mut Marks, def: usize, xf: &Xform) {
-        let n = self.def_marks[def].len();
+    /// The text, dimensions and guides of block `name`, placed by `xf`, added to `marks`; counted before they are copied, so a
+    /// block of text placed many times is never copied past [`MAX_MARKS`].
+    fn place_marks(&mut self, marks: &mut Marks, name: &str, xf: &Xform) {
+        let Some(b) = self.built.get(name) else { return };
+        let n = b.marks.len();
         if n == 0 || self.again {
             return;
         }
@@ -620,7 +701,7 @@ impl<'a> Builder<'a> {
             *self.skipped.entry(format!("text, dimensions and guides past the first {MAX_MARKS}")).or_default() += n;
             return;
         }
-        let placed = self.def_marks[def].placed(xf);
+        let placed = b.marks.placed(xf);
         self.add_marks(marks, placed);
     }
 
@@ -653,8 +734,9 @@ impl<'a> Builder<'a> {
     }
 
     /// A DIMENSION: linear ones measured along the line between their points (aligned, or rotated to that line) become
-    /// dimensions; any other kind, and one with its own text, is drawn from the block the file draws it with.
-    fn dimension(&mut self, marks: &mut Marks, e: &Ent, inherited: Inherited) -> Result<Option<Instance>, IoError> {
+    /// dimensions; any other kind, and one with its own text, is drawn from the block the file draws it with (its name, and
+    /// how it is shown).
+    fn dimension(&mut self, marks: &mut Marks, e: &Ent, inherited: Inherited) -> Result<Option<(String, Shown)>, IoError> {
         const KINDS: [&str; 7] = ["rotated", "aligned", "angular", "diameter", "radius", "angular", "ordinate"];
         let kind = (e.flags() & 7) as usize;
         let (a, b, line) = (e.point(13), e.point(14), e.point(10));
@@ -683,8 +765,7 @@ impl<'a> Builder<'a> {
             self.skip(format!("DIMENSION ({}) without its block", KINDS.get(kind).unwrap_or(&"of no known kind")));
             return Ok(None);
         }
-        let Some(def) = self.placed(e, &name, inherited)? else { return Ok(None) };
-        Ok(Some(Instance { def, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 }))
+        Ok(self.placed(e, &name, inherited)?.map(|shown| (name, shown)))
     }
 
     /// The colour of the layer entity `e` is on, and which inherited colour that took: layer 0's inside a block is the layer
@@ -718,23 +799,97 @@ impl<'a> Builder<'a> {
     }
 
     fn take(&mut self, took: Took) {
-        self.took = [self.took[0] || took[0], self.took[1] || took[1]];
+        let t = &mut self.noted.took;
+        *t = [t[0] || took[0], t[1] || took[1]];
     }
 
-    /// The definition of block `name` placed by `e` (an INSERT or DIMENSION) in a context that inherits `inherited`: the block
-    /// takes `e`'s colour for BYBLOCK and `e`'s layer's for BYLAYER on layer 0. Where the block took one, the context took
-    /// what `e`'s did.
-    fn placed(&mut self, e: &Ent, name: &str, inherited: Inherited) -> Result<Option<usize>, IoError> {
+    /// Notes the colour a face or line was given, and which inherited colour that took: in a shared definition (see
+    /// [`Built`]) one taken from the copy is left to the copy's paint; no colour otherwise stays none, which no paint may
+    /// cover (see [`Noted::plain`]).
+    fn note(&mut self, colour: Colour, took: Took) {
+        self.take(took);
+        if colour.is_none() && !(self.sharing && took != [false; 2]) {
+            self.noted.plain = true;
+        }
+    }
+
+    /// How a copy of block `name` placed by `e` (an INSERT or DIMENSION) in a context that inherits `inherited` is shown: the
+    /// block takes `e`'s colour for BYBLOCK and `e`'s layer's for BYLAYER on layer 0. Where what it takes comes down to one
+    /// colour, the copy is its shared definition painted that colour (or, in a shared definition being built, left to show
+    /// the paint of the copy around it when that is where the colour comes from); where not, a definition built in its
+    /// colours (see [`Built`]). A block that takes no colour and holds nothing of none is painted `e`'s own colour (a true
+    /// colour or a number, not BYBLOCK's or its layer's), which nothing in it shows: the paint Daedalus writes for a copy
+    /// of a component whose faces and lines all have a colour. None (and named in the skipped list) when the block is
+    /// missing or places itself.
+    fn placed(&mut self, e: &Ent, name: &str, inherited: Inherited) -> Result<Option<Shown>, IoError> {
         let (block, through_block) = self.colour(e, inherited);
         let (layer0, through_layer) = self.layer_colour(e, inherited);
-        let Some((def, took)) = self.definition(name, Inherited { block, layer0 })? else { return Ok(None) };
-        if took[0] {
-            self.take(through_block);
+        match self.known(name) {
+            None => return Ok(None),
+            Some(false) => {
+                let (d, marks, noted) = self.read_block(name, Inherited::default(), true)?;
+                self.shared(name, d, marks, noted);
+            }
+            Some(true) => {}
         }
-        if took[1] {
-            self.take(through_layer);
-        }
-        Ok(Some(def))
+        let b = &self.built[name];
+        let (shared, took, plain) = (b.shared, b.took, b.plain);
+        // each colour the block takes: what it is, and whether it is the colour of the copy being built around it (in a
+        // shared definition, where it is that copy's paint), with which colour of that copy it is
+        let around = |through: Took| self.sharing && through != [false; 2];
+        let taken: Vec<(Colour, bool, Took)> = [(took[0], block, through_block), (took[1], layer0, through_layer)]
+            .into_iter()
+            .filter(|t| t.0)
+            .map(|(_, c, through)| (c, around(through), through))
+            .collect();
+        let one = taken.windows(2).all(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1));
+        let from_around = taken.iter().filter(|t| t.1).fold([false; 2], |a, t| [a[0] || t.2[0], a[1] || t.2[1]]);
+        let shown = match (one, taken.first().map(|t| (t.0, t.1)), shared) {
+            // nothing taken: shared, painted the INSERT's own colour when it holds nothing of no colour (nothing shows the
+            // paint then), else showing what is around it
+            (true, None, Some(d)) => {
+                self.noted.plain |= plain;
+                Shown { def: Some(d), paint: if plain || !coloured_itself(e) { None } else { block } }
+            }
+            // only the paint of the copy around: shared, showing it
+            (true, Some((_, true)), Some(d)) => {
+                self.take(from_around);
+                self.noted.plain |= plain;
+                Shown { def: Some(d), paint: None }
+            }
+            // one colour: shared, painted it, unless the block holds what has no colour (which would show it too)
+            (true, Some((Some(c), false)), Some(d)) if !plain => Shown { def: Some(d), paint: Some(c) },
+            // no colour: shared, what takes one showing what is around it, so the context holds what has none
+            (true, Some((None, false)), Some(d)) => {
+                self.noted.plain = true;
+                Shown { def: Some(d), paint: None }
+            }
+            // the paint of the copy around and another colour: no definition can be built for it here
+            _ if from_around != [false; 2] => {
+                self.take(from_around);
+                self.noted.mixed = true;
+                Shown { def: None, paint: None }
+            }
+            _ => {
+                let inherited = Inherited { block, layer0 };
+                let why = match (one, shared) {
+                    (false, _) => Why::TwoColours,
+                    (true, Some(_)) => Why::NoColour,
+                    (true, None) => Why::CopyInside,
+                };
+                let made = match self.in_colours(name, inherited, why) {
+                    Some(made) => made,
+                    None => {
+                        let (d, _, noted) = self.read_block(name, inherited, false)?;
+                        self.baked(name, inherited, (d, noted.plain));
+                        (d, noted.plain)
+                    }
+                };
+                self.noted.plain |= made.1;
+                Shown { def: Some(made.0), paint: None }
+            }
+        };
+        Ok(Some(shown))
     }
 
     /// The scene's layer for the layer an entity names (group code 8): "0" (or none), or "Layer0" in any case, is the model's
@@ -846,7 +1001,7 @@ impl<'a> Builder<'a> {
                     if flags & 64 != 0 {
                         for (f, record) in (faces_before..).zip(polyface(&mut mesh, &mut w, verts)) {
                             if let Some((colour, took)) = self.own_colour(record, inherited) {
-                                self.take(took);
+                                self.note(colour, took);
                                 own.push((f, colour));
                             }
                         }
@@ -873,15 +1028,17 @@ impl<'a> Builder<'a> {
                     }
                 }
                 "INSERT" => {
-                    for inst in self.insert(e, inherited)? {
-                        self.place_marks(&mut marks, inst.def, &inst.xf);
-                        instances.push(Instance { layer, ..inst });
+                    if let Some((name, shown, xfs)) = self.insert(e, inherited)? {
+                        for xf in xfs {
+                            self.place_marks(&mut marks, &name, &xf);
+                            instances.extend(shown.copy(xf, layer));
+                        }
                     }
                 }
                 "DIMENSION" => {
-                    if let Some(inst) = self.dimension(&mut marks, e, inherited)? {
-                        self.place_marks(&mut marks, inst.def, &inst.xf);
-                        instances.push(Instance { layer, ..inst });
+                    if let Some((name, shown)) = self.dimension(&mut marks, e, inherited)? {
+                        self.place_marks(&mut marks, &name, &Xform::IDENTITY);
+                        instances.extend(shown.copy(Xform::IDENTITY, layer));
                     }
                 }
                 "ELLIPSE" => match shapes::ellipse(e) {
@@ -935,7 +1092,10 @@ impl<'a> Builder<'a> {
             put_on_layer(&mut mesh, faces_before, lines_before, layer);
             if mesh.faces.len() > faces_before || mesh.lines.len() > lines_before {
                 let (colour, took) = self.colour(e, inherited);
-                self.take(took);
+                // what shows the entity's colour: its lines, and its faces with none of their own
+                if mesh.lines.len() > lines_before || mesh.faces.len() - faces_before > own.len() {
+                    self.note(colour, took);
+                }
                 for f in faces_before..mesh.faces.len() {
                     mesh.set_color(f, colour.map(Paint::from));
                 }
@@ -951,67 +1111,91 @@ impl<'a> Builder<'a> {
         Ok((Context { mesh, instances }, marks))
     }
 
-    /// The definition of block `name` for an INSERT that gives it the colours `inherited`, and which of them it took: built
-    /// the first time it is needed, and again for an INSERT whose colours differ where the block takes them (BYBLOCK, BYLAYER
-    /// on layer 0), so each copy shows its own; once those copies hold [`MAX_RECOLOURED`], the first one (counted in
-    /// `recoloured`). One in other colours is named as SketchUp names a copy of a component made unique (`B#2`), past the
-    /// names of the file's blocks. `None` (and named in the skipped list) when the block is missing or places itself. Blocks
-    /// nested deeper than [`MAX_BLOCK_DEPTH`] refuse the file.
-    fn definition(&mut self, name: &str, inherited: Inherited) -> Result<Option<(usize, Took)>, IoError> {
-        let blocks: &'a HashMap<String, Block> = self.blocks;
-        let Some(block) = blocks.get(name) else {
+    /// Whether block `name`'s shared definition (see [`Built`]) is built yet; None (and named in the skipped list) when the
+    /// block is missing or places itself.
+    fn known(&mut self, name: &str) -> Option<bool> {
+        if !self.blocks.contains_key(name) {
             self.skip(format!("INSERT of the missing block {name}"));
-            return Ok(None);
-        };
+            return None;
+        }
         if self.building.iter().any(|b| b == name) {
             self.skip(format!("INSERT of block {name} inside itself"));
-            return Ok(None);
+            return None;
         }
-        // the colours its definitions are told apart by: those it takes
-        let key = |took: Took| (if took[0] { inherited.block } else { None }, if took[1] { inherited.layer0 } else { None });
-        let again = match self.built.get(name) {
-            None => false,
-            Some(b) => {
-                if let Some(&d) = b.by_colours.get(&key(b.took)) {
-                    return Ok(Some((d, b.took)));
-                }
-                let c = &self.defs[b.first].ctx;
-                let more = c.mesh.positions.len() + c.mesh.faces.len() + c.mesh.lines.len() + c.instances.len();
-                if self.recoloured_size + more > MAX_RECOLOURED {
-                    self.recoloured += 1;
-                    return Ok(Some((b.first, b.took)));
-                }
-                self.recoloured_size += more;
-                true
-            }
+        Some(self.built.contains_key(name))
+    }
+
+    /// Notes definition `d`, block `name` read to be shared (see [`Built`]), with its text, dimensions and guides, and what
+    /// it took and holds: it is not shared when a copy in it took two different colours (see [`Noted::mixed`]).
+    fn shared(&mut self, name: &str, d: usize, marks: Marks, noted: Noted) {
+        let c = &self.defs[d].ctx;
+        let size = c.mesh.positions.len() + c.mesh.faces.len() + c.mesh.lines.len() + c.instances.len();
+        let b = Built {
+            shared: (!noted.mixed).then_some(d),
+            took: noted.took,
+            plain: noted.plain,
+            by_colours: HashMap::new(),
+            first: None,
+            size,
+            marks: Rc::new(marks),
+            split: [false; 3],
         };
+        self.built.insert(name.to_string(), b);
+    }
+
+    /// Block `name`'s definition already built in the colours `inherited` gives it where it takes them, for a copy its shared
+    /// one cannot show (`why`), with whether it holds what has no colour. None when there is none yet and one may be built:
+    /// the first always, the others until they hold [`MAX_RECOLOURED`]; past that, the first (counted in `recoloured`).
+    fn in_colours(&mut self, name: &str, inherited: Inherited, why: Why) -> Option<(usize, bool)> {
+        let b = self.built.get_mut(name).expect("a block's shared definition is read before a copy of it in its colours");
+        b.split[why as usize] = true;
+        if let Some(&made) = b.by_colours.get(&inherited.taken(b.took)) {
+            return Some(made);
+        }
+        let first = b.first?;
+        if self.recoloured_size + b.size > MAX_RECOLOURED {
+            self.recoloured += 1;
+            return Some(first);
+        }
+        self.recoloured_size += b.size;
+        None
+    }
+
+    /// Notes definition `made` (with whether it holds what has no colour), block `name` read in the colours `inherited`
+    /// gives it, among its definitions by colours.
+    fn baked(&mut self, name: &str, inherited: Inherited, made: (usize, bool)) {
+        let b = self.built.get_mut(name).expect("a block's shared definition is read before a copy of it in its colours");
+        b.by_colours.insert(inherited.taken(b.took), made);
+        b.first.get_or_insert(made);
+    }
+
+    /// Block `name` read in a context that takes `inherited` from what places it, to be shared (`sharing`, see [`Built`]) or
+    /// in the colours of a copy, and added to the definitions: its number, its text, dimensions and guides, and what it took
+    /// and holds. Read in the colours of a copy, it is read again (see [`Builder::again`]). Blocks nested deeper than
+    /// [`MAX_BLOCK_DEPTH`] refuse the file.
+    fn read_block(&mut self, name: &str, inherited: Inherited, sharing: bool) -> Result<(usize, Marks, Noted), IoError> {
         if self.building.len() >= MAX_BLOCK_DEPTH {
             return Err(IoError::Parse(format!("DXF blocks are placed inside each other more than {MAX_BLOCK_DEPTH} deep")));
         }
+        let blocks: &'a HashMap<String, Block> = self.blocks;
         self.building.push(name.to_string());
-        let outer = (std::mem::take(&mut self.took), std::mem::replace(&mut self.again, again));
-        let made = self.context(&block.ents, inherited);
-        let took = std::mem::replace(&mut self.took, outer.0);
+        let outer =
+            (std::mem::take(&mut self.noted), std::mem::replace(&mut self.again, !sharing), std::mem::replace(&mut self.sharing, sharing));
+        let made = self.context(&blocks[name].ents, inherited);
+        let noted = std::mem::replace(&mut self.noted, outer.0);
         self.again = outer.1;
+        self.sharing = outer.2;
         self.building.pop();
+        self.define(name, made, noted)
+    }
+
+    /// Block `name`'s definition, of what [`Builder::context`] `made` of it, added to the definitions: its number, its text,
+    /// dimensions and guides, and `noted`. Kept out of `read_block`, so a definition being made takes no room on the stack
+    /// of every block read inside another.
+    fn define(&mut self, name: &str, made: Result<(Context, Marks), IoError>, noted: Noted) -> Result<(usize, Marks, Noted), IoError> {
         let (ctx, marks) = made?;
-        let d = self.defs.len();
-        let (def_name, marks) = match self.built.get_mut(name) {
-            Some(b) => {
-                while blocks.contains_key(&format!("{name}#{}", b.next)) {
-                    b.next += 1;
-                }
-                b.next += 1;
-                b.by_colours.insert(key(b.took), d);
-                (format!("{name}#{}", b.next - 1), Rc::clone(&self.def_marks[b.first]))
-            }
-            None => {
-                self.built.insert(name.to_string(), Built { first: d, took, by_colours: HashMap::from([(key(took), d)]), next: 2 });
-                (name.to_string(), Rc::new(marks))
-            }
-        };
         self.defs.push(Definition {
-            name: def_name,
+            name: name.to_string(),
             // an anonymous block (a name starting with *: a dimension's or a hatch's drawing, a dynamic block's copy) is
             // one thing drawn, not a part to reuse: a group
             component: !name.starts_with('*'),
@@ -1021,14 +1205,14 @@ impl<'a> Builder<'a> {
             part: None,
             ctx,
         });
-        self.def_marks.push(marks);
-        Ok(Some((d, took)))
+        Ok((self.defs.len() - 1, marks, noted))
     }
 
-    /// An INSERT: its block's definition placed with the insertion point, scale and rotation; with columns and rows (what
-    /// AutoCAD calls MINSERT), one copy in each place of the grid, the grid turned with the block. A block that places itself,
-    /// or one that is missing, is named in the skipped list; a grid of more copies than a model may hold refuses the file.
-    fn insert(&mut self, e: &Ent, inherited: Inherited) -> Result<Vec<Instance>, IoError> {
+    /// An INSERT: its block (its name, and how a copy is shown) placed with the insertion point, scale and rotation; with
+    /// columns and rows (what AutoCAD calls MINSERT), one copy in each place of the grid, the grid turned with the block. A
+    /// block that places itself, or one that is missing, is named in the skipped list; a grid of more copies than a model may
+    /// hold refuses the file.
+    fn insert(&mut self, e: &Ent, inherited: Inherited) -> Result<Option<(String, Shown, Vec<Xform>)>, IoError> {
         let count = |code: i32| {
             let n = e.or(code, 1.0);
             if n.is_finite() && n >= 1.0 {
@@ -1049,7 +1233,7 @@ impl<'a> Builder<'a> {
             return Err(IoError::Parse(format!("the DXF places more than the {MAX_PLACED_COPIES} copies of blocks a model may hold")));
         }
         let name = e.s(2).unwrap_or_default().to_string();
-        let Some(def) = self.placed(e, &name, inherited)? else { return Ok(Vec::new()) };
+        let Some(shown) = self.placed(e, &name, inherited)? else { return Ok(None) };
         let base = self.blocks[&name].base;
         let (sx, sy, sz) = (e.or(41, 1.0), e.or(42, 1.0), e.or(43, 1.0));
         let (sin, cos) = e.or(50, 0.0).to_radians().sin_cos();
@@ -1067,10 +1251,10 @@ impl<'a> Builder<'a> {
                     let rot = [q[0] * cos - q[1] * sin, q[0] * sin + q[1] * cos, q[2]];
                     ocs.world([rot[0] + ins[0], rot[1] + ins[1], rot[2] + ins[2]])
                 });
-                out.push(Instance { def, xf: to, hidden: false, layer: 0, id: 0 });
+                out.push(to);
             }
         }
-        Ok(out)
+        Ok(Some((name, shown, out)))
     }
 }
 
@@ -1355,6 +1539,72 @@ fn scale_context(c: &mut Context, k: f64) {
     }
 }
 
+/// Drops the definitions nothing placed in `scene` places (a block's shared definition whose copies were all built in their
+/// own colours, see [`Built`]), numbering the rest again in their order.
+fn keep_placed(scene: &mut Scene) {
+    let mut kept = vec![false; scene.defs.len()];
+    let mut waiting: Vec<usize> = scene.root.instances.iter().map(|i| i.def).collect();
+    while let Some(d) = waiting.pop() {
+        if !std::mem::replace(&mut kept[d], true) {
+            waiting.extend(scene.defs[d].ctx.instances.iter().map(|i| i.def));
+        }
+    }
+    let mut number = vec![0; kept.len()];
+    let mut n = 0;
+    for (d, &k) in kept.iter().enumerate() {
+        number[d] = n;
+        n += usize::from(k);
+    }
+    let defs = std::mem::take(&mut scene.defs);
+    scene.defs = defs.into_iter().zip(&kept).filter(|(_, k)| **k).map(|(d, _)| d).collect();
+    for c in std::iter::once(&mut scene.root).chain(scene.defs.iter_mut().map(|d| &mut d.ctx)) {
+        for i in &mut c.instances {
+            i.def = number[i.def];
+        }
+    }
+}
+
+/// A note for each block that opens as more than one component (see [`Built`]), saying why, by the block's name; before
+/// [`number_names`] tells its definitions apart.
+fn split_notes(built: &HashMap<String, Built>, scene: &Scene) -> Vec<String> {
+    let mut defs: HashMap<&str, usize> = HashMap::new();
+    for d in &scene.defs {
+        *defs.entry(d.name.as_str()).or_default() += 1;
+    }
+    let mut split: Vec<(&String, [bool; 3])> = built.iter().filter(|(_, b)| b.split != [false; 3]).map(|(n, b)| (n, b.split)).collect();
+    split.sort();
+    split
+        .into_iter()
+        .filter_map(|(name, split)| {
+            let n = defs.get(name.as_str()).copied().unwrap_or(0);
+            let why: Vec<&str> =
+                [Why::TwoColours, Why::NoColour, Why::CopyInside].into_iter().filter(|&w| split[w as usize]).map(Why::words).collect();
+            (n > 1)
+                .then(|| format!("block {name} opens as {n} components, one for each set of colours its copies show: {}", why.join("; ")))
+        })
+        .collect()
+}
+
+/// Tells the definitions of one block apart: the first keeps the block's name, the others are named as SketchUp names a copy
+/// of a component made unique (`B#2`, `B#3`), past the names of the file's blocks.
+fn number_names(scene: &mut Scene, blocks: &HashMap<String, Block>) {
+    let mut next: HashMap<String, usize> = HashMap::new();
+    for d in &mut scene.defs {
+        match next.get_mut(&d.name) {
+            None => {
+                next.insert(d.name.clone(), 2);
+            }
+            Some(n) => {
+                while blocks.contains_key(&format!("{}#{n}", d.name)) {
+                    *n += 1;
+                }
+                d.name = format!("{}#{n}", d.name);
+                *n += 1;
+            }
+        }
+    }
+}
+
 /// Reads a DXF file (ASCII or binary) as a scene: loose geometry at the top, blocks as components. What it does not read is
 /// listed in [`Read::skipped`].
 pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
@@ -1372,13 +1622,13 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
         built: HashMap::new(),
         building: Vec::new(),
         again: false,
-        took: [false; 2],
+        sharing: false,
+        noted: Noted::default(),
         recoloured: 0,
         recoloured_size: 0,
         defs: Vec::new(),
         skipped: BTreeMap::new(),
         layers: Vec::new(),
-        def_marks: Vec::new(),
         marks_made: 0,
         overlaps: 0,
         copies: 0,
@@ -1387,6 +1637,9 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     let model = Inherited { block: None, layer0: file.colours.get("0").copied().flatten() };
     let (root, marks) = b.context(&file.model, model)?;
     let mut scene = Scene { root, defs: b.defs, ..Scene::default() };
+    keep_placed(&mut scene);
+    let split = split_notes(&b.built, &scene);
+    number_names(&mut scene, &file.blocks);
     for c in std::iter::once(&mut scene.root).chain(scene.defs.iter_mut().map(|d| &mut d.ctx)) {
         join_invisible(&mut c.mesh);
     }
@@ -1429,7 +1682,7 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     scene.notes.labels = marks.labels;
     scene.notes.dims = marks.dims;
     scene.notes.guides = marks.guides;
-    let mut notes = Vec::new();
+    let mut notes = split;
     if b.overlaps > 0 {
         notes.push(format!(
             "{} line{} lay on a line on another layer and {} read once, on the first one's layer",
@@ -1440,11 +1693,13 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     }
     if b.recoloured > 0 {
         notes.push(if b.recoloured == 1 {
-            "1 copy of a block coloured by what places it shows the first copy's colours (too many copies in colours of their own)".into()
+            "1 copy of a block opened as a component for each set of colours shows the first one's colours (too many copies in \
+             colours of their own)"
+                .into()
         } else {
             format!(
-                "{} copies of blocks coloured by what places them show the first copy's colours (too many copies in colours of their \
-                 own)",
+                "{} copies of blocks opened as a component for each set of colours show the first one's colours (too many copies in \
+                 colours of their own)",
                 b.recoloured
             )
         });
@@ -1505,13 +1760,15 @@ pub fn write(mesh: &Mesh, names: &[String]) -> String {
 /// - Each face as one `3DFACE` when it is a triangle or a convex quad without holes, else as triangles whose edges inside the
 ///   face are invisible (flag 70), as are soft edges and hidden face edges: other programs draw only the face's outline, and
 ///   [`read`] joins the triangles into the face again. A painted face's `3DFACE`s carry its colour: the nearest colour number
-///   (62) and the colour itself (420); an unpainted one is colour 7 ([`colour_codes`]).
+///   (62) and the colour itself (420); an unpainted one is colour 7, or in a block BYBLOCK ([`colour_codes`]).
 /// - Loose arcs and circles (`daedalus_core::curve`, made of loose lines nothing else meets) as `ARC` and `CIRCLE`, each in the
 ///   system of its normal (OCS), with their own centre, radius and angles; the other loose lines as `LINE`s; each in its
 ///   colour, as a face is. A face edge's own colour is left out.
-/// - Components as named `BLOCK`s, groups as anonymous ones (`*U`), placed by `INSERT`s; one placed with a shear or a scale a
-///   block cannot hold (uneven along axes that are not the block's own) is written as its geometry, in what holds it.
-///   Dynamic Components are written as drawn now. Whatever is on Layer0 inside one written out that way takes its layer.
+/// - Components as named `BLOCK`s, groups as anonymous ones (`*U`), placed by `INSERT`s, each in its paint as a face is in
+///   its colour (one of none BYBLOCK in a block: it shows the paint of the copy around it), so what has no colour in the
+///   block shows it; one placed with a shear or a scale a block cannot hold (uneven along axes that are not the block's own)
+///   is written as its geometry, in what holds it, its paint on what has no colour. Dynamic Components are written as drawn
+///   now. Whatever is on Layer0 inside one written out that way takes its layer.
 /// - Each entity on its layer, with a layer table; a layer switched off is written off (negative colour), with what is on it.
 /// - What Hide hides (faces, lines, groups and components) is not written, and named in [`Written::left_out`].
 /// - Text notes as `TEXT`, one for each line (and each 250 characters of a longer line), lying flat (normal +Z), centred on the note's point, without
@@ -1580,11 +1837,13 @@ fn line_entity(s: &mut String, layer: &str, colour: &str, p: [f64; 3], q: [f64; 
     point(s, 11, q);
 }
 
-/// The group codes of a face's or a line's colour: the nearest colour number for readers that know no other (62), and the
-/// colour itself (420). One of no colour is colour 7 (white or black), not its layer's: it would show, and open again
-/// coloured, in the colour its layer is written with for Colour by Layer.
-fn colour_codes(colour: Option<[u8; 3]>) -> String {
+/// The group codes of a face's, a line's or an `INSERT`'s colour: the nearest colour number for readers that know no other
+/// (62), and the colour itself (420). One of no colour is, in a block, BYBLOCK (0): it shows the colour of the `INSERT` that
+/// places the block, the paint of a copy around it; outside one, colour 7 (white or black), not its layer's: it would show,
+/// and open again coloured, in the colour its layer is written with for Colour by Layer.
+fn colour_codes(colour: Option<[u8; 3]>, in_block: bool) -> String {
     match colour {
+        None if in_block => "62\n0\n".to_string(),
         None => "62\n7\n".to_string(),
         Some(rgb) => {
             let [r, g, b] = rgb.map(u32::from);
@@ -1756,11 +2015,13 @@ pub(crate) fn relayer(m: &mut Mesh, layer: u16) {
     }
 }
 
-/// One context as written: its geometry (and that of what is written out into it) and its `INSERT`s.
+/// One context as written: its geometry (and that of what is written out into it), its `INSERT`s with their paint, and
+/// whether it is a block's.
 #[derive(Default)]
 struct Part {
     mesh: Mesh,
-    inserts: Vec<(String, Xform, u16)>,
+    inserts: Vec<(String, Xform, u16, Option<Paint>)>,
+    in_block: bool,
 }
 
 struct Writer<'a> {
@@ -1849,7 +2110,9 @@ impl<'a> Writer<'a> {
 
     /// Adds context `ctx`, placed by `xf` and with what is on Layer0 put on `layer`, to `part`: its shown geometry, and each
     /// shown instance as an `INSERT` of its definition's block, or written out into `part` when no `INSERT` can place it.
-    fn gather(&mut self, ctx: &Context, xf: &Xform, layer: u16, depth: usize, part: &mut Part) {
+    /// `paint` is that of the copy written out that holds it (None for the part's own context): what has no colour in it
+    /// shows that paint, and an `INSERT` in it of no paint of its own takes it.
+    fn gather(&mut self, ctx: &Context, xf: &Xform, layer: u16, paint: Option<Paint>, depth: usize, part: &mut Part) {
         let scene = self.scene;
         let mut m = ctx.mesh.clone();
         m.layers_off.clear(); // what is on a layer that is off is written, on that layer
@@ -1858,6 +2121,9 @@ impl<'a> Writer<'a> {
         let mut m = m.without_hidden();
         if *xf != Xform::IDENTITY {
             m = m.transformed(xf);
+        }
+        if let Some(p) = paint {
+            m.paint_unpainted(p);
         }
         if layer != 0 {
             relayer(&mut m, layer);
@@ -1874,6 +2140,9 @@ impl<'a> Writer<'a> {
                 // a Dynamic Component as its attributes draw it now
                 let mut flat = Mesh::new();
                 scene.flatten_instance(&Instance { layer: 0, ..*inst }, xf, &mut flat);
+                if let Some(p) = paint {
+                    flat.paint_unpainted(p);
+                }
                 if on != 0 {
                     relayer(&mut flat, on);
                 }
@@ -1885,13 +2154,14 @@ impl<'a> Writer<'a> {
             }
             let full = xf.after(&inst.xf);
             let block = if placement(&full).is_some() { self.block(inst.def, depth + 1) } else { None };
+            let painted = inst.paint.or(paint);
             match block {
-                Some(name) => part.inserts.push((name, full, on)),
+                Some(name) => part.inserts.push((name, full, on, painted)),
                 None => {
                     if placement(&full).is_none() {
                         self.written_out += 1;
                     }
-                    self.gather(&def.ctx, &full, on, depth + 1, part);
+                    self.gather(&def.ctx, &full, on, painted, depth + 1, part);
                 }
             }
         }
@@ -1923,8 +2193,8 @@ impl<'a> Writer<'a> {
             format!("*U{}", self.groups)
         };
         let flags = u8::from(!d.component);
-        let mut part = Part::default();
-        self.gather(&d.ctx, &Xform::IDENTITY, 0, depth, &mut part);
+        let mut part = Part { in_block: true, ..Part::default() };
+        self.gather(&d.ctx, &Xform::IDENTITY, 0, None, depth, &mut part);
         let body = self.render(part);
         let _ = write!(self.blocks, "0\nBLOCK\n8\n0\n2\n{name}\n70\n{flags}\n10\n0\n20\n0\n30\n0\n3\n{name}\n{body}0\nENDBLK\n8\n0\n");
         self.block_of.insert(def, Some(name.clone()));
@@ -1951,22 +2221,24 @@ impl<'a> Writer<'a> {
             let edges: HashSet<(u32, u32)> = m.edges().into_iter().collect();
             self.edge_colours_left += colours.keys().filter(|e| edges.contains(e) && !lines.contains(e)).count();
         }
+        let in_block = part.in_block;
         let mut arcs = String::new();
-        let curved = self.arcs(&m, &colours, &mut arcs);
+        let curved = self.arcs(&m, &colours, in_block, &mut arcs);
         let mut s = String::new();
-        self.faces(&m, &mut s);
+        self.faces(&m, in_block, &mut s);
         s.push_str(&arcs);
         for &[a, b] in &m.lines {
             if !curved.contains(&key(a, b)) {
                 let layer = self.layer(m.edge_layer(a, b));
-                let colour = colour_codes(colours.get(&key(a, b)).copied());
+                let colour = colour_codes(colours.get(&key(a, b)).copied(), in_block);
                 line_entity(&mut s, &layer, &colour, m.positions[a as usize], m.positions[b as usize]);
             }
         }
-        for (name, xf, layer) in part.inserts {
+        for (name, xf, layer, paint) in part.inserts {
             let Some(p) = placement(&xf) else { continue };
             let layer = self.layer(layer);
-            let _ = write!(s, "0\nINSERT\n8\n{layer}\n2\n{name}\n");
+            let colour = colour_codes(paint.map(|p| p.rgb), in_block);
+            let _ = write!(s, "0\nINSERT\n8\n{layer}\n{colour}2\n{name}\n");
             point(&mut s, 10, p.at.map(|c| c / self.k));
             for (code, v) in [(41, p.scale[0]), (42, p.scale[1]), (43, p.scale[2]), (50, p.rotation)] {
                 if v != if code == 50 { 0.0 } else { 1.0 } {
@@ -1978,14 +2250,14 @@ impl<'a> Writer<'a> {
         s
     }
 
-    /// Each face as one `3DFACE`, or as triangles, in its colour: an edge that is not one of the face's own drawn edges (a
-    /// diagonal inside it, a soft edge, a hidden edge) is invisible.
-    fn faces(&mut self, m: &Mesh, s: &mut String) {
+    /// Each face as one `3DFACE`, or as triangles, in its colour (see [`colour_codes`] for one of none, in a block or not): an
+    /// edge that is not one of the face's own drawn edges (a diagonal inside it, a soft edge, a hidden edge) is invisible.
+    fn faces(&mut self, m: &Mesh, in_block: bool, s: &mut String) {
         let key = |a: u32, b: u32| (a.min(b), a.max(b));
         let soft: HashSet<(u32, u32)> = m.seams.iter().chain(&m.hidden_edges).map(|&[a, b]| key(a, b)).collect();
         for f in 0..m.faces.len() {
             let layer = self.layer(m.layer_of(f));
-            let colour = colour_codes(m.color_of(f).map(|p| p.rgb));
+            let colour = colour_codes(m.color_of(f).map(|p| p.rgb), in_block);
             let border: HashSet<(u32, u32)> = m.loops(f).flat_map(|r| (0..r.len()).map(move |i| key(r[i], r[(i + 1) % r.len()]))).collect();
             let ring = &m.faces[f];
             let whole = m.holes_of(f).is_empty() && (ring.len() == 3 || (ring.len() == 4 && convex_quad(m, ring)));
@@ -2014,17 +2286,18 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Writes each loose arc and circle (`curve::curve_through` among the loose lines, every corner but an arc's ends met by
-    /// nothing else, all on one layer and of one colour, by `colours`) as one `ARC` or `CIRCLE`, in that colour, in the system
-    /// of its normal, the one pointing up (else north, else east), so a flat one needs none; returns its lines. Its centre,
-    /// normal and radius are found from corners spread along it ([`circle_of`]), and each number is written with the fewest
-    /// digits within what rounding leaves ([`tidy`]): 1000, not 999.9999999999998. The start angle and the sweep are measured
-    /// from the centre as written, so the ends a reader works out from them fall on the corners at them (which it welds,
-    /// [`weld_tolerance`]) and the sweep keeps its segments. An arc of three segments has but two corners between its ends:
-    /// met at an end by something else, it is placed from that end, about the centre that puts the end where it is (the tidy
-    /// centre when that does, to the last digits). Opened and saved again, an arc gives the same numbers (but for the last
-    /// digits of an end it shares with another arc, which can move once).
-    fn arcs(&mut self, m: &Mesh, colours: &HashMap<(u32, u32), [u8; 3]>, s: &mut String) -> HashSet<(u32, u32)> {
+    /// Writes each loose arc and circle (`curve::curve_through` among the loose lines, every corner but an arc's ends met
+    /// by nothing else, all on one layer and of one colour, by `colours`) as one `ARC` or `CIRCLE`, in that colour, in the
+    /// system of its normal, the one pointing up (else north, else east), so a flat one needs none (one of no colour as
+    /// [`colour_codes`] writes it); returns its lines. Its centre, normal and radius are found from corners spread along it
+    /// ([`circle_of`]), and each number is written with the fewest digits within what rounding leaves ([`tidy`]): 1000, not
+    /// 999.9999999999998. The start angle and the sweep are measured from the centre as written, so the ends a reader works
+    /// out from them fall on the corners at them (which it welds, [`weld_tolerance`]) and the sweep keeps its segments. An
+    /// arc of three segments has but two corners between its ends: met at an end by something else, it is placed from that
+    /// end, about the centre that puts the end where it is (the tidy centre when that does, to the last digits). Opened and
+    /// saved again, an arc gives the same numbers (but for the last digits of an end it shares with another arc, which can
+    /// move once).
+    fn arcs(&mut self, m: &Mesh, colours: &HashMap<(u32, u32), [u8; 3]>, in_block: bool, s: &mut String) -> HashSet<(u32, u32)> {
         let mut done: HashSet<(u32, u32)> = HashSet::new();
         if m.lines.len() < 3 {
             return done;
@@ -2095,7 +2368,7 @@ impl<'a> Writer<'a> {
             let found = ocs.local(centre);
             let (centre, radius) = (found.map(|x| tidy(x, near)), tidy(radius, near));
             let name = self.layer(layer);
-            let colour = colour_codes(colour);
+            let colour = colour_codes(colour, in_block);
             let segments = if c.closed {
                 let _ = write!(s, "0\nCIRCLE\n8\n{name}\n{colour}");
                 point(s, 10, centre);
@@ -2258,7 +2531,7 @@ impl<'a> Writer<'a> {
     fn finish(mut self) -> Written {
         let scene = self.scene;
         let mut part = Part::default();
-        self.gather(&scene.root, &Xform::IDENTITY, 0, 0, &mut part);
+        self.gather(&scene.root, &Xform::IDENTITY, 0, None, 0, &mut part);
         let mut ents = self.render(part);
         if !scene.notes.labels.is_empty() || !scene.notes.dims.is_empty() {
             self.notes(&mut ents);
@@ -3032,7 +3305,7 @@ mod tests {
         let mut leg = Mesh::new();
         let l = poly(&mut leg, &[[0.0, 0.0, 0.0], [0.0, 0.0, -0.5]]);
         leg.lines.push([l[0], l[1]]);
-        let inst = |def: usize, xf: Xform| Instance { def, xf, hidden: false, layer: 0, id: 0 };
+        let inst = |def: usize, xf: Xform| Instance { def, xf, hidden: false, layer: 0, paint: None, id: 0 };
         let leg_at = Xform::translation([0.1, 0.1, 0.0]);
         let mut scene = Scene::default();
         scene.defs.push(def("Chair", true, tri, vec![inst(1, leg_at)]));
@@ -3764,7 +4037,8 @@ mod tests {
     }
 
     /// DAE-90: a line's colour comes from its colour number, its true colour, its layer's (BYLAYER) and in a block from the
-    /// INSERT that places it (BYBLOCK): each copy in its own; a polyline's every segment takes the polyline's.
+    /// INSERT that places it (BYBLOCK): each copy in its own, the copy's paint (DAE-96); a polyline's every segment takes the
+    /// polyline's.
     #[test]
     fn line_colours_are_read_from_numbers_layers_and_inserts() {
         let line = |codes: &str, x: i32| format!("0\nLINE\n{codes}10\n{x}\n20\n0\n30\n0\n11\n{x}\n21\n1\n31\n0\n");
@@ -3784,12 +4058,16 @@ mod tests {
         let corner = |p: [f64; 3]| vertex_near(&m, p);
         assert_eq!(m.edge_color(corner([8.0, 0.0, 0.0]), corner([9.0, 0.0, 0.0])), blue);
         assert_eq!(m.edge_color(corner([9.0, 0.0, 0.0]), corner([9.0, 1.0, 0.0])), blue);
-        // a block of a line BYBLOCK, placed red and blue: each copy's line in its own colour
+        // a block of a line BYBLOCK, placed red and blue: one definition, its line of no colour, each copy painted its own
         let insert = |colour: i32, x: i32| format!("0\nINSERT\n8\n0\n62\n{colour}\n2\nB\n10\n{x}\n20\n0\n30\n0\n");
         let r = read(block_with(&line("8\n0\n62\n0\n", 0), &[insert(1, 0), insert(5, 10)].concat()).as_bytes()).unwrap();
-        let shown: Vec<Vec<([u32; 2], [u8; 3])>> =
-            r.scene.root.instances.iter().map(|i| r.scene.defs[i.def].ctx.mesh.edge_colors.clone()).collect();
-        assert_eq!(shown, [vec![([0, 1], [255, 0, 0])], vec![([0, 1], [0, 0, 255])]]);
+        assert_eq!(r.scene.defs.len(), 1);
+        assert!(r.scene.defs[0].ctx.mesh.edge_colors.is_empty());
+        let paints: Vec<Option<[u8; 3]>> = r.scene.root.instances.iter().map(|i| i.paint.map(|p| p.rgb)).collect();
+        assert_eq!(paints, [red, blue]);
+        let mut shown: Vec<[u8; 3]> = r.scene.flatten().edge_colors.iter().map(|e| e.1).collect();
+        shown.sort_unstable();
+        assert_eq!(shown, [[0, 0, 255], [255, 0, 0]], "each copy's line in its paint");
     }
 
     /// DAE-85: the colour number written beside a true colour is the nearest one, and a grey's (black and white too) the
@@ -3813,7 +4091,8 @@ mod tests {
 
     /// DAE-85: a face's colour comes from its colour number (the AutoCAD Colour Index; 7, white or black by the background, is
     /// none), its true colour (which wins), its layer's (BYLAYER, the default), and in a block from the INSERT that places it
-    /// (BYBLOCK, and BYLAYER on layer 0): each copy in its own (DAE-90).
+    /// (BYBLOCK, and BYLAYER on layer 0): each copy in its own (DAE-90), from a definition of its own when it takes two
+    /// different colours, else as its paint (DAE-96).
     #[test]
     fn face_colours_are_read_from_numbers_true_colours_layers_and_inserts() {
         let tri = |codes: &str, x: i32| {
@@ -3875,13 +4154,22 @@ mod tests {
             ]
         );
         assert_eq!(r.scene.defs.len(), 3);
-        assert_eq!(r.notes, [NO_UNITS]);
-        // a block that takes no colour from what places it is one definition, however its copies are coloured
+        assert!(r.scene.root.instances.iter().all(|i| i.paint.is_none()), "each copy's colours are in its definition");
+        let split = "block B opens as 3 components, one for each set of colours its copies show: its copies take two different \
+                     colours from what places them (BYBLOCK's and layer 0's)";
+        assert_eq!(r.notes, [split, NO_UNITS]);
+        // a block that takes no colour from what places it is one definition, however its copies are coloured; each copy is
+        // painted its INSERT's own colour (DAE-96), which nothing in the block shows
         let own = tri("8\n0\n62\n3\n", 0);
         let r = read(format!("{table}{}", block_with(&own, &model)).as_bytes()).unwrap();
         assert_eq!(r.scene.defs.len(), 1);
         assert!(r.scene.root.instances.iter().all(|i| i.def == 0));
-        // a block placed BYBLOCK inside another takes the colour of what places that one: one of each for each colour
+        let paints: Vec<Colour> = r.scene.root.instances.iter().map(|i| i.paint.map(|p| p.rgb)).collect();
+        assert_eq!(paints, [red, red, blue, red]);
+        let flat = r.scene.flatten();
+        assert!((0..flat.faces.len()).all(|f| flat.color_of(f).map(|p| p.rgb) == green), "every face its own green");
+        // a block placed BYBLOCK inside another shows the colour of what places that one: one of each, the outer one's
+        // copies painted, the inner one's copy showing their paint
         let nested = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n30\n0\n".to_string()
             + &tri("8\n0\n62\n0\n", 0)
             + "0\nENDBLK\n0\nBLOCK\n2\nN\n10\n0\n20\n0\n30\n0\n0\nINSERT\n8\n0\n62\n0\n2\nB\n10\n0\n20\n0\n30\n0\n\
@@ -3890,10 +4178,17 @@ mod tests {
         let s = read(nested.as_bytes()).unwrap().scene;
         let face_of = |i: &Instance| {
             let n = &s.defs[i.def];
-            let b = &s.defs[n.ctx.instances[0].def];
-            (n.name.as_str(), b.name.as_str(), b.ctx.mesh.color_of(0).map(|p| p.rgb))
+            let b = &n.ctx.instances[0];
+            let paints = (i.paint.map(|p| p.rgb), b.paint.map(|p| p.rgb));
+            (n.name.as_str(), s.defs[b.def].name.as_str(), paints, s.defs[b.def].ctx.mesh.color_of(0))
         };
-        assert_eq!(s.root.instances.iter().map(face_of).collect::<Vec<_>>(), [("N", "B", red), ("N#2", "B#2", blue)]);
+        assert_eq!(
+            s.root.instances.iter().map(face_of).collect::<Vec<_>>(),
+            [("N", "B", (red, None), None), ("N", "B", (blue, None), None)]
+        );
+        let m = s.flatten();
+        let shown: Vec<Colour> = (0..2).map(|f| m.color_of(f).map(|p| p.rgb)).collect();
+        assert_eq!(shown, [red, blue]);
     }
 
     /// DAE-90: copies of a block in colours of their own are built again only while those copies hold no more than
@@ -3901,11 +4196,11 @@ mod tests {
     /// and the notes say so.
     #[test]
     fn copies_of_a_block_past_the_budget_show_the_first_copy_s_colours() {
-        // a block of one polyline through 10 000 points (and 9 999 lines), drawn BYBLOCK, placed in one colour more than the
-        // budget holds copies again
+        // a block of one polyline through 10 000 points (and 9 999 lines) drawn BYBLOCK and a line BYLAYER on layer 0 (no
+        // colour), so each copy takes two different colours, placed in one colour more than the budget holds copies again
         let points = 10_000;
-        let more = MAX_RECOLOURED / (2 * points - 1);
-        let mut body = format!("0\nLWPOLYLINE\n8\n0\n62\n0\n90\n{points}\n");
+        let more = MAX_RECOLOURED / (2 * points + 2);
+        let mut body = format!("0\nLINE\n8\n0\n10\n0\n20\n5\n30\n0\n11\n1\n21\n5\n31\n0\n0\nLWPOLYLINE\n8\n0\n62\n0\n90\n{points}\n");
         for k in 0..points {
             let _ = write!(body, "10\n{k}\n20\n{}\n", k % 2);
         }
@@ -3916,24 +4211,27 @@ mod tests {
         assert_eq!(last.def, 0, "the last copy shows the first one's colours");
         let colour = |d: usize| r.scene.defs[d].ctx.mesh.edge_colors[0].1;
         assert_eq!((colour(0), colour(more)), ([0, 0, 1], [0, 0, more as u8 + 1]));
-        assert_eq!(
-            r.notes,
-            [
-                "1 copy of a block coloured by what places it shows the first copy's colours (too many copies in colours of their own)",
-                NO_UNITS
-            ]
+        let split = format!(
+            "block B opens as {} components, one for each set of colours its copies show: its copies take two different colours \
+             from what places them (BYBLOCK's and layer 0's)",
+            1 + more
         );
+        let past = "1 copy of a block opened as a component for each set of colours shows the first one's colours (too many \
+                    copies in colours of their own)";
+        assert_eq!(r.notes, [split.as_str(), past, NO_UNITS]);
     }
 
-    /// DAE-90: a block placed in many colours, each copy built in its own, opens in a time that grows with the number of
-    /// copies, not with its square: each INSERT finds the definition in its colours at once (40 000 copies took 7 s).
+    /// DAE-90: a block placed in many colours, each copy built in its own (it takes two different colours), opens in a time
+    /// that grows with the number of copies, not with its square: each INSERT finds the definition in its colours at once
+    /// (40 000 copies took 7 s).
     #[test]
     fn many_copies_of_a_block_each_in_its_own_colour_open_quickly() {
         let copies = 60_000;
         let model: String = (1..=copies).map(|c| format!("0\nINSERT\n8\n0\n420\n{c}\n2\nB\n10\n0\n20\n{c}\n30\n0\n")).collect();
-        let file = block_with("0\nLINE\n8\n0\n62\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n", &model);
+        let body = "0\nLINE\n8\n0\n62\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n\
+                    0\nLINE\n8\n0\n10\n0\n20\n5\n30\n0\n11\n1\n21\n5\n31\n0\n";
         let started = std::time::Instant::now();
-        let r = read(file.as_bytes()).unwrap();
+        let r = read(block_with(body, &model).as_bytes()).unwrap();
         let took = started.elapsed();
         assert_eq!(r.scene.defs.len(), copies, "one definition for each colour");
         let last = &r.scene.defs[r.scene.root.instances[copies - 1].def];
@@ -3946,11 +4244,13 @@ mod tests {
     /// guides), and what is skipped in it, or read once from lines on lines, is named once.
     #[test]
     fn a_block_built_again_in_other_colours_counts_its_text_and_what_it_skips_once() {
-        // a line BYBLOCK, a line on it on another layer, a 3DSOLID and 500 texts, placed in 110 colours: the block's 500 and
-        // 110 copies of them are within the limit, twice that is not
+        // a line BYBLOCK and one BYLAYER on layer 0 (no colour: each copy takes two different colours), a line on the first
+        // on another layer, a 3DSOLID and 500 texts, placed in 110 colours: the block's 500 and 110 copies of them are within
+        // the limit, twice that is not
         let (texts, colours) = (500, 110);
         assert!(texts + colours * texts <= MAX_MARKS && 2 * colours * texts > MAX_MARKS);
         let mut body = "0\nLINE\n8\n0\n62\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n\
+                        0\nLINE\n8\n0\n10\n0\n20\n5\n30\n0\n11\n1\n21\n5\n31\n0\n\
                         0\nLINE\n8\nOther\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n0\n3DSOLID\n"
             .to_string();
         for k in 0..texts {
@@ -3961,14 +4261,19 @@ mod tests {
         assert_eq!(r.scene.defs.len(), colours, "a definition for each colour");
         assert_eq!(r.scene.notes.labels.len(), colours * texts, "every copy's text");
         assert_eq!(r.skipped, ["1 3DSOLID"]);
-        assert_eq!(r.notes, ["1 line lay on a line on another layer and was read once, on the first one's layer", NO_UNITS]);
+        let split = "block B opens as 110 components, one for each set of colours its copies show: its copies take two different \
+                     colours from what places them (BYBLOCK's and layer 0's)";
+        let overlaps = "1 line lay on a line on another layer and was read once, on the first one's layer";
+        assert_eq!(r.notes, [split, overlaps, NO_UNITS]);
     }
 
     /// DAE-90: a block's definition in other colours is named as SketchUp names a copy made unique, past the names of the
     /// file's own blocks, so no two components share a name.
     #[test]
     fn a_block_in_other_colours_is_named_past_the_file_s_own_blocks() {
-        let line = "0\nLINE\n8\n0\n62\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n";
+        // a line BYBLOCK and one BYLAYER on layer 0 (no colour): each copy takes two different colours
+        let line = "0\nLINE\n8\n0\n62\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n\
+                    0\nLINE\n8\n0\n10\n0\n20\n5\n30\n0\n11\n1\n21\n5\n31\n0\n";
         let block = |name: &str| format!("0\nBLOCK\n2\n{name}\n10\n0\n20\n0\n30\n0\n{line}0\nENDBLK\n");
         let insert = |name: &str, colour: i32| format!("0\nINSERT\n8\n0\n62\n{colour}\n2\n{name}\n10\n0\n20\n0\n30\n0\n");
         let src = format!(
@@ -3985,6 +4290,148 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), r.scene.defs.len(), "every name once: {all:?}");
+    }
+
+    /// DAE-96: a block whose copies each take one colour from what places them (BYBLOCK's, or layer 0's for BYLAYER on layer
+    /// 0) opens as one component, each copy painted that colour (none for colour 7, or BYBLOCK outside a block): what takes
+    /// it has no colour of its own in the component and shows the copy's paint, what has its own keeps it.
+    #[test]
+    fn a_block_placed_in_several_colours_opens_as_one_component_painted_per_copy() {
+        let table = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\nGreen\n70\n0\n62\n3\n\
+                     0\nLAYER\n2\nBlue\n70\n0\n62\n5\n0\nENDTAB\n0\nENDSEC\n";
+        let tri = |codes: &str, x: i32| {
+            format!("0\n3DFACE\n{codes}10\n{x}\n20\n0\n30\n0\n11\n{}\n21\n0\n31\n0\n12\n{x}\n22\n1\n32\n0\n13\n{x}\n23\n1\n33\n0\n", x + 1)
+        };
+        // a face and a line BYBLOCK, and a yellow face
+        let body = format!(
+            "{}{}0\nLINE\n8\n0\n62\n0\n10\n0\n20\n5\n30\n0\n11\n1\n21\n5\n31\n0\n",
+            tri("8\n0\n62\n0\n", 0),
+            tri("8\n0\n62\n2\n", 2)
+        );
+        let insert = |codes: &str, x: i32| format!("0\nINSERT\n{codes}2\nB\n10\n{x}\n20\n0\n30\n0\n");
+        let model = [
+            insert("8\n0\n62\n1\n", 0),
+            insert("8\n0\n62\n5\n420\n65280\n", 10),
+            insert("8\nGreen\n", 20),
+            insert("8\n0\n62\n7\n", 30),
+            insert("8\n0\n62\n0\n", 40),
+        ]
+        .concat();
+        let r = read(format!("{table}{}", block_with(&body, &model)).as_bytes()).unwrap();
+        let (red, green, yellow) = (Some([255, 0, 0]), Some([0, 255, 0]), Some([255, 255, 0]));
+        assert_eq!(r.scene.defs.len(), 1);
+        assert_eq!((r.scene.defs[0].name.as_str(), r.scene.defs[0].component), ("B", true));
+        let m = &r.scene.defs[0].ctx.mesh;
+        assert_eq!((m.color_of(0).map(|p| p.rgb), m.color_of(1).map(|p| p.rgb)), (None, yellow));
+        assert!(m.edge_colors.is_empty());
+        let paints: Vec<Colour> = r.scene.root.instances.iter().map(|i| i.paint.map(|p| p.rgb)).collect();
+        assert_eq!(paints, [red, green, green, None, None], "a number, a true colour, the layer's, 7, BYBLOCK outside a block");
+        assert_eq!(r.notes, [NO_UNITS]);
+        let flat = r.scene.flatten();
+        let shown: Vec<Colour> = (0..flat.faces.len()).map(|f| flat.color_of(f).map(|p| p.rgb)).collect();
+        assert_eq!(shown, [red, yellow, green, yellow, green, yellow, None, yellow, None, yellow]);
+        // a block of a face BYLAYER on layer 0, placed on layers Green and Blue: one component, painted each layer's colour
+        let model = [insert("8\nGreen\n", 0), insert("8\nBlue\n", 10)].concat();
+        let r = read(format!("{table}{}", block_with(&tri("8\n0\n", 0), &model)).as_bytes()).unwrap();
+        assert_eq!(r.scene.defs.len(), 1);
+        let paints: Vec<Colour> = r.scene.root.instances.iter().map(|i| i.paint.map(|p| p.rgb)).collect();
+        assert_eq!(paints, [green, Some([0, 0, 255])]);
+    }
+
+    /// DAE-96: a block that holds what has no colour (colour 7) beside what takes the colour of what places it cannot be one
+    /// painted component (the paint would cover the colourless part too): a copy in a colour opens as a definition of its
+    /// own, as DAE-90 opened it, and the notes say so; a copy that gives it no colour places the shared one.
+    #[test]
+    fn a_block_with_colourless_parts_opens_as_a_component_for_each_colour() {
+        let tri = |codes: &str, x: i32| {
+            format!("0\n3DFACE\n{codes}10\n{x}\n20\n0\n30\n0\n11\n{}\n21\n0\n31\n0\n12\n{x}\n22\n1\n32\n0\n13\n{x}\n23\n1\n33\n0\n", x + 1)
+        };
+        let body = format!("{}{}", tri("8\n0\n62\n0\n", 0), tri("8\n0\n62\n7\n", 2));
+        let insert = |colour: i32, x: i32| format!("0\nINSERT\n8\n0\n62\n{colour}\n2\nB\n10\n{x}\n20\n0\n30\n0\n");
+        let r = read(block_with(&body, &[insert(1, 0), insert(5, 10), insert(7, 20), insert(1, 30)].concat()).as_bytes()).unwrap();
+        let shown: Vec<(&str, Colour, Vec<Colour>)> = r
+            .scene
+            .root
+            .instances
+            .iter()
+            .map(|i| {
+                let d = &r.scene.defs[i.def];
+                (d.name.as_str(), i.paint.map(|p| p.rgb), (0..2).map(|f| d.ctx.mesh.color_of(f).map(|p| p.rgb)).collect())
+            })
+            .collect();
+        let (red, blue) = (Some([255, 0, 0]), Some([0, 0, 255]));
+        assert_eq!(
+            shown,
+            [
+                ("B#2", None, vec![red, None]),
+                ("B#3", None, vec![blue, None]),
+                ("B", None, vec![None, None]),
+                ("B#2", None, vec![red, None])
+            ]
+        );
+        let split = "block B opens as 3 components, one for each set of colours its copies show: beside what takes the colour of \
+                     what places it, it holds lines or faces of no colour, which a copy's paint would cover";
+        assert_eq!(r.notes, [split, NO_UNITS]);
+    }
+
+    /// DAE-96: a copy of a block placed in another shows the paint of the other's copy when the colour it takes comes from
+    /// there, so both open as one component each; one in a colour of its own is painted that colour inside the other; one
+    /// that takes the other's colour and a colour of its own makes the other a component for each colour, as DAE-90 opened it.
+    #[test]
+    fn a_block_inside_a_block_shows_the_paint_of_the_copy_around_it() {
+        let table = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\nGreen\n70\n0\n62\n3\n0\nENDTAB\n0\nENDSEC\n";
+        let face = "0\n3DFACE\n8\n0\n62\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n12\n0\n22\n1\n32\n0\n13\n0\n23\n1\n33\n0\n";
+        let layer0 = "0\nLINE\n8\n0\n10\n0\n20\n5\n30\n0\n11\n1\n21\n5\n31\n0\n";
+        let block = |name: &str, body: &str| format!("0\nBLOCK\n2\n{name}\n10\n0\n20\n0\n30\n0\n{body}0\nENDBLK\n");
+        let insert = |name: &str, codes: &str, x: i32| format!("0\nINSERT\n{codes}2\n{name}\n10\n{x}\n20\n0\n30\n0\n");
+        let file = |blocks: &[String], model: &[String]| {
+            format!("{table}0\nSECTION\n2\nBLOCKS\n{}0\nENDSEC\n{}", blocks.concat(), entities(&model.concat()))
+        };
+        let (red, green, blue) = (Some([255, 0, 0]), Some([0, 255, 0]), Some([0, 0, 255]));
+        let paints = |s: &Scene, i: &Instance| {
+            let inner = &s.defs[i.def].ctx.instances[0];
+            (s.defs[i.def].name.clone(), i.paint.map(|p| p.rgb), s.defs[inner.def].name.clone(), inner.paint.map(|p| p.rgb))
+        };
+        // N holds B placed BYBLOCK, and B blue: N's copies red and green, B's inside them unpainted, the other blue
+        let blocks = [
+            block("B", face),
+            block("N", &insert("B", "8\n0\n62\n0\n", 0)),
+            block("K", &format!("{}{face}", insert("B", "8\n0\n62\n5\n", 0))),
+        ];
+        let model = [insert("N", "8\n0\n62\n1\n", 0), insert("N", "8\nGreen\n", 10), insert("K", "8\n0\n62\n1\n", 20)];
+        let s = read(file(&blocks, &model).as_bytes()).unwrap().scene;
+        assert_eq!(s.defs.len(), 3, "B, N and K once each");
+        let shown: Vec<_> = s.root.instances.iter().map(|i| paints(&s, i)).collect();
+        let named = |a: &str, p: Colour, b: &str, q: Colour| (a.to_string(), p, b.to_string(), q);
+        assert_eq!(shown, [named("N", red, "B", None), named("N", green, "B", None), named("K", red, "B", blue)]);
+        let flat = s.flatten();
+        let colours: Vec<Colour> = (0..flat.faces.len()).map(|f| flat.color_of(f).map(|p| p.rgb)).collect();
+        assert_eq!(colours, [red, green, red, blue], "K's own face red, its copy of B blue");
+        // M holds L (a face BYBLOCK, a line BYLAYER on layer 0) placed BYBLOCK on layer Green: L's copy takes M's colour and
+        // green, which no paint of M's copy can show, so M and L open in each colour M is placed in
+        let blocks = [block("L", &[face, layer0].concat()), block("M", &insert("L", "8\nGreen\n62\n0\n", 0))];
+        let model = [insert("M", "8\n0\n62\n1\n", 0), insert("M", "8\n0\n62\n5\n", 10)];
+        let r = read(file(&blocks, &model).as_bytes()).unwrap();
+        let shown: Vec<_> = r.scene.root.instances.iter().map(|i| paints(&r.scene, i)).collect();
+        assert_eq!(shown, [named("M", None, "L", None), named("M#2", None, "L#2", None)]);
+        let colours: Vec<(Colour, Option<[u8; 3]>)> = ["L", "L#2"]
+            .map(|n| {
+                let m = &r.scene.defs.iter().find(|d| d.name == n).unwrap().ctx.mesh;
+                (m.color_of(0).map(|p| p.rgb), m.edge_colors.first().map(|e| e.1))
+            })
+            .to_vec();
+        assert_eq!(colours, [(red, green), (blue, green)]);
+        assert_eq!(r.scene.defs.len(), 4, "the shared M and L, placed nowhere, are dropped");
+        let split =
+            |name: &str, why: &str| format!("block {name} opens as 2 components, one for each set of colours its copies show: {why}");
+        assert_eq!(
+            r.notes,
+            [
+                split("L", "its copies take two different colours from what places them (BYBLOCK's and layer 0's)"),
+                split("M", "a copy of a block in it takes two different colours, one of them from what places it"),
+                NO_UNITS.to_string()
+            ]
+        );
     }
 
     /// DAE-90: a polyface mesh's face record with a colour of its own (a number, or a true colour) gives its face that colour;
@@ -4020,8 +4467,8 @@ mod tests {
         scene.defs.push(def("Group#1", false, tri, Vec::new()));
         let at = |x: f64| Xform::translation([x, 0.0, 0.0]);
         scene.root.instances = vec![
-            Instance { def: 0, xf: at(0.0), hidden: false, layer: 0, id: 0 },
-            Instance { def: 1, xf: at(5.0), hidden: false, layer: 0, id: 0 },
+            Instance { def: 0, xf: at(0.0), hidden: false, layer: 0, paint: None, id: 0 },
+            Instance { def: 1, xf: at(5.0), hidden: false, layer: 0, paint: None, id: 0 },
         ];
         let w = write_scene(&scene, Units::Metres);
         assert!(w.left_out.is_empty(), "{:?}", w.left_out);
@@ -4033,6 +4480,116 @@ mod tests {
         assert!(placed[0].0 && xf_near(&placed[0].1, &at(0.0)), "the component");
         assert!(!placed[1].0 && xf_near(&placed[1].1, &at(5.0)), "the group");
         assert!(back.defs.iter().all(|d| d.ctx.mesh.color_of(0) == Some([10, 20, 30].into())));
+    }
+
+    /// DAE-96: a group's or component's paint is written as its INSERT's colour, and what has no colour in a block as
+    /// BYBLOCK (an INSERT of no paint in a block too, so it shows the paint around it): read back, the block is one component
+    /// again, each copy painted as before, and everything shows the colours it showed. A copy written out as its geometry (a
+    /// shear) carries its paint on what has no colour.
+    #[test]
+    fn a_copy_s_paint_is_written_as_its_insert_s_colour_and_read_back() {
+        let mut m = Mesh::new();
+        let t = poly(&mut m, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        m.add_face(t);
+        let t = poly(&mut m, &[[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]]);
+        m.add_face(t);
+        m.set_color(1, Some([255, 255, 0].into()));
+        let l = poly(&mut m, &[[0.0, 5.0, 0.0], [1.0, 5.0, 0.0]]);
+        m.lines.push([l[0], l[1]]);
+        let (red, blue, green) = ([255, 0, 0], [10, 20, 30], [0, 255, 0]);
+        let at = |x: f64| Xform::translation([x, 0.0, 0.0]);
+        let copy = |def: usize, xf: Xform, paint: Option<[u8; 3]>| Instance {
+            def,
+            xf,
+            hidden: false,
+            layer: 0,
+            paint: paint.map(Paint::from),
+            id: 0,
+        };
+        let mut scene = Scene::default();
+        scene.defs.push(def("Chair", true, m, Vec::new()));
+        scene.defs.push(def("Group#1", false, Mesh::new(), vec![copy(0, at(0.0), None)]));
+        let sheared = Xform([[1.0, 0.5, 0.0, 40.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+        scene.root.instances = vec![
+            copy(0, at(0.0), Some(red)),
+            copy(0, at(10.0), Some(blue)),
+            copy(0, at(20.0), None),
+            copy(1, at(30.0), Some(green)),
+            copy(0, sheared, Some(red)),
+        ];
+        let w = write_scene(&scene, Units::Metres);
+        assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n0\n10\n0\n"), "no colour in a block: BYBLOCK: {}", w.text);
+        assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n2\n420\n16776960\n10\n2\n"), "{}", w.text);
+        assert!(w.text.contains("0\nLINE\n8\n0\n62\n0\n10\n0\n20\n5\n"), "{}", w.text);
+        assert!(w.text.contains("0\nINSERT\n8\n0\n62\n1\n420\n16711680\n2\nChair\n10\n0\n"), "{}", w.text);
+        assert!(w.text.contains("0\nINSERT\n8\n0\n62\n7\n2\nChair\n10\n20\n"), "no paint outside a block: 7: {}", w.text);
+        assert!(w.text.contains("0\nINSERT\n8\n0\n62\n0\n2\nChair\n10\n0\n"), "no paint in a block: BYBLOCK: {}", w.text);
+        assert!(w.text.contains("0\nINSERT\n8\n0\n62\n3\n420\n65280\n2\n*U1\n"), "{}", w.text);
+        assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n1\n420\n16711680\n10\n40\n"), "the sheared copy's face in its paint: {}", w.text);
+        let r = read(w.text.as_bytes()).unwrap();
+        assert_eq!(r.notes, Vec::<String>::new());
+        let back = r.scene;
+        assert_eq!(back.defs.len(), 2, "the component and the group, once each");
+        let paints: Vec<(usize, Option<[u8; 3]>)> = back.root.instances.iter().map(|i| (i.def, i.paint.map(|p| p.rgb))).collect();
+        let chair = paints[0].0;
+        assert_eq!(paints, [(chair, Some(red)), (chair, Some(blue)), (chair, None), (1 - chair, Some(green))]);
+        assert_eq!(back.defs[1 - chair].ctx.instances[0].paint, None);
+        let colours = |s: &Scene| {
+            let m = s.flatten();
+            let mut faces: Vec<Option<[u8; 3]>> = (0..m.faces.len()).map(|f| m.color_of(f).map(|p| p.rgb)).collect();
+            faces.sort_unstable();
+            let mut lines: Vec<[u8; 3]> = m.edge_colors.iter().map(|e| e.1).collect();
+            lines.sort_unstable();
+            (faces, lines)
+        };
+        assert_eq!(colours(&back), colours(&scene));
+    }
+
+    /// DAE-96: a copy's paint that nothing shows (a component whose faces all have a colour of their own) is kept through DXF
+    /// all the same: written as its INSERT's colour, read back as its paint, inside a group too. From another program, an
+    /// INSERT's own colour on a block that takes none is the copy's paint; BYLAYER's is not, nor any colour on a block that
+    /// holds what has no colour (the paint would show there).
+    #[test]
+    fn a_copy_s_paint_that_nothing_shows_is_kept_through_dxf() {
+        let mut m = Mesh::new();
+        let t = poly(&mut m, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        m.add_face(t);
+        m.set_color(0, Some([1, 2, 3].into()));
+        let (red, green, blue) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        let at = |x: f64| Xform::translation([x, 0.0, 0.0]);
+        let copy = |def: usize, x: f64, paint: Option<[u8; 3]>| Instance {
+            def,
+            xf: at(x),
+            hidden: false,
+            layer: 0,
+            paint: paint.map(Paint::from),
+            id: 0,
+        };
+        let mut scene = Scene::default();
+        scene.defs.push(def("Box", true, m, Vec::new()));
+        scene.defs.push(def("Group#1", false, Mesh::new(), vec![copy(0, 0.0, Some(green)), copy(0, 2.0, None)]));
+        scene.root.instances = vec![copy(0, 0.0, Some(red)), copy(0, 10.0, None), copy(1, 20.0, None)];
+        let back = read(write_scene(&scene, Units::Metres).text.as_bytes()).unwrap().scene;
+        let paints = |s: &Scene| {
+            let shown = |i: &Instance| (s.defs[i.def].component, i.paint.map(|p| p.rgb));
+            let group = s.defs.iter().find(|d| !d.component).unwrap();
+            (s.root.instances.iter().map(shown).collect::<Vec<_>>(), group.ctx.instances.iter().map(shown).collect::<Vec<_>>())
+        };
+        assert_eq!(back.defs.len(), 2, "the component and the group, once each");
+        assert_eq!(paints(&back), paints(&scene));
+        // from another program: blue by number, green by its layer (BYLAYER), green as a true colour
+        let table = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\nGreen\n70\n0\n62\n3\n0\nENDTAB\n0\nENDSEC\n";
+        let tri = |codes: &str, x: i32| {
+            format!("0\n3DFACE\n{codes}10\n{x}\n20\n0\n30\n0\n11\n{}\n21\n0\n31\n0\n12\n{x}\n22\n1\n32\n0\n13\n{x}\n23\n1\n33\n0\n", x + 1)
+        };
+        let insert = |codes: &str, x: i32| format!("0\nINSERT\n{codes}2\nB\n10\n{x}\n20\n0\n30\n0\n");
+        let model = [insert("8\n0\n62\n5\n", 0), insert("8\nGreen\n", 10), insert("8\n0\n420\n65280\n", 20)].concat();
+        let paints = |body: &str| {
+            let r = read(format!("{table}{}", block_with(body, &model)).as_bytes()).unwrap();
+            r.scene.root.instances.iter().map(|i| i.paint.map(|p| p.rgb)).collect::<Vec<_>>()
+        };
+        assert_eq!(paints(&tri("8\n0\n62\n1\n", 0)), [Some(blue), None, Some(green)], "a red face");
+        assert_eq!(paints(&[tri("8\n0\n62\n1\n", 0), tri("8\n0\n62\n7\n", 2)].concat()), [None; 3], "and one of colour 7");
     }
 
     /// DAE-85: a spline given only by fit points is the cubic CAD programs draw through them, whatever degree it names:

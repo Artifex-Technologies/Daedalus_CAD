@@ -87,6 +87,23 @@ impl Knots {
         (self.p..self.count()).filter(|&i| self.t[i] < self.t[i + 1]).count()
     }
 
+    /// The knots inside the range written at least as often as the degree: where the pieces either side need meet only at
+    /// a point, so a curve may turn a corner there.
+    pub fn joins(&self) -> Vec<f64> {
+        let (a, b) = self.range();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.t.len() {
+            let x = self.t[i];
+            let m = self.t[i..].iter().take_while(|&&y| y == x).count();
+            if x > a && x < b && m >= self.p {
+                out.push(x);
+            }
+            i += m;
+        }
+        out
+    }
+
     /// The span x is in: the k with t[k] <= x < t[k + 1], the last span at the end of the range.
     fn span(&self, x: f64) -> usize {
         let mut k = self.p;
@@ -182,6 +199,11 @@ impl Curve {
 
     pub fn spans(&self) -> usize {
         self.knots.spans()
+    }
+
+    /// Where the curve may turn a corner (see `Knots::joins`).
+    pub fn joins(&self) -> Vec<f64> {
+        self.knots.joins()
     }
 
     /// The control points.

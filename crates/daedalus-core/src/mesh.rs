@@ -242,6 +242,24 @@ impl Mesh {
         }
     }
 
+    /// What a group or component painted `p` shows of this mesh, as SketchUp's material on one paints what has the default
+    /// material: each face with no colour of its own painted `p`, and each loose line with none drawn in its colour. Face
+    /// edges keep the edge colour.
+    pub fn paint_unpainted(&mut self, p: Paint) {
+        for f in 0..self.faces.len() {
+            if self.color_of(f).is_none() {
+                self.set_color(f, Some(p));
+            }
+        }
+        let mut coloured: std::collections::HashSet<(u32, u32)> =
+            self.edge_colors.iter().map(|&([a, b], _)| (a.min(b), a.max(b))).collect();
+        for &[a, b] in &self.lines {
+            if coloured.insert((a.min(b), a.max(b))) {
+                self.edge_colors.push(([a.min(b), a.max(b)], p.rgb));
+            }
+        }
+    }
+
     /// How many of its edges (face edges and loose lines) have a colour of their own: what a file that holds no such colour
     /// leaves out.
     pub fn colored_edge_count(&self) -> usize {
@@ -1081,6 +1099,27 @@ mod tests {
         gone.compact();
         assert_eq!(gone.positions.len(), 4, "the lines' far ends go");
         assert_eq!(gone.edge_colors, [([0, 1], blue)]);
+    }
+
+    /// DAE-96: a group's paint shows on its faces and loose lines with no colour of their own; a face painted, a line with a
+    /// colour and a face edge keep theirs.
+    #[test]
+    fn a_group_s_paint_shows_on_what_has_no_colour_of_its_own() {
+        let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [7.0, 0.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2]);
+        m.add_face(vec![1, 3, 2]);
+        m.set_color(1, Some(blue.into()));
+        m.lines = vec![[3, 4], [5, 4], [4, 5]];
+        m.set_edge_color(3, 4, Some(blue));
+        m.paint_unpainted(Paint { rgb: red, texture: Some(2) });
+        assert_eq!((m.color_of(0), m.color_of(1)), (Some(Paint { rgb: red, texture: Some(2) }), Some(blue.into())));
+        assert_eq!((m.edge_color(4, 3), m.edge_color(5, 4)), (Some(blue), Some(red)));
+        assert_eq!(m.edge_colors.len(), 2, "a line listed twice is coloured once: {:?}", m.edge_colors);
+        assert_eq!(m.edge_color(0, 1), None, "a face edge keeps the edge colour");
     }
 
     #[test]

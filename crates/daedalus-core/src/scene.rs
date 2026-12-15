@@ -127,6 +127,10 @@ pub struct Instance {
     pub hidden: bool,
     /// The layer it is on (an index into `Scene::layers`); a layer switched off hides it like Hide does.
     pub layer: u16,
+    /// Its paint (Paint Bucket on a group or component, SketchUp's material on one): the faces and loose lines inside it with
+    /// no colour of their own show it, unless a group or component nearer them has paint of its own (None: they show the
+    /// paint around it, if any).
+    pub paint: Option<crate::Paint>,
     /// Its identity (see [`InstanceId`]).
     pub id: InstanceId,
 }
@@ -386,21 +390,24 @@ pub struct Texture {
 }
 
 /// One context's own geometry as it is placed in the model ([`Scene::flatten`] and [`Scene::parts`] are made of these): a
-/// definition's mesh (or a level's loose geometry outside an open group), where it goes, the Material that paints its
-/// unpainted faces (Dynamic Components), and the layer its faces on Layer0 show in View > Colour by Layer.
+/// definition's mesh (or a level's loose geometry outside an open group), where it goes, the paint its unpainted faces and
+/// loose lines show, and the layer its faces on Layer0 show in View > Colour by Layer.
 #[derive(Debug, Clone, Copy)]
 pub struct Piece<'a> {
     /// In its own coordinates.
     pub mesh: &'a Mesh,
     /// Its coordinates to the model's.
     pub xf: Xform,
+    /// The paint of the nearest group or component around it that has one ([`Instance::paint`], or a Dynamic Component's
+    /// Material, which comes first): what has no colour of its own shows it.
     pub paint: Option<crate::Paint>,
     /// The layer of the nearest group or component around it that is on one besides Layer0 (0: none): as SketchUp colours
     /// by tag, geometry on Layer0 inside a group shows the group's layer.
     pub layer: u16,
 }
 
-/// What a piece takes from the groups and components around it: a Material, and a layer (see [`Piece::layer`]).
+/// What a piece takes from the groups and components around it: paint (see [`Piece::paint`]), and a layer (see
+/// [`Piece::layer`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct Around {
     paint: Option<crate::Paint>,
@@ -408,9 +415,10 @@ struct Around {
 }
 
 impl Around {
-    /// What the inside of instance `inst` takes: its own layer, unless it is on Layer0.
-    fn inside(self, inst: &Instance) -> Around {
-        Around { layer: if inst.layer != 0 { inst.layer } else { self.layer }, ..self }
+    /// What the inside of instance `inst` takes: the Material its Dynamic Component attributes give it (`material`), else
+    /// its own paint, else the paint around it; its own layer, unless it is on Layer0.
+    fn inside(self, inst: &Instance, material: Option<crate::Paint>) -> Around {
+        Around { paint: material.or(inst.paint).or(self.paint), layer: if inst.layer != 0 { inst.layer } else { self.layer } }
     }
 }
 
@@ -430,14 +438,10 @@ impl Piece<'_> {
         self.painted(self.mesh.transformed(&self.xf))
     }
 
-    /// `m` with this piece's Material on its unpainted faces, as SketchUp's default material paints them.
+    /// `m` with this piece's paint on what has no colour of its own (see [`Mesh::paint_unpainted`]).
     fn painted(&self, mut m: Mesh) -> Mesh {
         if let Some(p) = self.paint {
-            for f in 0..m.faces.len() {
-                if m.color_of(f).is_none() {
-                    m.set_color(f, Some(p));
-                }
-            }
+            m.paint_unpainted(p);
         }
         m
     }
@@ -592,7 +596,7 @@ impl Scene {
             return;
         }
         let Some(view) = crate::model::dc_view(self, inst, parent) else { return };
-        let around = Around { paint: view.paint.or(around.paint), ..around.inside(inst) };
+        let around = around.inside(inst, view.paint);
         for xf in &view.xfs {
             self.walk_def(inst.def, &parent_xf.after(xf), depth, around, &view.values, out);
         }
@@ -783,19 +787,21 @@ impl Scene {
         let mut outside = Vec::new();
         let mut c = &self.root;
         let mut w = Xform::IDENTITY;
-        // the values of the component each level sits in, for its instances' Parent! references, and the layer it takes
+        // the values of the component each level sits in, for its instances' Parent! references, and the paint and layer it
+        // takes
         let mut values = HashMap::new();
         let mut around = Around::default();
         for &step in path {
-            outside.push(Piece { mesh: &c.mesh, xf: w, paint: None, layer: around.layer });
+            outside.push(Piece { mesh: &c.mesh, xf: w, paint: around.paint, layer: around.layer });
             for (i, inst) in c.instances.iter().enumerate() {
                 if i != step {
                     self.place(inst, &w, 0, around, &values, &mut |p| outside.push(p));
                 }
             }
             let Some(inst) = c.instances.get(step) else { break };
-            values = crate::model::dc_view(self, inst, &values).map(|v| v.values).unwrap_or_default();
-            around = around.inside(inst);
+            let view = crate::model::dc_view(self, inst, &values);
+            around = around.inside(inst, view.as_ref().and_then(|v| v.paint));
+            values = view.map(|v| v.values).unwrap_or_default();
             w = w.after(&inst.xf);
             c = &self.defs[inst.def].ctx;
         }
@@ -815,15 +821,29 @@ impl Scene {
     /// The layer the geometry of the context at `path` shows on Layer0 in View > Colour by Layer: that of the nearest
     /// instance along the path on one besides Layer0 (see [`Piece::layer`]).
     pub fn layer_around(&self, path: &[usize]) -> u16 {
+        self.around(path).layer
+    }
+
+    /// The paint the geometry of the context at `path` shows where it has no colour of its own: that of the nearest instance
+    /// along the path that has one (see [`Piece::paint`]).
+    pub fn paint_around(&self, path: &[usize]) -> Option<crate::Paint> {
+        self.around(path).paint
+    }
+
+    /// What the context at `path` takes from the instances along the path.
+    fn around(&self, path: &[usize]) -> Around {
         let mut around = Around::default();
+        let mut values = HashMap::new();
         let mut c = &self.root;
         for &step in path {
             let Some(inst) = c.instances.get(step) else { break };
-            around = around.inside(inst);
+            let view = crate::model::dc_view(self, inst, &values);
+            around = around.inside(inst, view.as_ref().and_then(|v| v.paint));
+            values = view.map(|v| v.values).unwrap_or_default();
             let Some(d) = self.defs.get(inst.def) else { break };
             c = &d.ctx;
         }
-        around.layer
+        around
     }
 
     /// Whether the context at `path` lies inside an instance on a layer that is switched off (nothing in it is shown).
@@ -976,7 +996,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: unit, instances: vec![] },
         });
-        let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]), hidden: false, layer: 0, id: 0 };
+        let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]), hidden: false, layer: 0, paint: None, id: 0 };
         s.defs.push(Definition {
             name: "Box".into(),
             component: false,
@@ -986,7 +1006,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: Mesh::new(), instances: vec![inner, inner] },
         });
-        s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });
         let flat = s.flatten();
         assert_eq!(flat.faces.len(), 2);
         assert!(close(flat.positions[0], [5.0, 0.0, 1.0]));
@@ -1017,7 +1037,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: Mesh::new(), instances },
         };
-        let inst = |def: usize, layer: u16| Instance { def, xf: Xform::IDENTITY, hidden: false, layer, id: 0 };
+        let inst = |def: usize, layer: u16| Instance { def, xf: Xform::IDENTITY, hidden: false, layer, paint: None, id: 0 };
         // the root holds group 0 (on A), which holds group 1 (on Layer0), which holds group 2 (on B)
         s.defs.push(def(vec![inst(1, 0)]));
         s.defs.push(def(vec![inst(2, 2)]));
@@ -1038,6 +1058,54 @@ mod tests {
         assert_eq!([&[][..], &[0], &[0, 0], &[0, 0, 0]].map(|p| s.path_off(p)), [false, false, false, true]);
         s.layers[1].visible = false;
         assert_eq!([&[][..], &[0], &[0, 0]].map(|p| s.path_off(p)), [false, true, true]);
+    }
+
+    /// DAE-96: a piece shows the paint of the nearest group or component around it that has one (a Dynamic Component's
+    /// Material before a copy's own paint), drawn as a part or outside the open one, and what has no colour of its own in it
+    /// is drawn in that paint.
+    #[test]
+    fn a_piece_shows_the_paint_of_the_nearest_painted_group_round_it() {
+        let (red, blue, green) = (crate::Paint::from([255, 0, 0]), crate::Paint::from([0, 0, 255]), crate::Paint::from([0, 255, 0]));
+        let mut tri = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            tri.add_vertex(p);
+        }
+        tri.add_face(vec![0, 1, 2]);
+        tri.lines.push([0, 1]);
+        let def = |instances: Vec<Instance>| Definition {
+            name: "G".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: tri.clone(), instances },
+        };
+        let inst = |def: usize, paint: Option<crate::Paint>| Instance { def, xf: Xform::IDENTITY, hidden: false, layer: 0, paint, id: 0 };
+        // the root holds group 0 (red), which holds group 1 (no paint), which holds group 2 (blue)
+        let mut s = Scene::default();
+        s.defs.push(def(vec![inst(1, None)]));
+        s.defs.push(def(vec![inst(2, Some(blue))]));
+        s.defs.push(def(Vec::new()));
+        s.root.instances.push(inst(0, Some(red)));
+        let paints = |pieces: &[Piece]| pieces.iter().map(|p| p.paint).collect::<Vec<_>>();
+        let (inside, _) = s.part_pieces(&[]);
+        assert_eq!(paints(&inside[0].1), [Some(red), Some(red), Some(blue)]);
+        let placed = inside[0].1[1].placed();
+        assert_eq!((placed.color_of(0), placed.edge_color(0, 1)), (Some(red), Some([255, 0, 0])), "the face and the line");
+        let (inside, outside) = s.part_pieces(&[0, 0]);
+        assert_eq!(paints(&outside), [None, Some(red)], "the loose geometry, then group 0's");
+        assert_eq!(paints(&inside[0].1), [Some(blue)]);
+        assert_eq!([&[][..], &[0], &[0, 0], &[0, 0, 0]].map(|p| s.paint_around(p)), [None, Some(red), Some(red), Some(blue)]);
+        // a Dynamic Component's Material comes before the copy's own paint
+        s.defs[1].attributes = vec![crate::dynamic::Attribute { name: "Material".into(), formula: "#00ff00".into(), label: None }];
+        let (inside, _) = s.part_pieces(&[]);
+        assert_eq!(paints(&inside[0].1), [Some(red), Some(green), Some(blue)]);
+        assert_eq!(s.paint_around(&[0, 0]), Some(green));
+        let flat = s.flatten();
+        let mut rgb: Vec<[u8; 3]> = (0..3).filter_map(|f| flat.color_of(f).map(|p| p.rgb)).collect();
+        rgb.sort_unstable();
+        assert_eq!(rgb, [[0, 0, 255], [0, 255, 0], [255, 0, 0]], "flattened as drawn");
     }
 
     /// DAE-50 with DAE-91: a part's face identities are in the order of its whole pieces, as the Stress Test reads it (a
@@ -1064,13 +1132,13 @@ mod tests {
             part: None,
             ctx: Context { mesh, instances },
         };
-        let leaf = |x: f64| Instance { def: 0, xf: Xform::translation([x, 0.0, 1.0]), hidden: false, layer: 0, id: 0 };
+        let leaf = |x: f64| Instance { def: 0, xf: Xform::translation([x, 0.0, 1.0]), hidden: false, layer: 0, paint: None, id: 0 };
         let mut own = triangles(&[1, 2]);
         own.set_hidden(0, true);
         let mut s = Scene::default();
         s.defs.push(def("Leaf", triangles(&[7]), Vec::new()));
         s.defs.push(def("Part", own, vec![leaf(0.0), leaf(5.0)]));
-        s.root.instances.push(Instance { def: 1, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 1, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
         let ids = |s: &Scene| Scene::part_face_ids(&s.part_pieces(&[]).0[0].1);
         assert_eq!(ids(&s), [1, 2, 0, 0], "the hidden face in its place; the leaf's face is on both copies");
         s.defs[1].ctx.instances.pop();
@@ -1088,7 +1156,7 @@ mod tests {
                 if last {
                     mesh.add_vertex([0.0; 3]);
                 }
-                let inst = Instance { def: k + 1, xf: Xform::translation([1.0, 0.0, 0.0]), hidden, layer: 0, id: 0 };
+                let inst = Instance { def: k + 1, xf: Xform::translation([1.0, 0.0, 0.0]), hidden, layer: 0, paint: None, id: 0 };
                 s.defs.push(Definition {
                     name: format!("Level{k}"),
                     component: true,
@@ -1099,7 +1167,7 @@ mod tests {
                     ctx: Context { mesh, instances: if last { Vec::new() } else { vec![inst, inst] } },
                 });
             }
-            s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+            s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
             s
         };
         assert_eq!(chain(10, false).check_placed(), Ok(()));

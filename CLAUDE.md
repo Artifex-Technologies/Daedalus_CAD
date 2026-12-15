@@ -97,8 +97,8 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   `normal_equations` are in `scan.rs`)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
-  invisible "Soft edges" layer, the model's layers as PRESENTATION_LAYER_ASSIGNMENTs (a copy by the AXIS2_PLACEMENT_3D placing it, the colour in the description "Daedalus layer r g b", a layer that is off in an INVISIBILITY, what is on it written all the same, inside a Dynamic Component too (flattened with every layer on, a group's Layer0 content on the group's layer); `save_scene_with` leaves out only what Hide hides for STEP); STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down; `image_io` holds that, for FBX too); 3MF in `threemf.rs`, write only, with its own ZIP writer (parts stored
-  uncompressed, its own CRC-32: no compression crate); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree (`fbx::read`: a model's `InheritType` computed from its parent's place kept taken apart into its turn and the shear and scale after it; images embedded in the file or beside it averaged, each image once (by its video or its path), for the materials a model shows only); run its tests with `--features fbx`); PLY in
+  invisible "Soft edges" layer, the model's layers as PRESENTATION_LAYER_ASSIGNMENTs (a copy by the AXIS2_PLACEMENT_3D placing it, the colour in the description "Daedalus layer r g b", a layer that is off in an INVISIBILITY, what is on it written all the same, inside a Dynamic Component too (flattened with every layer on, a group's Layer0 content on the group's layer); `save_scene_with` leaves out only what Hide hides for STEP); STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down; `image_io` holds that, for FBX too: PNG, JPEG, TIFF, BMP, TGA (no mark in its bytes: known by its file's name) and DDS of DXT blocks through the `image` crate, PSD's 8-bit composite through the `psd` crate, which panics on a damaged file, so `psd_raster` checks the file and hands it the header and the channels to read alone); 3MF in `threemf.rs`, write only, with its own ZIP writer (parts stored
+  uncompressed, its own CRC-32: no compression crate); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree (`fbx::read`: a model's `InheritType` computed from its parent's place kept taken apart into its turn and the shear and scale after it; a model taking a sheared or negatively scaled (mirrored, or turned half round by two negative scales) parent's place by RrSs or Rrs named, as the SDK's `GetR` on such a parent is not documented; images embedded in the file or beside it averaged, each image once (by its video or its path), for the materials a model shows only); run its tests with `--features fbx`); PLY in
   `ply.rs`, a file with faces as a mesh, a file of points refused there), `read_point_cloud` (scans as a `PointCloud`: PLY's
   vertices, `xyz.rs` for XYZ and PTS), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
@@ -160,7 +160,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   dialog (`formats::save_target`); new models default to STEP. `.skp`/`.dskp`, and STEP files read only in part, are saved
   beside themselves as STEP. A lossy save names what was left out and offers a full `.ddls` copy.
 - `.ddls` is versioned: a model with soft edges must be written as version 4 or later (versions 2 and 3 join faces across
-  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); version 14 the colour of an edge or line that has one of its own (`ce a b r g b`, from `Mesh::edge_colors`: a line read from a DXF keeps its colour); a file
+  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); version 14 the colour of an edge or line that has one of its own (`ce a b r g b`, from `Mesh::edge_colors`: a line read from a DXF keeps its colour); version 15 an instance's paint (`paint r g b` and maybe a texture's number at the end of its `i` line); a file
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag. Hiding changes what is
   drawn, picked and exported, not the solid: the Solid Tools work on `Scene::flatten_instance_whole` and `csg` carries the
@@ -189,20 +189,44 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   component placed more than once in the part, `Scene::part_face_ids`), so a study saved before an edit finds its faces
   again; versions 1 and 2 wrote numbers, kept only on the shape they were picked on. A study is written in the oldest
   version that holds it (1: a part in the top level, no picks, no result; 2: no picks).
-- 3MF: each group or component at the top is an object (a component's copies share it, each a build item with its
-  transform; a mirrored copy or Dynamic Component is baked into its own), nested ones are written into it, the loose faces
-  are one more object; paint as `basematerials`; Save writes the units shown (feet and inches as inches), Export and Open
-  in OrcaSlicer millimetres.
+- A group's or component's paint (`Instance::paint`: Paint Bucket on it, `Model::paint_all`) shows on the faces and loose
+  lines inside it with no colour of their own, the nearest painted instance round them winning and a Dynamic Component's
+  Material before its own paint (`scene::Around::inside`); `Piece::paint` carries it and `Mesh::paint_unpainted` puts it
+  on (the pieces, `Scene::flatten`, and in the viewer the open context's own faces, `Model::open_paint`). Copy, Make
+  Unique and undo keep it; Explode puts what showed (a Dynamic Component's Material first) on what showed it. A writer
+  with no paint for a copy puts it on the faces: STEP a part for each definition, scale and paint, 3MF an object for each
+  definition and paint; DXF writes it as the `INSERT`'s colour with what has none in a block BYBLOCK, and reads a block
+  whose copies each give it one colour back as one painted component (`dxf::Built`); an `INSERT`'s own colour on a block
+  that takes none and holds nothing of no colour is its paint too, which nothing shows. The DXF reader's block recursion
+  (`context`, `insert`, `placed`, `read_block`) must fit 64 levels in a 1 MiB stack in a debug build
+  (`a_deep_chain_of_dxf_blocks_is_refused_without_overflowing_the_stack`): what is made once a block is read goes in
+  `Builder::define`, off that stack.
+- 3MF: each group or component at the top is an object (a component's copies in one paint share it, each a build item
+  with its transform; a mirrored copy or Dynamic Component is baked into its own), nested ones are written into it, the
+  loose faces are one more object; paint as `basematerials`; Save writes the units shown (feet and inches as inches),
+  Export and Open in OrcaSlicer millimetres.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
   AP214 reader and writer (writes flat faces).
 - STEP's curved faces (`daedalus-io/src/step/curved.rs`; B-splines in `step/nurbs.rs`, from Cox-de Boor): faces on cylinders,
   cones, spheres, tori, surfaces of revolution and extrusion, B-spline and offset surfaces are read as triangles on the true
   surface (24 segments a turn) with soft edges. Corners are found on the (u, v) plane, whole spheres and tori are cut open
-  clear of their holes, and the triangles are a constrained Delaunay triangulation. On a surface that closes on itself a
-  loop's way round and the face's sense say which side of the loop the face is, but the face lies inside a loop marked
-  `FACE_OUTER_BOUND` whichever way that loop runs (noted when it ran against the face), as on a plane. A B-spline face that
-  cannot be made on its surface is made from its outline (noted); another curved face that cannot be made is skipped, with
-  the reason.
+  clear of their holes and loops (a cut never runs over a loop), and the triangles are a constrained Delaunay
+  triangulation. A pair of loops round a surface's v (a torus's tube, a B-spline closed that way) is a band like a pair
+  round the axis; a loop through the point a B-spline patch is gathered to (collapsed on a u side and a v side) goes round
+  the patch's edge along the gathered sides. On a surface that closes on itself a loop's way round and the face's sense say
+  which side of the loop the face is, but the face lies inside a loop marked `FACE_OUTER_BOUND` whichever way that loop
+  runs (noted when it ran against the face), as on a plane. When the faces sharing that loop's edges run along them the
+  other way, the shell settles it once read (`Reader::settle`): the face is the side its sense says (the larger side, as a
+  sphere with one hole) when the shell then closes facing out of what it holds (into it when used turned); when it closes
+  facing in, the face's sense is the fault (turned, kept inside the loop, noted); when it does not close, inside, noted.
+  `RECTANGULAR_TRIMMED_SURFACE` and `CURVE_BOUNDED_SURFACE` are read on the surface they trim inside the face's loops; a
+  face with no loops on a rectangular trim is the rectangle the trim keeps (in the base surface's parameter units: angles
+  in the file's angle unit, lengths in its length unit), one with none on a curve-bounded surface, a trim of a trim or a
+  trim whose units cannot be told is skipped. A B-spline face that cannot be made on its surface is made from its outline
+  (noted); another curved face that cannot be made is skipped, with the reason. Loose B-splines of any degree come in as
+  segments (`Curve::run`), their ends at the file's points there so curves that meet join; a B-spline's corners (a knot
+  written as often as its degree, where the way in and the way out differ) are corners of its segments, on edges too. A
+  face used turned (`ORIENTED_FACE`, a shell used turned) has its loops turned with it.
 
 ### The window on Linux
 No system frame (Hyprland draws none): the menu bar is the title bar (drag to move, double-click to maximize, buttons at its

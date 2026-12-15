@@ -24,7 +24,9 @@
 //!                                   made in its place gets (version 13; "layer0 200 80 40" for Layer0's)
 //! lf 2 1                            face 2 is on layer 1 (version 11; faces not listed are on Layer0)
 //! le 0 1 1                          the edge or loose line between vertices 0 and 1 is on layer 1 (version 11)
-//!                                   an instance may end with "layer 1" after its "hidden" (version 11)
+//!                                   an instance may end with "layer 1" after its "hidden" (version 11), then with
+//!                                   "paint 200 80 40", its paint (Paint Bucket on a group or component), and a texture's
+//!                                   number when it has one (version 15)
 //! ce 0 1 200 80 40                  the edge or loose line between vertices 0 and 1 has its own colour: red, green, blue
 //!                                   (version 14; edges not listed have the default edge colour)
 //! page "Front" shaded 0 0 0 10 0.3 0.7 0 1 2   a saved scene (version 11): name, face style, the camera's target x y z,
@@ -64,8 +66,8 @@ use daedalus_core::{Mesh, Paint};
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
 /// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`); 11 layers and saved
 /// scenes (`layer`, `lf`, `le`, `page`); 12 the faces' identities (`fid`); 13 the layers' colours; 14 the edges' colours
-/// (`ce`).
-pub const VERSION: u32 = 14;
+/// (`ce`); 15 an instance's paint.
+pub const VERSION: u32 = 15;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -354,8 +356,9 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 let (nums, extra) = rest[1..].split_at(rest.len().saturating_sub(1).min(12));
                 let mut hidden = false;
                 let mut layer = 0u16;
+                let mut paint = None;
                 if version >= 8 {
-                    let mut it = extra.iter();
+                    let mut it = extra.iter().peekable();
                     while let Some(w) = it.next() {
                         match w.as_str() {
                             "hidden" => hidden = true,
@@ -365,6 +368,17 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                                     .and_then(|l| l.parse().ok())
                                     .ok_or_else(|| IoError::Parse(format!("line {n}: a layer is a number")))?;
                             }
+                            "paint" if version >= 15 => {
+                                // red, green, blue, and a texture's number when one follows
+                                let said = "an instance's paint is red, green, blue and maybe a texture's number";
+                                let rgb: Vec<u32> = (0..3).map_while(|_| it.next().and_then(|c| c.parse().ok())).collect();
+                                let [r, g, b] = rgb[..] else { return Err(IoError::Parse(format!("line {n}: {said}"))) };
+                                let texture = it.next_if(|t| t.parse::<u32>().is_ok()).and_then(|t| t.parse::<u32>().ok());
+                                if r.max(g).max(b) > 255 || texture.is_some_and(|t| t > u16::MAX as u32) {
+                                    return Err(IoError::Parse(format!("line {n}: a colour is over 255, or a texture's number too large")));
+                                }
+                                paint = Some(Paint { rgb: [r as u8, g as u8, b as u8], texture: texture.map(|t| t as u16) });
+                            }
                             _ => return Err(IoError::Parse(format!("line {n}: {what}"))),
                         }
                     }
@@ -373,7 +387,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
                 let c = numbers(nums, 12, what, n)?;
                 let xf = Xform([[c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]], [c[8], c[9], c[10], c[11]]]);
-                ctx.instances.push(Instance { def, xf, hidden, layer, id: 0 });
+                ctx.instances.push(Instance { def, xf, hidden, layer, paint, id: 0 });
             }
             "def" if v3 => {
                 if block.is_some() {
@@ -612,7 +626,8 @@ fn write_mesh(s: &mut String, mesh: &Mesh, layers: usize, textures: usize) {
     }
 }
 
-fn write_instances(s: &mut String, instances: &[Instance], layers: usize) {
+/// `layers` and `textures`: how many the scene has; a layer or texture number past them is not written (see [`write_mesh`]).
+fn write_instances(s: &mut String, instances: &[Instance], layers: usize, textures: usize) {
     for i in instances {
         s.push_str(&format!("i {}", i.def));
         for row in &i.xf.0 {
@@ -625,6 +640,12 @@ fn write_instances(s: &mut String, instances: &[Instance], layers: usize) {
         }
         if i.layer != 0 && (i.layer as usize) < layers {
             s.push_str(&format!(" layer {}", i.layer));
+        }
+        if let Some(Paint { rgb: [r, g, b], texture }) = i.paint {
+            match texture {
+                Some(t) if (t as usize) < textures => s.push_str(&format!(" paint {r} {g} {b} {t}")),
+                _ => s.push_str(&format!(" paint {r} {g} {b}")),
+            }
         }
         s.push('\n');
     }
@@ -654,7 +675,11 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
         std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| c.mesh.face_ids.iter().any(|&id| id != 0));
     let colors = scene.layers.iter().enumerate().any(|(i, l)| l.color != layer_color(i));
     let edge_colors = std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| !c.mesh.edge_colors.is_empty());
-    let version = if edge_colors {
+    let painted =
+        std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| c.instances.iter().any(|i| i.paint.is_some()));
+    let version = if painted {
+        15
+    } else if edge_colors {
         14
     } else if colors {
         13
@@ -706,7 +731,7 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
         s.push_str(&format!("layer {}{}\n", quote(&l.name), said(i, l)));
     }
     write_mesh(&mut s, &scene.root.mesh, scene.layers.len(), scene.textures.len());
-    write_instances(&mut s, &scene.root.instances, scene.layers.len());
+    write_instances(&mut s, &scene.root.instances, scene.layers.len(), scene.textures.len());
     for d in &scene.defs {
         s.push_str(&format!(
             "def {} {}{}{}\n",
@@ -716,7 +741,7 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
             if d.cut { " cut" } else { "" }
         ));
         write_mesh(&mut s, &d.ctx.mesh, scene.layers.len(), scene.textures.len());
-        write_instances(&mut s, &d.ctx.instances, scene.layers.len());
+        write_instances(&mut s, &d.ctx.instances, scene.layers.len(), scene.textures.len());
         for a in &d.attributes {
             match &a.label {
                 Some(l) => s.push_str(&format!("attr {} {} {}\n", quote(&a.name), quote(&a.formula), quote(l))),
@@ -940,7 +965,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: s.root.mesh.clone(), instances: Vec::new() },
         });
-        g.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        g.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
         let again = read_scene(&write_scene(&g)).unwrap();
         assert_eq!(again.defs[0].ctx.mesh.face_ids, vec![4_000_000_001, 7]);
     }
@@ -968,7 +993,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 15\n").contains("newer Daedalus"), "{}", e("daedalus 15\n"));
+        assert!(e("daedalus 16\n").contains("newer Daedalus"), "{}", e("daedalus 16\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -1002,10 +1027,10 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
-            ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn, hidden: false, layer: 0, id: 0 }] },
+            ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn, hidden: false, layer: 0, paint: None, id: 0 }] },
         });
-        s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
         s.notes.guides = vec![Guide::Point([1.0, 2.0, 3.0]), Guide::Line([0.0; 3], [0.0, 1.0, 0.0])];
         s.notes.dims.push(Dimension { a: [0.0; 3], b: [1.0, 0.0, 0.0], offset: [0.0, -0.3, 0.0] });
         s.notes.labels.push(Label { point: [1.0; 3], at: [1.5, 1.5, 2.0], text: "Area # 1\nsecond \\ line".into() });
@@ -1061,8 +1086,8 @@ mod tests {
             ctx: Context { mesh: cube(), instances: vec![] },
         });
         s.defs[0].ctx.mesh.set_layer(2, 2);
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2, id: 0 });
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([6.0, 0.0, 0.0]), hidden: true, layer: 1, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2, paint: None, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([6.0, 0.0, 0.0]), hidden: true, layer: 1, paint: None, id: 0 });
         s.pages.push(Page {
             name: "Front \"view\"".into(),
             camera: PageCamera { target: [1.5, -2.0, 0.25], distance: 12.5, yaw: -std::f64::consts::FRAC_PI_2, pitch: 0.3, ortho: true },
@@ -1153,7 +1178,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: group, instances: Vec::new() },
         });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
         let text = String::from_utf8(write_scene(&s)).unwrap();
         assert!(text.starts_with("daedalus 14\n"), "{text}");
         assert!(text.contains("\nce 0 8 200 80 40\nce 1 3 0 0 255\n") && text.contains("\nce 4 5 1 2 3\n"), "{text}");
@@ -1168,6 +1193,66 @@ mod tests {
         assert!(e(&text.replace("ce 0 8 200", "ce 0 9 200")).contains("not defined above"));
         assert!(e(&text.replace("ce 0 8 200 80 40", "ce 0 8 200 80 400")).contains("over 255"));
         assert!(e(&text.replace("ce 0 8 200 80 40", "ce 0 8 200 80")).contains("an edge's colour"));
+    }
+
+    /// DAE-96: a group's or component's paint is saved as version 15 and comes back, with its texture, inside a definition
+    /// too; a model whose instances have none is written as before, and an older file cannot have one.
+    #[test]
+    fn an_instance_s_paint_is_saved_as_version_15_and_read_back() {
+        let mut s = Scene::from_mesh(cube());
+        s.textures.push(Texture { name: "Brick".into(), path: "brick.jpg".into(), size: [1.0, 1.0] });
+        s.defs.push(Definition {
+            name: "Leaf".into(),
+            component: true,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: cube(), instances: Vec::new() },
+        });
+        let leaf = |x: f64, paint: Option<Paint>| Instance {
+            def: 0,
+            xf: Xform::translation([x, 0.0, 0.0]),
+            hidden: false,
+            layer: 0,
+            paint,
+            id: 0,
+        };
+        s.defs.push(Definition {
+            name: "Box".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: Mesh::new(), instances: vec![leaf(0.0, None), leaf(2.0, Some([0, 0, 255].into()))] },
+        });
+        s.root.instances.push(leaf(4.0, None));
+        s.root.instances.push(Instance {
+            def: 1,
+            paint: Some(Paint { rgb: [200, 80, 40], texture: Some(0) }),
+            hidden: true,
+            ..leaf(6.0, None)
+        });
+        let plain = String::from_utf8(write_scene(&s)).unwrap();
+        let mut unpainted = s.clone();
+        unpainted.root.instances[1].paint = None;
+        unpainted.defs[1].ctx.instances[1].paint = None;
+        assert!(String::from_utf8(write_scene(&unpainted)).unwrap().starts_with("daedalus 8\n"), "no paint: as before");
+        assert!(plain.starts_with("daedalus 15\n"), "{plain}");
+        assert!(plain.contains(" 6 0 1 0 0 0 0 1 0 hidden paint 200 80 40 0\n"), "{plain}");
+        assert!(plain.contains(" 2 0 1 0 0 0 0 1 0 paint 0 0 255\n"), "{plain}");
+        let back = read_scene(plain.as_bytes()).unwrap();
+        assert_eq!(back, s);
+        // a texture the model does not have is not written, the colour is
+        let mut gone = s.clone();
+        gone.textures.clear();
+        let text = String::from_utf8(write_scene(&gone)).unwrap();
+        assert_eq!(read_scene(text.as_bytes()).unwrap().root.instances[1].paint, Some([200, 80, 40].into()));
+        let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
+        assert!(e(&plain.replace("daedalus 15", "daedalus 14")).contains("an instance is"), "paint needs version 15");
+        assert!(e(&plain.replace("paint 0 0 255", "paint 0 0 256")).contains("over 255"));
+        assert!(e(&plain.replace("paint 0 0 255", "paint 0 0")).contains("an instance's paint"));
     }
 
     #[test]
@@ -1200,7 +1285,10 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
-            ctx: Context { mesh: cube(), instances: vec![Instance { def: 1, xf: Xform::IDENTITY, hidden: true, layer: 0, id: 0 }] },
+            ctx: Context {
+                mesh: cube(),
+                instances: vec![Instance { def: 1, xf: Xform::IDENTITY, hidden: true, layer: 0, paint: None, id: 0 }],
+            },
         });
         s.defs.push(Definition {
             name: "Group#2".into(),
@@ -1212,8 +1300,8 @@ mod tests {
             ctx: Context { mesh: cube(), instances: Vec::new() },
         });
         s.defs[0].ctx.mesh.set_hidden(0, true);
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([1.0, 0.0, 0.0]), hidden: true, layer: 0, id: 0 });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([1.0, 0.0, 0.0]), hidden: true, layer: 0, paint: None, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
         let bytes = write_scene(&s);
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(text.starts_with("daedalus 8\n"), "{text}");
