@@ -397,7 +397,9 @@ mod tests {
             let instances = if last {
                 Vec::new()
             } else {
-                [0.0, 2.0].map(|x| Instance { def: k + 1, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0, id: 0 }).to_vec()
+                [0.0, 2.0]
+                    .map(|x| Instance { def: k + 1, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 })
+                    .to_vec()
             };
             s.defs.push(Definition {
                 name: format!("Level{k}"),
@@ -409,8 +411,52 @@ mod tests {
                 ctx: Context { mesh: if last { leaf.clone() } else { Mesh::new() }, instances },
             });
         }
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
         s
+    }
+
+    /// DAE-96: a format written from the flattened model that holds colours (glTF) shows a group's or component's paint on
+    /// its faces with no colour, and on those of a copy in it with no paint of its own.
+    #[test]
+    fn a_group_s_paint_is_on_its_faces_in_a_flattened_format() {
+        use daedalus_core::scene::{Context, Definition, Instance, Scene, Xform};
+        use daedalus_core::Paint;
+        let mut tri = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]] {
+            tri.add_vertex(p);
+        }
+        tri.add_face(vec![0, 1, 2]);
+        tri.add_face(vec![3, 4, 5]);
+        tri.set_color(1, Some(Paint::from([255, 255, 0])));
+        let copy = |def: usize, y: f64, paint: Option<[u8; 3]>| Instance {
+            def,
+            xf: Xform::translation([0.0, y, 0.0]),
+            hidden: false,
+            layer: 0,
+            paint: paint.map(Paint::from),
+            id: 0,
+        };
+        let def = |name: &str, mesh: Mesh, instances: Vec<Instance>| Definition {
+            name: name.into(),
+            component: true,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh, instances },
+        };
+        let mut s = Scene::default();
+        s.defs.push(def("Tile", tri, Vec::new()));
+        s.defs.push(def("Row", Mesh::new(), vec![copy(0, 0.0, None)]));
+        s.root.instances = vec![copy(0, 0.0, Some([255, 0, 0])), copy(1, 5.0, Some([0, 0, 255]))];
+        let dir = std::env::temp_dir().join(format!("daedalus-paint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gltf = dir.join("m.gltf");
+        save_scene_with(&s, &gltf, &SaveOptions::default()).unwrap();
+        let text = std::fs::read_to_string(&gltf).unwrap();
+        assert!(["#ff0000", "#0000ff", "#ffff00"].iter().all(|c| text.contains(&format!("\"name\":\"{c}\""))), "{text}");
+        assert!(!text.contains("\"name\":\"Default\""), "no face is left unpainted: {text}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

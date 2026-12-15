@@ -1565,10 +1565,19 @@ impl Tools {
                 }
             }
             (Tool::PaintBucket, _) => {
-                // a selected face paints the whole selection, as in SketchUp
-                if let Some(face) = c.hit.and_then(|h| h.face) {
-                    let faces = if self.selected.binary_search(&face).is_ok() { self.selected.clone() } else { vec![face] };
-                    model.paint(&faces, self.paint_color).map_err(|e| e.to_string())?;
+                // a click on what is selected paints the whole selection, as in SketchUp: its faces, and its groups and
+                // components, whose paint shows on what has no colour of its own inside them
+                let (face, instance) = (c.hit.and_then(|h| h.face), c.hit.and_then(|h| h.instance));
+                let selected = face.is_some_and(|f| self.selected.binary_search(&f).is_ok())
+                    || instance.is_some_and(|i| self.instances.binary_search(&i).is_ok());
+                let painted = match (face, instance) {
+                    _ if selected => Some((self.selected.clone(), self.instances.clone())),
+                    (Some(f), _) => Some((vec![f], Vec::new())),
+                    (None, Some(i)) => Some((Vec::new(), vec![i])),
+                    (None, None) => None,
+                };
+                if let Some((faces, instances)) = painted {
+                    model.paint_all(&faces, &instances, self.paint_color).map_err(|e| e.to_string())?;
                 }
             }
             (Tool::SandboxScratch, Op::Idle) => {
@@ -2311,7 +2320,10 @@ impl Tools {
             (Tool::Dimensions, Op::Dim { b: None, .. }) => "Click the second point.",
             (Tool::Dimensions, _) => "Move out to place the dimension line and click.",
             (Tool::SectionPlane, _) => "Click a face: what is in front of it is cut away. Type a distance to move the plane in.",
-            (Tool::PaintBucket, _) => "Click a face to paint it (a selected face paints the selection). Alt+click picks up a face's colour.",
+            (Tool::PaintBucket, _) => {
+                "Click a face, group or component to paint it (a click on the selection paints all of it; a group shows its paint \
+                 on faces of no colour). Alt+click picks up a face's colour."
+            }
             (Tool::Offset, _) => "Move in to set the distance and click, or type it.",
             (Tool::Pie, Op::Pie { start: None, .. }) => "Select start of the arc, or type a radius.",
             (Tool::Pie, _) => "Select end of the arc, or type an angle in degrees.",
@@ -2992,6 +3004,42 @@ mod tests {
         assert_eq!(m.mesh().face_count(), 2);
         assert_eq!(edited(&m), Some(([0.0; 3], [12.0, 1.0, 0.0])));
         assert!(!t.has_selection());
+    }
+
+    /// DAE-96: Paint Bucket on a group paints the group, and a click on the selection paints all of it, its faces and its
+    /// groups, in one undo step; the faces inside a group keep their own colour.
+    #[test]
+    fn paint_bucket_paints_a_group_and_a_click_on_the_selection_paints_all_of_it() {
+        let mut m = Model::new();
+        let mut group_at = |x: f64| {
+            let f = m.add_rectangle([x, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+            m.make_group(&[f], &[], false).unwrap()
+        };
+        let (g0, g1) = (group_at(0.0), group_at(2.0));
+        let loose = m.add_rectangle([4.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let (mut t, _) = with(Tool::PaintBucket);
+        let (red, blue) = (Some(daedalus_core::Paint::from([255, 0, 0])), Some(daedalus_core::Paint::from([0, 0, 255])));
+        let on = |face: Option<usize>, instance: Option<usize>| {
+            let mut c = at(0.5, 0.5);
+            c.hit = c.hit.map(|h| Hit { face, instance, ..h });
+            c
+        };
+        t.paint_color = red;
+        t.click(&mut m, &on(None, Some(g0))).unwrap();
+        let paints = |m: &Model| m.instances().iter().map(|i| i.paint).collect::<Vec<_>>();
+        assert_eq!(paints(&m), [red, None]);
+        assert_eq!(m.mesh().to_mesh().color_of(loose), None);
+        // the loose face and the second group selected: a click on the group paints both
+        (t.selected, t.instances) = (vec![loose], vec![g1]);
+        t.paint_color = blue;
+        t.click(&mut m, &on(None, Some(g1))).unwrap();
+        assert_eq!(paints(&m), [red, blue]);
+        assert_eq!(m.mesh().to_mesh().color_of(loose), blue);
+        assert!(m.undo());
+        assert_eq!((paints(&m), m.mesh().to_mesh().color_of(loose)), (vec![red, None], None), "one undo step");
+        // a click on a group outside the selection paints just it
+        t.click(&mut m, &on(None, Some(g0))).unwrap();
+        assert_eq!(paints(&m), [blue, None]);
     }
 
     /// A 2 x 2 x 2 box standing on the ground at the origin, and the cursor on its top face.

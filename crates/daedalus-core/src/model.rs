@@ -381,6 +381,19 @@ fn nothing() -> TopologyError {
     TopologyError::FaceOutOfRange(usize::MAX)
 }
 
+/// Paint Bucket on faces: `faces` of `m` painted `color` (None: the default material).
+fn paint_faces(m: &mut HalfEdgeMesh, faces: &[usize], color: Option<Paint>) -> Result<(), TopologyError> {
+    let mut mesh = m.to_mesh();
+    for &f in faces {
+        if f >= mesh.faces.len() {
+            return Err(TopologyError::FaceOutOfRange(f));
+        }
+        mesh.set_color(f, color);
+    }
+    *m = HalfEdgeMesh::from_mesh(&mesh)?;
+    Ok(())
+}
+
 impl Model {
     pub fn new() -> Self {
         Self::default()
@@ -812,7 +825,7 @@ impl Model {
             for &i in taken.iter().rev() {
                 ctx.instances.remove(i);
             }
-            ctx.instances.push(Instance { def, xf, hidden: false, layer: 0, id: 0 });
+            ctx.instances.push(Instance { def, xf, hidden: false, layer: 0, paint: None, id: 0 });
             let n = ctx.instances.len() - 1;
             *m = HalfEdgeMesh::from_mesh(&rest)?;
             Ok(n)
@@ -844,7 +857,7 @@ impl Model {
             });
             let def = s.defs.len() - 1;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-            ctx.instances.push(Instance { def, xf, hidden: false, layer: 0, id: 0 });
+            ctx.instances.push(Instance { def, xf, hidden: false, layer: 0, paint: None, id: 0 });
             Ok(ctx.instances.len() - 1)
         })
     }
@@ -887,7 +900,7 @@ impl Model {
             });
             let def = s.defs.len() - 1;
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-            ctx.instances.push(Instance { def, xf: back.after(place), hidden: false, layer: 0, id: 0 });
+            ctx.instances.push(Instance { def, xf: back.after(place), hidden: false, layer: 0, paint: None, id: 0 });
             Ok(ctx.instances.len() - 1)
         })
     }
@@ -1036,7 +1049,7 @@ impl Model {
                 });
                 let def = s.defs.len() - 1;
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf, hidden: false, layer: *layer, id: 0 });
+                ctx.instances.push(Instance { def, xf, hidden: false, layer: *layer, paint: None, id: 0 });
                 made.push(ctx.instances.len() - 1);
             }
             s.purge();
@@ -1227,13 +1240,19 @@ impl Model {
     /// Explode: instance `i`'s geometry joins the open context's (welded where it touches, when that stays a valid
     /// surface), and its own instances become the context's. What comes out is the same geometry and the same groups: they
     /// keep their identities (a second copy of a component exploded gets new ones where the first took them) and their
-    /// layers (nothing is made, so nothing goes on the current layer).
+    /// layers (nothing is made, so nothing goes on the current layer). The paint it showed (a Dynamic Component's Material,
+    /// else its own paint) goes to what showed it, as SketchUp's material does: the faces and loose lines with no colour of
+    /// their own, and the groups and components with no paint.
     pub fn explode(&mut self, i: usize) -> Result<(), TopologyError> {
         self.edit_with(true, false, |m, s, open| {
             let w = s.world(open);
             let inst = *s.ctx(open).and_then(|c| c.instances.get(i)).ok_or_else(nothing)?;
             let def = s.defs.get(inst.def).ok_or_else(nothing)?.ctx.clone();
-            let geo = def.mesh.transformed(&w.after(&inst.xf));
+            let shown = dc_view(s, &inst, &owner_values(s, open)).and_then(|v| v.paint).or(inst.paint);
+            let mut geo = def.mesh.transformed(&w.after(&inst.xf));
+            if let Some(p) = shown {
+                geo.paint_unpainted(p);
+            }
             let mut joined = m.to_mesh();
             let tol = joined.tolerance().max(geo.tolerance());
             joined.append_moved(&geo, Some(tol));
@@ -1248,7 +1267,7 @@ impl Model {
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
             ctx.instances.remove(i);
             // a group inside keeps its identity, unless one here has it already (see `Scene::identify`)
-            ctx.instances.extend(def.instances.iter().map(|n| Instance { xf: inst.xf.after(&n.xf), ..*n }));
+            ctx.instances.extend(def.instances.iter().map(|n| Instance { xf: inst.xf.after(&n.xf), paint: n.paint.or(shown), ..*n }));
             s.purge();
             Ok(())
         })
@@ -1288,7 +1307,7 @@ impl Model {
                     s.defs.len() - 1
                 };
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden, layer: inst.layer, id: 0 });
+                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), id: 0, ..inst });
                 made.push(ctx.instances.len() - 1);
             }
             Ok(made)
@@ -1427,7 +1446,7 @@ impl Model {
                     s.defs.len() - 1
                 };
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden, layer: inst.layer, id: 0 });
+                ctx.instances.push(Instance { def, xf: local.after(&inst.xf), id: 0, ..inst });
             }
             Ok(faces.len() + lines.len() + instances.len())
         })
@@ -1573,7 +1592,7 @@ impl Model {
                         s.defs.push(d);
                         s.defs.len() - 1
                     };
-                    let copy = Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden, layer: inst.layer, id: 0 };
+                    let copy = Instance { def, xf: local.after(&inst.xf), id: 0, ..inst };
                     // a copy of a component that cuts an opening cuts its own
                     let mut mesh = m.to_mesh();
                     if let Some(o) = crate::opening::footprint(s, open, &copy, &mesh) {
@@ -1653,6 +1672,12 @@ impl Model {
     /// open group or component on another (see `Scene::layer_around`).
     pub fn open_layer(&self) -> u16 {
         self.scene.layer_around(&self.open)
+    }
+
+    /// The paint the geometry being edited shows where it has no colour of its own: that of the nearest open group or
+    /// component that has one (see `Scene::paint_around`).
+    pub fn open_paint(&self) -> Option<Paint> {
+        self.scene.paint_around(&self.open)
     }
 
     /// The layer what is drawn next goes on: new faces and lines, and groups and components made (Layer0 until another is
@@ -2221,15 +2246,24 @@ impl Model {
 
     /// Paint Bucket: paints `faces` with `color` (None: back to the default material), as one undo step.
     pub fn paint(&mut self, faces: &[usize], color: Option<crate::Paint>) -> Result<(), TopologyError> {
-        self.edit(|m| {
-            let mut mesh = m.to_mesh();
-            for &f in faces {
-                if f >= mesh.faces.len() {
-                    return Err(TopologyError::FaceOutOfRange(f));
-                }
-                mesh.set_color(f, color);
+        self.edit(|m| paint_faces(m, faces, color))
+    }
+
+    /// Paint Bucket on a selection: paints `faces` and the groups and components `instances` of the open context with
+    /// `color` (None: back to the default material), as one undo step. A group or component painted shows its paint on what
+    /// has no colour of its own inside it; what has one keeps it (see [`Instance::paint`]).
+    pub fn paint_all(&mut self, faces: &[usize], instances: &[usize], color: Option<Paint>) -> Result<(), TopologyError> {
+        if instances.is_empty() {
+            return self.paint(faces, color);
+        }
+        self.edit_scene(|m, s, open| {
+            if !faces.is_empty() {
+                paint_faces(m, faces, color)?;
             }
-            *m = HalfEdgeMesh::from_mesh(&mesh)?;
+            let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
+            for &i in instances {
+                ctx.instances.get_mut(i).ok_or_else(nothing)?.paint = color;
+            }
             Ok(())
         })
     }
@@ -5039,7 +5073,7 @@ mod tests {
             ctx: Context { mesh: def, instances: Vec::new() },
         });
         for x in [0.0, 2.0] {
-            s.root.instances.push(Instance { def: 0, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
+            s.root.instances.push(Instance { def: 0, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });
         }
         let m = Model::from_scene(s).unwrap();
         let mesh = &m.definition(0).unwrap().ctx.mesh;
@@ -5079,7 +5113,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: inside, instances: Vec::new() },
         });
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });
         let mut m = Model::from_scene(s).unwrap();
         let d = &m.definition(0).unwrap().ctx.mesh;
         let id = [d.vertex_id(0).min(d.vertex_id(1)), d.vertex_id(0).max(d.vertex_id(1))];
@@ -5181,6 +5215,145 @@ mod tests {
             if !edges.iter().any(|e| e.contains(&v)) {
                 assert_eq!(now.positions[w], mesh.positions[v as usize], "corner {id} stays where it was");
             }
+        }
+    }
+
+    /// DAE-96: the Paint Bucket on a group paints the group, not its faces: what has no colour of its own inside it shows
+    /// the paint, a face painted keeps its own, and a selection of faces and groups is painted as one undo step.
+    #[test]
+    fn painting_a_group_shows_on_its_unpainted_faces_and_undoes_in_one_step() {
+        let (red, blue, green) = (Paint::from([255, 0, 0]), Paint::from([0, 0, 255]), Paint::from([0, 255, 0]));
+        let mut m = Model::new();
+        let faces = box_at(&mut m, 0.0);
+        m.paint(&faces[..1], Some(blue)).unwrap();
+        let g = m.make_group(&faces, &[], true).unwrap();
+        let loose = box_at(&mut m, 5.0);
+        let colours = |m: &Model| {
+            let mut flat = Mesh::new();
+            m.scene.flatten_instance(&m.instances()[g], &Xform::IDENTITY, &mut flat);
+            let mut c: Vec<Option<Paint>> = (0..flat.faces.len()).map(|f| flat.color_of(f)).collect();
+            c.sort_by_key(|p| p.map(|p| p.rgb));
+            c
+        };
+        assert_eq!(colours(&m), [None, None, None, None, None, Some(blue)]);
+        let state = m.state();
+        m.paint_all(&loose[..1], &[g], Some(red)).unwrap();
+        assert_eq!(m.instances()[g].paint, Some(red));
+        assert_eq!(colours(&m), [Some(blue), Some(red), Some(red), Some(red), Some(red), Some(red)], "the blue face keeps its own");
+        assert!(m.definition(m.instances()[g].def).unwrap().ctx.mesh.colors.iter().filter(|c| c.is_some()).count() == 1);
+        assert_eq!(m.mesh().to_mesh().color_of(loose[0]), Some(red), "the face picked with it");
+        assert!(m.undo());
+        assert_eq!((m.state(), m.instances()[g].paint, m.mesh().to_mesh().color_of(loose[0])), (state, None, None), "one step");
+        assert!(m.redo());
+        assert_eq!(m.instances()[g].paint, Some(red));
+        // a copy keeps its paint, and Make Unique keeps it on the copy made unique; painting one copy leaves the other
+        let copy = m.copy_instances(&[g], &Xform::translation([0.0, 5.0, 0.0])).unwrap()[0];
+        assert_eq!(m.instances()[copy].paint, Some(red));
+        m.paint_all(&[], &[copy], Some(green)).unwrap();
+        assert_eq!((m.instances()[g].paint, m.instances()[copy].paint), (Some(red), Some(green)));
+        assert_eq!(m.instances()[g].def, m.instances()[copy].def, "still one component");
+        m.make_unique(copy).unwrap();
+        assert_eq!(m.instances()[copy].paint, Some(green));
+        // the default material takes it off again
+        m.paint_all(&[], &[g], None).unwrap();
+        assert_eq!(colours(&m)[..5], [None; 5]);
+        // a paint that fails part way (a group that is not there) changes nothing, the face and group before it included
+        let before = m.state();
+        assert!(m.paint_all(&loose[..1], &[g, 9], Some(green)).is_err());
+        let after = (m.state(), m.mesh().to_mesh().color_of(loose[0]), m.instances()[g].paint);
+        assert_eq!(after, (before, Some(red), None), "a failed paint changes nothing");
+    }
+
+    /// DAE-96: inside a painted group, what has no colour of its own shows the paint of the nearest group around it that has
+    /// one; a group with paint of its own inside it shows its own. The open group's own faces show its paint too.
+    #[test]
+    fn the_nearest_painted_group_around_paints_what_has_no_colour() {
+        let (red, blue) = (Paint::from([255, 0, 0]), Paint::from([0, 0, 255]));
+        let mut m = Model::new();
+        let a = box_at(&mut m, 0.0);
+        let inner = m.make_group(&a, &[], false).unwrap();
+        let b = box_at(&mut m, 4.0);
+        let outer = m.make_group(&b, &[inner], false).unwrap();
+        m.open(outer).unwrap();
+        m.add_line([4.0, 3.0, 0.0], [6.0, 3.0, 0.0]).unwrap();
+        m.close();
+        m.paint_all(&[], &[outer], Some(red)).unwrap();
+        let flat = m.flatten();
+        assert!((0..flat.faces.len()).all(|f| flat.color_of(f) == Some(red)), "both boxes show the outer group's paint");
+        assert_eq!(flat.edge_color(flat.lines[0][0], flat.lines[0][1]), Some([255, 0, 0]), "and the loose line");
+        m.open(outer).unwrap();
+        assert_eq!(m.open_paint(), Some(red));
+        m.paint_all(&[], &[0], Some(blue)).unwrap();
+        m.close();
+        let flat = m.flatten();
+        let count = |p: Paint| (0..flat.faces.len()).filter(|&f| flat.color_of(f) == Some(p)).count();
+        assert_eq!((count(red), count(blue)), (6, 6), "the inner box shows its own group's paint");
+        assert_eq!(m.open_paint(), None);
+    }
+
+    /// DAE-96: Explode bakes the group's paint into what showed it, as SketchUp does: its faces and loose lines with no colour
+    /// of their own, and the groups in it with no paint; what had its own keeps it.
+    #[test]
+    fn explode_bakes_a_group_s_paint_into_what_showed_it() {
+        let (red, blue, green) = (Paint::from([255, 0, 0]), Paint::from([0, 0, 255]), Paint::from([0, 255, 0]));
+        let mut m = Model::new();
+        let a = box_at(&mut m, 0.0);
+        let plain = m.make_group(&a, &[], false).unwrap();
+        let b = box_at(&mut m, 8.0);
+        let own = m.make_group(&b, &[], false).unwrap();
+        m.paint_all(&[], &[own], Some(green)).unwrap();
+        let c = box_at(&mut m, 4.0);
+        m.paint(&c[..1], Some(blue)).unwrap();
+        let outer = m.make_group(&c, &[plain, own], false).unwrap();
+        m.open(outer).unwrap();
+        m.add_line([4.0, 3.0, 0.0], [6.0, 3.0, 0.0]).unwrap();
+        m.close();
+        m.paint_all(&[], &[outer], Some(red)).unwrap();
+        let before = m.flatten();
+        m.explode(outer).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let mut colours: Vec<Option<Paint>> = (0..mesh.faces.len()).map(|f| mesh.color_of(f)).collect();
+        colours.sort_by_key(|p| p.map(|p| p.rgb));
+        assert_eq!(colours, [Some(blue), Some(red), Some(red), Some(red), Some(red), Some(red)]);
+        assert_eq!(mesh.edge_color(mesh.lines[0][0], mesh.lines[0][1]), Some([255, 0, 0]), "the loose line");
+        assert_eq!(mesh.edge_colors.len(), 1, "only the line: face edges keep the edge colour");
+        let mut paints: Vec<Option<Paint>> = m.instances().iter().map(|i| i.paint).collect();
+        paints.sort_by_key(|p| p.map(|p| p.rgb));
+        assert_eq!(paints, [Some(green), Some(red)], "the group with no paint takes it, the green one keeps its own");
+        let after = m.flatten();
+        let tally = |f: &Mesh| {
+            let mut c: Vec<[u8; 3]> = (0..f.faces.len()).filter_map(|i| f.color_of(i).map(|p| p.rgb)).collect();
+            c.sort_unstable();
+            c
+        };
+        assert_eq!(tally(&after), tally(&before), "it looks as it did");
+    }
+
+    /// DAE-96: Explode bakes what a Dynamic Component showed: its Material, which comes before the copy's own paint, on what
+    /// has no colour of its own and on the groups in it with no paint; with no paint, the Material all the same.
+    #[test]
+    fn explode_bakes_a_dynamic_component_s_material_before_its_paint() {
+        use crate::dynamic::Attribute;
+        let (red, green) = (Paint::from([255, 0, 0]), Paint::from([0, 255, 0]));
+        let mut m = Model::new();
+        let a = box_at(&mut m, 0.0);
+        let inner = m.make_group(&a, &[], false).unwrap();
+        let b = box_at(&mut m, 4.0);
+        let outer = m.make_group(&b, &[inner], true).unwrap();
+        let def = m.instances()[outer].def;
+        m.set_attributes(def, vec![Attribute { name: "Material".into(), formula: "#00ff00".into(), label: None }]).unwrap();
+        let shown = |m: &Model| {
+            let flat = m.flatten();
+            (0..flat.faces.len()).map(|f| flat.color_of(f)).collect::<Vec<_>>()
+        };
+        for paint in [Some(red), None] {
+            m.paint_all(&[], &[outer], paint).unwrap();
+            assert_eq!(shown(&m), [Some(green); 12], "the Material shows, not the paint");
+            m.explode(outer).unwrap();
+            assert_eq!(shown(&m), [Some(green); 12], "and still shows after Explode");
+            let paints: Vec<Option<Paint>> = m.instances().iter().map(|i| i.paint).collect();
+            assert_eq!(paints, [Some(green)], "the group inside takes it too");
+            assert!(m.undo());
         }
     }
 }

@@ -5,9 +5,10 @@
 //! model) and `3D/3dmodel.model`, the model: its objects, each a mesh of vertices and triangles, and the build, which says
 //! where each object is printed. How a model is written:
 //! - each group or component at the top is an object, put on the build by an item with its placement (`transform`); the
-//!   copies of a component share one object. What is nested in a group or component is written into the object of the one
-//!   at the top that holds it. A mirrored copy, and a Dynamic Component (as it is drawn now), get an object of their own,
-//!   already in place;
+//!   copies of a component in one paint share one object, its paint on the faces with none (and on those of what is nested
+//!   in it with no paint of its own). What is nested in a group or component is written into the object of the one at the
+//!   top that holds it. A mirrored copy, and a Dynamic Component (as it is drawn now), get an object of their own, already
+//!   in place;
 //! - the loose faces at the top are one more object, named after the file;
 //! - paint is a colour of the model's `basematerials`: one entry for each colour, after Daedalus's own grey for the faces
 //!   left unpainted; an object takes its first face's colour, and a triangle of another colour names its own;
@@ -21,7 +22,7 @@
 use crate::{IoError, MeshExporter};
 use daedalus_core::scene::{Scene, Xform};
 use daedalus_core::units::Units;
-use daedalus_core::Mesh;
+use daedalus_core::{Mesh, Paint};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -103,7 +104,7 @@ fn plan(scene: &Scene, name: &str) -> (Vec<Object>, Vec<Item>) {
         objects.push(Object { name: name.to_string(), mesh: loose });
         items.push(Item { object: 0, xf: Xform::IDENTITY });
     }
-    let mut shared: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut shared: HashMap<(usize, Option<Paint>), Option<usize>> = HashMap::new();
     for inst in &scene.root.instances {
         let Some(def) = scene.defs.get(inst.def) else { continue };
         if inst.hidden || scene.layer_off(inst.layer) {
@@ -119,9 +120,12 @@ fn plan(scene: &Scene, name: &str) -> (Vec<Object>, Vec<Item>) {
             }
             continue;
         }
-        let object = *shared.entry(inst.def).or_insert_with(|| {
+        let object = *shared.entry((inst.def, inst.paint)).or_insert_with(|| {
             let mut mesh = Mesh::new();
             scene.flatten_contents(inst.def, &mut mesh);
+            if let Some(p) = inst.paint {
+                mesh.paint_unpainted(p);
+            }
             (!mesh.faces.is_empty()).then(|| {
                 objects.push(Object { name: def.name.clone(), mesh });
                 objects.len() - 1
@@ -420,7 +424,7 @@ mod tests {
     }
 
     fn placed(def: usize, xf: Xform) -> Instance {
-        Instance { def, xf, hidden: false, layer: 0, id: 0 }
+        Instance { def, xf, hidden: false, layer: 0, paint: None, id: 0 }
     }
 
     /// A 3 x 3 placement turning a quarter about z, then moving.
@@ -615,6 +619,28 @@ mod tests {
         let back = printed(&model);
         let v = daedalus_core::inspect::signed_volume(&back) * 1e-9;
         assert!((v - 2.0 * 0.03 * 0.01 * 0.002).abs() < 1e-15, "both wings face out: {v}");
+    }
+
+    /// DAE-96: copies of a component in one paint share an object with that paint on its faces with none; one in another
+    /// paint, or none, has its own.
+    #[test]
+    fn copies_in_one_paint_share_an_object_in_it() {
+        let mut peg = cuboid([0.0; 3], [0.002, 0.003, 0.02]);
+        peg.set_color(0, Some(Paint::from([255, 0, 0])));
+        let mut s = Scene::default();
+        s.defs.push(definition("Peg", peg));
+        let blue = Paint::from([0, 0, 255]);
+        let at = |x: f64, paint: Option<Paint>| Instance { paint, ..placed(0, Xform::translation([x, 0.0, 0.0])) };
+        s.root.instances = vec![at(0.0, None), at(0.01, Some(blue)), at(0.02, Some(blue))];
+        let (objects, items) = plan(&s, "Model");
+        assert_eq!(objects.len(), 2);
+        assert_eq!(items.iter().map(|i| i.object).collect::<Vec<_>>(), [0, 1, 1]);
+        let colours = |o: &Object| (0..o.mesh.faces.len()).map(|f| o.mesh.color_of(f).map(|p| p.rgb)).collect::<Vec<_>>();
+        assert_eq!(colours(&objects[0]), [Some([255, 0, 0]), None, None, None, None, None]);
+        assert_eq!(
+            colours(&objects[1]),
+            [Some([255, 0, 0]), Some([0, 0, 255]), Some([0, 0, 255]), Some([0, 0, 255]), Some([0, 0, 255]), Some([0, 0, 255])]
+        );
     }
 
     #[test]
