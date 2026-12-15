@@ -2,6 +2,7 @@
 
 mod bvh;
 mod collapse;
+pub mod constraint;
 pub mod csg;
 pub mod curve;
 pub mod dynamic;
