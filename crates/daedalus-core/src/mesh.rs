@@ -47,7 +47,7 @@ pub struct Mesh {
     /// Paint Bucket colours, one per face (None: the default material). May be shorter than `faces`: the rest are unpainted.
     pub colors: Vec<Option<Paint>>,
     /// Hide: the faces that are hidden, one flag per face. May be shorter than `faces`: the rest are shown. A hidden face is not
-    /// drawn, picked, exported or counted by the solid tools (see [`Mesh::without_hidden`]).
+    /// drawn, picked or exported (see [`Mesh::without_hidden`]); the Solid Tools still count it as part of a solid it closes.
     pub hidden: Vec<bool>,
     /// Hide: the edges (face edges and loose lines) that are hidden, as vertex pairs. Only edges that are still there count.
     pub hidden_edges: Vec<[u32; 2]>,
@@ -117,8 +117,8 @@ impl Mesh {
         self.colors[f] = c;
     }
 
-    /// Whether face `f` is not shown: hidden (Hide), or on a layer that is switched off. Not drawn, picked, snapped to,
-    /// exported or counted by the solid tools.
+    /// Whether face `f` is not shown: hidden (Hide), or on a layer that is switched off. Not drawn, picked, snapped to or
+    /// exported; the Solid Tools still count it as part of a solid it closes.
     pub fn is_hidden(&self, f: usize) -> bool {
         self.hide_flag(f) || self.face_off(f)
     }
@@ -259,6 +259,37 @@ impl Mesh {
         m.hidden_edges.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
         let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
         m.edge_layers.retain(|&([a, b], _)| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
+        m.compact();
+        m
+    }
+
+    /// Only what Hide hid here, as geometry to draw (View > Hidden Geometry shows it faded where [`Mesh::without_hidden`]
+    /// left it out): the hidden faces, and the hidden edges and loose lines as lines, with nothing hidden in it any more. An
+    /// edge of a hidden face that a shown face has too is left to that face (not drawn twice). What is on a layer that is off
+    /// stays out.
+    pub fn hidden_only(&self) -> Mesh {
+        if !self.has_hide_flags() {
+            return Mesh::new();
+        }
+        let mut m = Mesh { positions: self.positions.clone(), ..Mesh::default() };
+        for f in (0..self.faces.len()).filter(|&f| self.hide_flag(f) && !self.face_off(f)) {
+            m.faces.push(self.faces[f].clone());
+            let n = m.faces.len() - 1;
+            m.set_color(n, self.color_of(f));
+            m.set_holes(n, self.holes_of(f).to_vec());
+        }
+        let pair = |[a, b]: [u32; 2]| (a.min(b), a.max(b));
+        let there: std::collections::HashSet<(u32, u32)> = self.all_edges().into_iter().collect();
+        m.lines = self.hidden_edges.iter().copied().filter(|&e| there.contains(&pair(e)) && !self.edge_off(e[0], e[1])).collect();
+        // the edges drawn already: a shown face's, and the seams, which are never drawn
+        let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&e| pair(e)).collect();
+        let shown: std::collections::HashSet<(u32, u32)> = self
+            .face_edges()
+            .filter(|&(f, _, _)| !self.is_hidden(f))
+            .map(|(_, a, b)| pair([a, b]))
+            .chain(self.seams.iter().map(|&e| pair(e)))
+            .collect();
+        m.seams = m.edges().into_iter().filter(|e| shown.contains(e) && !lines.contains(e)).map(|(a, b)| [a, b]).collect();
         m.compact();
         m
     }
@@ -504,7 +535,7 @@ impl Mesh {
     }
 
     /// Like [`Mesh::append`], but a vertex of `other` within `tol` of one already here becomes that vertex, so the two
-    /// share their touching corners and edges.
+    /// share their touching corners and edges. A line of `other` that lands on an edge already here is not added again.
     pub fn append_welded(&mut self, other: &Mesh, tol: f64) {
         let key = |p: [f64; 3]| p.map(|c| (c / tol).round() as i64);
         let mut at: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
@@ -525,10 +556,24 @@ impl Mesh {
             .collect();
         let faces_before = self.faces.len();
         self.faces.extend(other.faces.iter().map(|f| f.iter().map(|&v| map[v as usize]).collect()));
-        self.lines.extend(other.lines.iter().map(|l| l.map(|v| map[v as usize])));
+        // a line welded onto an edge already here (a line, or a face's edge) or onto one point is left out, with its Hide
+        // flag and layer: the edge here keeps its own
+        let pair = |[a, b]: [u32; 2]| (a.min(b), a.max(b));
+        let mut there: std::collections::HashSet<(u32, u32)> =
+            if other.lines.is_empty() { Default::default() } else { self.all_edges().into_iter().collect() };
+        let mut dropped = std::collections::HashSet::new();
+        for l in &other.lines {
+            let l = l.map(|v| map[v as usize]);
+            if l[0] != l[1] && there.insert(pair(l)) {
+                self.lines.push(l);
+            } else {
+                dropped.insert(pair(l));
+            }
+        }
+        let kept = |l: &[u32; 2]| !dropped.contains(&pair(*l));
         self.seams.extend(other.seams.iter().map(|l| l.map(|v| map[v as usize])));
-        self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| map[v as usize])));
-        self.edge_layers.extend(other.edge_layers.iter().map(|&(l, n)| (l.map(|v| map[v as usize]), n)));
+        self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| map[v as usize])).filter(kept));
+        self.edge_layers.extend(other.edge_layers.iter().map(|&(l, n)| (l.map(|v| map[v as usize]), n)).filter(|(l, _)| kept(l)));
         for (i, &l) in other.face_layers.iter().enumerate() {
             self.set_layer(faces_before + i, l);
         }
@@ -861,6 +906,79 @@ mod tests {
     }
 
     #[test]
+    fn a_welded_line_that_lands_on_an_edge_already_there_is_not_added_twice() {
+        // a square with a loose line beside it, hidden and on layer 2
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 3.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2, 3]);
+        m.lines.push([3, 4]);
+        m.set_edge_hidden(3, 4, true);
+        m.set_edge_layer(3, 4, 2);
+        // lines landing on that line (the other way round), on the square's edge and on one point; and one that is new,
+        // shown and on layer 1
+        let mut other = Mesh::new();
+        for p in [[0.0, 3.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1e-9], [5.0, 5.0, 0.0]] {
+            other.add_vertex(p);
+        }
+        other.lines = vec![[0, 1], [2, 3], [3, 4], [3, 5], [1, 0]];
+        other.set_edge_layer(0, 1, 1);
+        other.set_edge_layer(3, 5, 1);
+        m.append_welded(&other, 1e-6);
+        assert_eq!(m.lines.len(), 2, "{:?}", m.lines);
+        assert_eq!(m.lines[1], [2, 5], "only the new line");
+        assert!(m.edge_hide_flag(3, 4) && m.edge_layer(3, 4) == 2, "the line there keeps its own Hide flag and layer");
+        assert_eq!(m.edge_layer(2, 5), 1);
+        assert!(!m.edge_hide_flag(2, 5));
+    }
+
+    #[test]
+    fn hidden_only_is_what_without_hidden_leaves_out_ready_to_draw() {
+        // three squares in a row and a loose line: the middle square hidden, the right one on a layer that is off, the line
+        // and the left square's far edge hidden
+        let mut m = Mesh::new();
+        for i in 0..4 {
+            m.add_vertex([i as f64, 0.0, 0.0]);
+            m.add_vertex([i as f64, 1.0, 0.0]);
+        }
+        for i in 0..3u32 {
+            m.add_face(vec![2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1]);
+        }
+        let far = m.add_vertex([0.0, 5.0, 0.0]);
+        m.lines.push([1, far]);
+        m.set_hidden(1, true);
+        m.set_layer(2, 1);
+        m.layers_off = vec![1];
+        m.set_edge_hidden(0, 1, true);
+        m.set_edge_hidden(1, far, true);
+        let h = m.hidden_only();
+        assert_eq!(h.faces.len(), 1, "the middle square; the one on a layer that is off stays out");
+        assert!(h.faces[0].iter().all(|&v| (1.0..=2.0).contains(&h.positions[v as usize][0])));
+        assert!(!h.has_hidden(), "nothing in it is hidden any more");
+        assert_eq!(h.face_triangles()[0].len(), 2);
+        // drawn: the hidden edge and line, and the middle square's outline where no shown face draws it (its top, its bottom,
+        // and its right side, beside the square that is off); not its left side, which the shown left square draws
+        let ends = |e: (u32, u32)| [h.positions[e.0 as usize], h.positions[e.1 as usize]];
+        let mut drawn: Vec<[[f64; 3]; 2]> = h.visible_edges().into_iter().map(ends).collect();
+        drawn.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            drawn,
+            vec![
+                [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                [[0.0, 1.0, 0.0], [0.0, 5.0, 0.0]],
+                [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                [[1.0, 1.0, 0.0], [2.0, 1.0, 0.0]],
+                [[2.0, 0.0, 0.0], [2.0, 1.0, 0.0]],
+            ]
+        );
+        // nothing hidden, nothing to draw
+        let mut plain = m.clone();
+        plain.show_all();
+        assert!(plain.hidden_only().faces.is_empty() && plain.hidden_only().positions.is_empty());
+    }
+
+    #[test]
     fn visible_edges_are_all_edges_less_the_seams() {
         // a strip of quads, every other inner edge a seam (some given twice, some the wrong way round), and loose lines (one
         // along a face edge)
@@ -1026,5 +1144,283 @@ mod tests {
         }
         holes.sort();
         assert_eq!(holes, [vec![4, 5, 6, 7], vec![4, 8, 9, 10]], "two holes, not one figure of eight");
+    }
+
+    /// A face laid in space from corners in a plane: its outline (counter-clockwise) and holes (clockwise), every loop
+    /// starting `start` corners on and turned round if `over` (the face turned over), each corner put where `place` puts it. A
+    /// corner at the same place as one before it is that vertex (holes touching there share it). Also returns each vertex's
+    /// corner in the plane.
+    fn laid_face(
+        outline: &[[f64; 2]],
+        holes: &[&[[f64; 2]]],
+        start: usize,
+        over: bool,
+        place: fn([f64; 2]) -> [f64; 3],
+    ) -> (Mesh, Vec<[f64; 2]>) {
+        let mut m = Mesh::new();
+        let mut flat: Vec<[f64; 2]> = Vec::new();
+        let mut ring = |corners: &[[f64; 2]]| -> Vec<u32> {
+            let mut r: Vec<u32> = corners
+                .iter()
+                .map(|&c| match flat.iter().position(|&q| q == c) {
+                    Some(v) => v as u32,
+                    None => {
+                        flat.push(c);
+                        m.add_vertex(place(c))
+                    }
+                })
+                .collect();
+            let n = r.len();
+            r.rotate_left(start % n);
+            if over {
+                r.reverse();
+            }
+            r
+        };
+        let outer = ring(outline);
+        let holes: Vec<Vec<u32>> = holes.iter().map(|h| ring(h)).collect();
+        m.add_face(outer);
+        m.set_holes(0, holes);
+        (m, flat)
+    }
+
+    /// Where [`laid_face`] puts a corner: on the ground, upright (in XZ) and sloping (z = x), all exactly.
+    const PLACES: [fn([f64; 2]) -> [f64; 3]; 3] = [|[x, y]| [x, y, 0.0], |[x, y]| [x, 0.0, y], |[x, y]| [x, y, x]];
+
+    /// Whether two loops are the same corners in the same order, from wherever each starts.
+    fn same_loop(a: &[u32], b: &[u32]) -> bool {
+        a.len() == b.len() && (a.is_empty() || (0..b.len()).any(|k| (0..a.len()).all(|i| a[i] == b[(k + i) % b.len()])))
+    }
+
+    /// Splits face 0 of `face` (a [`laid_face`], `flat` its corners in the plane, `how` how it lies) into triangles and checks
+    /// they cover it exactly: every one runs the outline's way round, together they have the face's area, each edge of the
+    /// outline and the holes is a side of one triangle running the same way (so every corner is used), and every other side
+    /// is shared by two triangles running opposite ways (no gap, no overlap). Then the triangles are joined again across those
+    /// shared sides, as a DXF of them is read, and must give the face back: one face with the same outline and holes.
+    fn split_and_join_back(face: &Mesh, flat: &[[f64; 2]], how: &str) {
+        let pt = |v: u32| flat[v as usize];
+        let area = |r: &[u32]| {
+            (0..r.len())
+                .map(|i| {
+                    let (a, b) = (pt(r[i]), pt(r[(i + 1) % r.len()]));
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f64>()
+                / 2.0
+        };
+        let tris = face.triangulate_face(0);
+        // which way round, worked out exactly (a sliver's rounded area can come out with either sign)
+        let way = area(&face.faces[0]).signum();
+        assert!(
+            tris.iter().all(|t| crate::triangulate::cross_2d(pt(t[0]), pt(t[1]), pt(t[2])) * way > 0.0),
+            "{how}: every triangle runs the outline's way round: {tris:?}"
+        );
+        let want: f64 = face.loops(0).map(|r| area(r)).sum();
+        let got: f64 = tris.iter().map(|t| area(t)).sum();
+        assert!((got - want).abs() < 1e-12 * want.abs(), "{how}: the triangles have {got}, the face {want}");
+        let mut sides: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+        for t in &tris {
+            for i in 0..3 {
+                *sides.entry((t[i], t[(i + 1) % 3])).or_default() += 1;
+            }
+        }
+        let border: std::collections::HashSet<(u32, u32)> = face.face_edges().map(|(_, a, b)| (a, b)).collect();
+        for &(a, b) in &border {
+            assert_eq!(sides.get(&(a, b)), Some(&1), "{how}: the edge {a}-{b} is a side of one triangle");
+            assert_eq!(sides.get(&(b, a)), None, "{how}: no triangle runs the edge {a}-{b} backwards");
+        }
+        for (&(a, b), &n) in &sides {
+            if !border.contains(&(a, b)) {
+                assert_eq!(
+                    (n, sides.get(&(b, a))),
+                    (1, Some(&1)),
+                    "{how}: the side {a}-{b} is shared by two triangles running opposite ways"
+                );
+            }
+        }
+        let mut m = Mesh { positions: face.positions.clone(), ..Mesh::default() };
+        for t in &tris {
+            m.add_face(t.to_vec());
+        }
+        m.seams = sides.keys().filter(|&&(a, b)| a < b && sides.contains_key(&(b, a))).map(|&(a, b)| [a, b]).collect();
+        assert_eq!(m.join_seamed_faces(), 1, "{how}");
+        assert_eq!(m.faces.len(), 1, "{how}: one face again");
+        assert!(same_loop(&m.faces[0], &face.faces[0]), "{how}: the outline {:?} came back as {:?}", face.faces[0], m.faces[0]);
+        assert_eq!(m.holes_of(0).len(), face.holes_of(0).len(), "{how}");
+        for h in face.holes_of(0) {
+            assert!(m.holes_of(0).iter().any(|g| same_loop(g, h)), "{how}: the hole {h:?} came back: {:?}", m.holes_of(0));
+        }
+    }
+
+    /// [`split_and_join_back`] for a face (outline counter-clockwise, holes clockwise) laid every way: its loops starting
+    /// from each corner, turned over and not, on each of [`PLACES`]. Which corner a hole is bridged from, and which way the
+    /// bridge runs, depends on all three.
+    fn splits_and_joins_back(outline: &[[f64; 2]], holes: &[&[[f64; 2]]]) {
+        let most = holes.iter().map(|h| h.len()).fold(outline.len(), usize::max);
+        for start in 0..most {
+            for over in [false, true] {
+                for (k, &place) in PLACES.iter().enumerate() {
+                    let (face, flat) = laid_face(outline, holes, start, over, place);
+                    split_and_join_back(&face, &flat, &format!("from corner {start}, turned over {over}, place {k}"));
+                }
+            }
+        }
+    }
+
+    /// A clockwise rectangle (a window) from its lower left to its upper right corner.
+    fn window(x0: f64, y0: f64, x1: f64, y1: f64) -> [[f64; 2]; 4] {
+        [[x0, y0], [x0, y1], [x1, y1], [x1, y0]]
+    }
+
+    /// Every side of a loop cut in two along its line.
+    fn halved(r: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        r.iter().zip(r.iter().cycle().skip(1)).flat_map(|(&a, &b)| [a, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]]).collect()
+    }
+
+    const SQUARE: [[f64; 2]; 4] = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+
+    #[test]
+    fn holes_a_hair_apart_split_into_triangles_that_join_back_into_the_face() {
+        // two windows in a 10 x 10 wall, a thousandth apart (a ten-thousandth of the wall), level with each other: the ray
+        // the left one is bridged along meets the right one exactly at its corner
+        splits_and_joins_back(&SQUARE, &[&[[2.0, 3.0], [2.0, 7.0], [4.999, 7.0], [4.999, 3.0]], &window(5.0, 3.0, 8.0, 7.0)]);
+        // two letters on one line a hair apart, an L and a U, in a plate
+        splits_and_joins_back(
+            &[[0.0, 0.0], [12.0, 0.0], [12.0, 8.0], [0.0, 8.0]],
+            &[
+                &[[1.0, 2.0], [1.0, 6.0], [2.0, 6.0], [2.0, 3.0], [5.0, 3.0], [5.0, 2.0]],
+                &[[5.0001, 2.0], [5.0001, 6.0], [6.0, 6.0], [6.0, 3.0], [8.0, 3.0], [8.0, 6.0], [9.0, 6.0], [9.0, 2.0]],
+            ],
+        );
+    }
+
+    #[test]
+    fn holes_touching_at_a_corner_split_into_triangles_that_join_back_into_the_face() {
+        // a diamond window touching a square one at its corner, the square's lower edge running on from that corner
+        splits_and_joins_back(&SQUARE, &[&[[5.0, 5.0], [3.0, 3.0], [1.0, 5.0], [3.0, 7.0]], &window(5.0, 5.0, 8.0, 8.0)]);
+        // two diamonds tip to tip
+        splits_and_joins_back(
+            &SQUARE,
+            &[&[[5.0, 5.0], [3.0, 3.0], [1.0, 5.0], [3.0, 7.0]], &[[5.0, 5.0], [7.0, 7.0], [9.0, 5.0], [7.0, 3.0]]],
+        );
+        // two square windows corner to corner, one way and the other
+        splits_and_joins_back(&SQUARE, &[&window(3.0, 3.0, 5.0, 5.0), &window(5.0, 5.0, 7.0, 7.0)]);
+        splits_and_joins_back(&SQUARE, &[&window(3.0, 5.0, 5.0, 7.0), &window(5.0, 3.0, 7.0, 5.0)]);
+        // three triangles meeting at one point, and three squares in a row corner to corner
+        splits_and_joins_back(
+            &SQUARE,
+            &[&[[5.0, 5.0], [8.0, 8.0], [8.0, 6.0]], &[[5.0, 5.0], [2.0, 7.0], [3.0, 8.0]], &[[5.0, 5.0], [6.0, 2.0], [4.0, 2.0]]],
+        );
+        splits_and_joins_back(&SQUARE, &[&window(1.0, 1.0, 3.0, 3.0), &window(3.0, 3.0, 5.0, 5.0), &window(5.0, 5.0, 7.0, 7.0)]);
+    }
+
+    #[test]
+    fn a_hole_touching_the_outline_at_a_corner_splits_into_triangles_that_join_back_into_the_face() {
+        // a window in a corner of the wall, at a corner in the middle of its side, and in a corner touching another window
+        splits_and_joins_back(&SQUARE, &[&[[0.0, 0.0], [1.0, 3.0], [3.0, 1.0]]]);
+        splits_and_joins_back(&halved(&SQUARE), &[&[[5.0, 0.0], [4.0, 3.0], [6.0, 3.0]]]);
+        splits_and_joins_back(&SQUARE, &[&[[0.0, 0.0], [1.0, 3.0], [3.0, 3.0], [3.0, 1.0]], &window(3.0, 3.0, 5.0, 5.0)]);
+    }
+
+    #[test]
+    fn corners_in_a_straight_line_are_kept_when_a_face_is_split_and_joined_back() {
+        // a corner in the middle of the bottom edge
+        splits_and_joins_back(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]], &[]);
+        // a wall with two windows, every side of the wall and the windows cut in two along its line
+        splits_and_joins_back(
+            &[[0.0, 0.0], [5.0, 0.0], [10.0, 0.0], [10.0, 2.0], [10.0, 4.0], [5.0, 4.0], [0.0, 4.0], [0.0, 2.0]],
+            &[&halved(&window(1.0, 1.0, 3.0, 3.0)), &halved(&window(6.0, 1.0, 8.0, 3.0))],
+        );
+        // and with the windows touching at a corner: a corner in the middle of each side of the wall, or every side of the
+        // wall and the windows cut in two
+        splits_and_joins_back(&halved(&SQUARE), &[&[[5.75, 1.25], [3.0, 1.25], [3.0, 4.0], [5.75, 4.0]], &window(5.75, 4.0, 6.75, 6.75)]);
+        splits_and_joins_back(&halved(&SQUARE), &[&halved(&window(3.0, 3.0, 5.0, 5.0)), &halved(&window(5.0, 5.0, 7.0, 7.0))]);
+    }
+
+    #[test]
+    fn holes_round_a_shared_corner_split_and_join_back_however_they_lie() {
+        // fans of windows round one corner (each the corner and points round it, a gap between fans): inside the wall, at a
+        // corner of it or at a corner in the middle of its side; some with every side cut in two, beside windows on their own.
+        // Corners on a 1/256 grid, so areas add up exactly.
+        let mut seed = 0x0DAE_0085_u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let grid = |v: f64| (v * 256.0).round() / 256.0;
+        let wall = [[0.0, 0.0], [64.0, 0.0], [64.0, 64.0], [0.0, 64.0]];
+        let tau = std::f64::consts::TAU;
+        for case in 0..400 {
+            let (outline, v, from, to) = match case % 3 {
+                0 => (wall.to_vec(), [16.0 + below(32 * 256) as f64 / 256.0, 10.0 + below(20 * 256) as f64 / 256.0], 0.0, tau),
+                1 => (wall.to_vec(), [0.0, 0.0], 0.0, tau / 4.0),
+                _ => (halved(&wall), [32.0, 0.0], 0.0, tau / 2.0),
+            };
+            let fans = 1 + below(4) as usize;
+            let mut cuts: Vec<f64> = (0..=fans).map(|_| from + (to - from) * below(1 << 20) as f64 / (1 << 20) as f64).collect();
+            cuts.sort_by(f64::total_cmp);
+            if to - from == tau {
+                cuts[fans] = cuts[0] + tau;
+            } else {
+                (cuts[0], cuts[fans]) = (from, to);
+            }
+            let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+            for i in 0..fans {
+                let gap = (cuts[i + 1] - cuts[i]) * 0.1;
+                let (a0, a1) = (cuts[i] + gap, cuts[i + 1] - gap);
+                // points well under half a turn apart, or the fan is not the shape meant
+                let n = (2 + below(5) as usize).max(((a1 - a0) / 2.5).ceil() as usize + 1);
+                let mut fan: Vec<[f64; 2]> = (0..n)
+                    .map(|j| {
+                        let (a, r) = (a0 + (a1 - a0) * j as f64 / (n - 1) as f64, 1.5 + below(4 * 256) as f64 / 256.0);
+                        [grid(v[0] + r * a.cos()), grid(v[1] + r * a.sin())]
+                    })
+                    .collect();
+                fan.dedup();
+                fan.push(v);
+                fan.reverse();
+                let area: f64 =
+                    (0..fan.len()).map(|k| fan[k][0] * fan[(k + 1) % fan.len()][1] - fan[(k + 1) % fan.len()][0] * fan[k][1]).sum();
+                if fan.len() < 3 || area > -1e-3 {
+                    continue;
+                }
+                if below(3) == 0 {
+                    fan = halved(&fan);
+                }
+                let turn = below(fan.len() as u64) as usize;
+                fan.rotate_left(turn);
+                holes.push(fan);
+            }
+            for slot in 0..4 {
+                if below(2) == 0 {
+                    let (x, y) = (4.0 + 14.0 * slot as f64, 44.0);
+                    holes.push(window(x, y, x + 1.0 + below(3) as f64, y + 1.0 + below(3) as f64).to_vec());
+                }
+            }
+            let (start, over, k) = (below(8) as usize, below(2) == 0, below(3) as usize);
+            let (face, flat) = laid_face(&outline, &holes.iter().map(Vec::as_slice).collect::<Vec<_>>(), start, over, PLACES[k]);
+            split_and_join_back(&face, &flat, &format!("case {case}: from corner {start}, turned over {over}, place {k}"));
+        }
+    }
+
+    #[test]
+    fn holes_a_unit_of_rounding_apart_are_bridged_clear_of_each_other() {
+        // a triangle window whose corner lies the smallest step right of a diamond's tip and a hair below its level: the ray
+        // the diamond is bridged along meets two of the triangle's edges at what rounds to one point, and the first one
+        // found (the shallow one) would give a bridge running through the triangle window
+        splits_and_joins_back(
+            &[[0.0, -2.0], [6.0, -2.0], [6.0, 2.0], [0.0, 2.0]],
+            &[&[[3.0, 0.0], [2.0, -0.5], [1.0, 0.0], [2.0, 0.5]], &[[3.0000000000000004, -1e-20], [3.2, 1.5], [5.0, 0.25]]],
+        );
+    }
+
+    #[test]
+    fn a_hole_with_corners_in_line_with_a_corner_of_the_outline_splits_exactly() {
+        // an L-shaped window whose arms end in corners on one line with the wall's top left corner, at a scale where rounding
+        // blurs which side of that line each corner lies on
+        let k = 37.3;
+        let at = |p: &[[f64; 2]]| p.iter().map(|&[x, y]| [x * k, y * k]).collect::<Vec<_>>();
+        let window = at(&[[2.0, 4.0], [4.0, 4.0], [4.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 3.0]]);
+        splits_and_joins_back(&at(&[[-2.0, -3.0], [11.0, -3.0], [11.0, 7.0], [-2.0, 7.0]]), &[&window]);
     }
 }

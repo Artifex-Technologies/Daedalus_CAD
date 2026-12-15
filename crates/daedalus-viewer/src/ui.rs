@@ -11,6 +11,9 @@ use crate::render::{FaceStyle, Style};
 use crate::tools::{Snap, Tool, AXIS_COLORS};
 use egui::{Align, Color32, Layout, Pos2, RichText, Stroke};
 
+/// Hide's shortcut (SketchUp gives Hide none; H alone is Pan).
+pub const HIDE_SHORTCUT: &str = "Shift+H";
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiAction {
     Tool(Tool),
@@ -409,7 +412,7 @@ pub fn context_menu(ctx: &egui::Context, at: Pos2, v: &UiView, fresh: bool) -> (
                     item(ui, v.editable, "Make Sheet Metal Part…", "", UiAction::SheetMetal);
                 }
                 item(ui, v.editable && v.has_selection, "Erase", "Delete", UiAction::Erase);
-                item(ui, v.editable && v.has_selection, "Hide", "", UiAction::Hide);
+                item(ui, v.editable && v.has_selection, "Hide", HIDE_SHORTCUT, UiAction::Hide);
                 if v.selection_hidden {
                     item(ui, v.editable, "Unhide", "", UiAction::UnhideSelected);
                 }
@@ -848,7 +851,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.add_enabled(v.editable && v.has_selection, egui::Button::new("Hide")).clicked() {
+                if ui.add_enabled(v.editable && v.has_selection, egui::Button::new("Hide").shortcut_text(HIDE_SHORTCUT)).clicked() {
                     actions.push(UiAction::Hide);
                     ui.close_menu();
                 }
@@ -1068,7 +1071,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
             ui.menu_button("Tools", |ui| {
                 tool_items(ui, v, &[Tool::Select, Tool::Eraser], &mut actions);
                 ui.separator();
-                tool_items(ui, v, &[Tool::Move, Tool::Rotate, Tool::Scale, Tool::PushPull, Tool::Offset, Tool::FollowMe, Tool::Chamfer, Tool::Fillet, Tool::Trim, Tool::Extend], &mut actions);
+                tool_items(ui, v, &[Tool::Move, Tool::Rotate, Tool::Scale, Tool::Mirror, Tool::PushPull, Tool::Offset, Tool::FollowMe, Tool::Chamfer, Tool::Fillet, Tool::Trim, Tool::Extend], &mut actions);
                 ui.separator();
                 tool_items(ui, v, &[Tool::TapeMeasure, Tool::Protractor, Tool::Dimensions, Tool::Text, Tool::Axes, Tool::Text3D], &mut actions);
                 ui.menu_button("Sandbox", |ui| {
@@ -1444,6 +1447,8 @@ fn toolbar_groups() -> [Vec<Slot>; 4] {
             t(Tool::FollowMe),
             t(Tool::Scale),
             t(Tool::Offset),
+            t(Tool::Mirror),
+            Act(Icon::Hide, UiAction::Hide),
             t(Tool::Chamfer),
             t(Tool::Fillet),
             t(Tool::Trim),
@@ -1524,7 +1529,7 @@ fn toolbar_slot(ui: &mut egui::Ui, v: &UiView, slot: Slot, actions: &mut Vec<UiA
             };
             let enabled = match action {
                 UiAction::Previous => v.can_go_back,
-                UiAction::MakeComponent => v.editable && v.has_selection,
+                UiAction::MakeComponent | UiAction::Hide => v.editable && v.has_selection,
                 _ => true,
             };
             if icon_button(ui, icon, selected, enabled) {
@@ -1546,6 +1551,27 @@ fn tool_items(ui: &mut egui::Ui, v: &UiView, tools: &[Tool], actions: &mut Vec<U
         if ui.add_enabled(v.editable || !tool.edits(), button).clicked() {
             actions.push(UiAction::Tool(tool));
             ui.close_menu();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_and_hide_have_a_toolbar_icon() {
+        let slots: Vec<Slot> = toolbar_groups().into_iter().flatten().collect();
+        for t in Tool::ALL {
+            assert!(slots.iter().any(|s| matches!(s, Slot::Tool(x) if *x == t)), "{} has no place in the toolbar", t.label());
+        }
+        assert!(slots.iter().any(|s| matches!(s, Slot::Act(Icon::Hide, UiAction::Hide))));
+        assert_eq!(icons::name(Icon::Hide), "Hide (Shift+H)");
+        assert_eq!(icons::name(Icon::Tool(Tool::Mirror)), "Mirror");
+        // each draws something
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(32.0, 32.0));
+        for icon in [Icon::Hide, Icon::Tool(Tool::Mirror)] {
+            assert!(icons::shapes(rect, icon, false, Color32::BLACK).len() >= 3, "{}", icons::name(icon));
         }
     }
 }

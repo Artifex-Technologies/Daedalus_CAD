@@ -6,7 +6,8 @@
 //! - a new model asks where, STEP chosen to start with (`.ddls` keeps everything);
 //! - a model opened from a format Daedalus does not write (SketchUp's `.skp`, a `.dskp`) asks too, starting beside it with its
 //!   name and `.step`: the file it came from is never written over. Once saved, Save goes to the file chosen;
-//! - so does a file Daedalus read only in part (a STEP file with curved faces), so what it did not read stays in that file.
+//! - so does a file Daedalus read only in part (a STEP file with curved faces, a DAE file with skins, animation or textures),
+//!   so what it did not read stays in that file.
 //!
 //! After a save to a format that cannot hold everything, the person is told what was left out ([`left_out`], and the lists
 //! [`crate::step::write`] and [`crate::dxf::write_scene`] make as they write).
