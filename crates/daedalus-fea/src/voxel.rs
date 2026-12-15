@@ -68,6 +68,46 @@ impl Grid {
         crate::hex8::CORNERS.map(|d| self.node(i + d[0], j + d[1], k + d[2]))
     }
 
+    /// The solid cubes around grid node `n`, with the node's corner number (hex8 order) in each.
+    pub fn cubes_around(&self, n: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let [i, j, k] = self.node_ijk(n);
+        crate::hex8::CORNERS.iter().enumerate().filter_map(move |(l, c)| {
+            // the node is corner l of the cube whose low corner is node - c
+            let (ci, cj, ck) = (i as isize - c[0] as isize, j as isize - c[1] as isize, k as isize - c[2] as isize);
+            self.solid_at(ci, cj, ck).then(|| (self.cube(ci as usize, cj as usize, ck as usize), l))
+        })
+    }
+
+    /// The pieces of the part (solid cubes joined face to face): each cube's piece number (`u32::MAX` for an empty cube) and
+    /// the number of pieces.
+    pub fn pieces(&self) -> (Vec<u32>, usize) {
+        let mut piece = vec![u32::MAX; self.solid.len()];
+        let mut count = 0;
+        let mut stack = Vec::new();
+        for start in 0..self.solid.len() {
+            if !self.solid[start] || piece[start] != u32::MAX {
+                continue;
+            }
+            piece[start] = count as u32;
+            stack.push(start);
+            while let Some(c) = stack.pop() {
+                let [i, j, k] = self.cube_ijk(c);
+                for d in [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]] {
+                    let (a, b, e) = (i as isize + d[0], j as isize + d[1], k as isize + d[2]);
+                    if self.solid_at(a, b, e) {
+                        let m = self.cube(a as usize, b as usize, e as usize);
+                        if piece[m] == u32::MAX {
+                            piece[m] = count as u32;
+                            stack.push(m);
+                        }
+                    }
+                }
+            }
+            count += 1;
+        }
+        (piece, count)
+    }
+
     pub fn solid_count(&self) -> usize {
         self.solid.iter().filter(|s| **s).count()
     }

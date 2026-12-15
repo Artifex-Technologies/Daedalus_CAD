@@ -5,26 +5,32 @@
 //!
 //! The deck (`.inp`, keywords as the CalculiX user's manual gives them) holds the problem our own run works out: every cube an
 //! eight-node brick with incompatible modes (C3D8I; hex8's corner order is CalculiX's), the nodes numbered from 1 in the grid's
-//! order, the nodes of the support faces held in all three directions (`*BOUNDARY` on the node set SUPPORTS, before the steps,
-//! so every step keeps it), and a static step for each load case: its loads as the same forces at the same nodes (`*CLOAD`) and
-//! the part's own weight as gravity on every brick (`*DLOAD`, `GRAV`). A step after the first starts by taking away the loads of
-//! the one before (`OP=NEW`). Each step asks for the displacements (`U`) and stresses (`S`) in the results file. Units are SI:
-//! m, N, Pa, kg/m³. A flat plate our own run would make of shell elements is written as cubes too.
+//! order, the supports before the steps, so every step keeps them (`*BOUNDARY`: the nodes held in all three directions as the
+//! node set SUPPORTS, and a node a sliding support holds only across its face in that direction alone, `node, d, d`), and a
+//! static step for each load case: its loads as the same forces at the same nodes (`*CLOAD`), the part's own weight as gravity
+//! on every brick (`*DLOAD`, `GRAV`) and its temperature (`*TEMPERATURE`: one for the node set NALL, or a heat study's, each
+//! node its own as our own run reads it). A deck with a temperature gives the material its expansion (`*EXPANSION`, its `ZERO`
+//! the study's reference temperature) and the part the reference temperature to start from (`*INITIAL CONDITIONS`), so a
+//! node's thermal strain is α (T - T_ref), as in our own run. A step after the first starts by taking away the loads and the
+//! temperature of the one before (`OP=NEW`; a temperature goes back to the reference). Each step asks for the displacements
+//! (`U`) and stresses (`S`) in the results file; CalculiX's stress is the one the part carries, its strain less the thermal
+//! strain, as our own run reports it. Units are SI: m, N, Pa, kg/m³, and °C. A flat plate our own run would make of shell
+//! elements is written as cubes too.
 //!
 //! The results file (`.frd`, as text, as the "Result Format" section of the CalculiX GraphiX manual describes it) holds the
 //! nodes (a block headed `2C`), the elements (`3C`, the deck's own: passed over) and blocks of results (`100C`), each named
 //! (`-4`: DISP, STRESS, ...) with its components (`-5`) and a line of numbers for each node (`-1`, continued on `-2` lines).
 //! The numbers are twelve characters wide and may touch, so they are read by their columns.
 //!
-//! A run writes a deck for each case (a step each, so a case's results are the file's only ones) into a folder of its own,
-//! runs `ccx -i caseN` there, and reads `caseN.frd`: every node of the deck must be in it, where the deck has it (nodes
-//! CalculiX adds of its own are left out). The folder goes as soon as the results are read. Another thread can stop a run
-//! ([`Stop`]): `ccx` is killed and its folder removed before `run` returns, so a program that quits waits for that while the
-//! files are out, and leaves neither behind. CalculiX is GPL: it is only run as a separate program, nothing of it is linked or
-//! copied.
+//! A run works out every case on the cubes first (a study refused at a later case never starts CalculiX), then writes a deck
+//! for each case (a step each, so a case's results are the file's only ones) into a folder of its own, runs `ccx -i caseN`
+//! there, and reads `caseN.frd`: every node of the deck must be in it, where the deck has it (nodes CalculiX adds of its own
+//! are left out). The folder goes as soon as the results are read. Another thread can stop a run ([`Stop`]): `ccx` is killed
+//! and its folder removed before `run` returns, so a program that quits waits for that while the files are out, and leaves
+//! neither behind. CalculiX is GPL: it is only run as a separate program, nothing of it is linked or copied.
 
 use crate::solve::System;
-use crate::{checked, fill, hex8, Filled, LoadCase, Material, Part, Report, Solution, Study};
+use crate::{checked, fill, hex8, Filled, LoadCase, Part, Report, Solution, Study, Temperature, FINDING_SUPPORTS};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -80,15 +86,30 @@ fn runnable(p: &Path) -> bool {
     }
 }
 
-/// The study as a CalculiX input deck: the cubes our own run would fill the part with, held and loaded the same way, a static
-/// step for each load case. Refused for what a run refuses. `progress` gets a fraction (0..1) and what is being done.
+/// The study as a CalculiX input deck: the cubes our own run would fill the part with, held, loaded and heated the same way, a
+/// static step for each load case. Refused for what a run refuses. `progress` gets a fraction (0..1) and what is being done.
 pub fn deck(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<String, String> {
-    let (part, longest) = checked(part, study)?;
-    let filled = fill(&part, longest, study, progress)?;
-    let sys = filled.system(study)?;
-    let cases = study.cases.iter().map(|c| Ok((c, filled.load_forces(&sys, c)?))).collect::<Result<Vec<_>, String>>()?;
+    let part = checked(part, study)?;
+    let filled = fill(&part, study.divisions, FINDING_SUPPORTS, progress)?;
+    let sys = filled.system(&part, study)?;
+    let steps = study.cases.iter().map(|c| Step::of(&filled, &sys, c)).collect::<Result<Vec<_>, String>>()?;
     progress(0.5, "writing the deck");
-    Ok(write(&filled, &sys, &study.material, &cases))
+    Ok(write(&filled, &sys, study, &steps))
+}
+
+/// A load case as a step of the deck holds it, worked out on the cubes as our own run works it out.
+struct Step<'a> {
+    case: &'a LoadCase,
+    /// Its loads as forces at the nodes (three per node of `sys`), without the part's own weight.
+    forces: Vec<f64>,
+    /// Its temperature at each node of `sys`, °C, if it has one.
+    temperatures: Option<Vec<f64>>,
+}
+
+impl<'a> Step<'a> {
+    fn of(filled: &Filled, sys: &System, case: &'a LoadCase) -> Result<Step<'a>, String> {
+        Ok(Step { case, forces: filled.load_forces(sys, case)?, temperatures: filled.temperatures(sys, case)? })
+    }
 }
 
 /// A number as the deck writes it: to twelve significant digits (so a grid's 0.30000000000000004 is 0.3), in the shorter of the
@@ -120,12 +141,11 @@ fn keyword_name(name: &str) -> String {
     }
 }
 
-/// The deck's text: the nodes, the bricks, the supports, the material, and a step for each case with its forces at the nodes
-/// (three per node of `sys`, the case's loads without its weight).
-fn write(filled: &Filled, sys: &System, material: &Material, cases: &[(&LoadCase, Vec<f64>)]) -> String {
-    let grid = &filled.grid;
+/// The deck's text: the nodes, the bricks, the supports, the material, and a step for each case.
+fn write(filled: &Filled, sys: &System, study: &Study, steps: &[Step]) -> String {
+    let (grid, material) = (&filled.grid, &study.material);
     let mut s = String::from("** A Daedalus Stress Test study for CalculiX: units m, N, Pa, kg\n");
-    let many = if cases.len() == 1 { "1 load case".to_string() } else { format!("{} load cases", cases.len()) };
+    let many = if steps.len() == 1 { "1 load case".to_string() } else { format!("{} load cases", steps.len()) };
     s += &format!("** {} cubes of {} m as C3D8I bricks, {} nodes, {many}\n", grid.solid_count(), num(grid.h), sys.nodes.len());
     s += "*NODE, NSET=NALL\n";
     for (i, &n) in sys.nodes.iter().enumerate() {
@@ -135,23 +155,50 @@ fn write(filled: &Filled, sys: &System, material: &Material, cases: &[(&LoadCase
     for (e, c) in (0..grid.solid.len()).filter(|&c| grid.solid[c]).enumerate() {
         s += &format!("{}, {}\n", e + 1, join(grid.cube_nodes(c).map(|n| (sys.index[n] + 1).to_string())));
     }
-    s += "*NSET, NSET=SUPPORTS\n";
-    let held: Vec<String> = (0..sys.nodes.len()).filter(|i| sys.fixed[i * 3]).map(|i| (i + 1).to_string()).collect();
-    // at most sixteen to a line
-    for line in held.chunks(16) {
-        s += &format!("{}\n", join(line.iter().cloned()));
+    // the directions each node is held in: all three on a held face, the one across it on a sliding face
+    let held = |i: usize| (0..3).filter(move |d| sys.fixed[i * 3 + d]);
+    let everywhere: Vec<String> = (0..sys.nodes.len()).filter(|&i| held(i).count() == 3).map(|i| (i + 1).to_string()).collect();
+    if !everywhere.is_empty() {
+        s += "*NSET, NSET=SUPPORTS\n";
+        // at most sixteen to a line
+        for line in everywhere.chunks(16) {
+            s += &format!("{}\n", join(line.iter().cloned()));
+        }
     }
     let name = keyword_name(&material.name);
     s += &format!("** {}\n*MATERIAL, NAME={name}\n", material.name.replace(['\n', '\r'], " "));
     s += &format!("*ELASTIC\n{}, {}\n", num(material.youngs_modulus), num(material.poissons_ratio));
     s += &format!("*DENSITY\n{}\n", num(material.density));
-    s += &format!("*SOLID SECTION, ELSET=EALL, MATERIAL={name}\n*BOUNDARY\nSUPPORTS, 1, 3\n");
-    for (k, (case, f)) in cases.iter().enumerate() {
+    let heated = steps.iter().any(|step| step.case.temperature.is_some());
+    let reference = num(study.reference_temperature);
+    if heated {
+        s += &format!("*EXPANSION, ZERO={reference}\n{}\n", num(material.expansion));
+    }
+    s += &format!("*SOLID SECTION, ELSET=EALL, MATERIAL={name}\n*BOUNDARY\n");
+    if !everywhere.is_empty() {
+        s += "SUPPORTS, 1, 3\n";
+    }
+    for i in (0..sys.nodes.len()).filter(|&i| held(i).count() < 3) {
+        for d in held(i) {
+            s += &format!("{}, {}, {}\n", i + 1, d + 1, d + 1);
+        }
+    }
+    if heated {
+        // the part starts at the reference temperature: free of thermal strain
+        s += &format!("*INITIAL CONDITIONS, TYPE=TEMPERATURE\nNALL, {reference}\n");
+    }
+    for (k, step) in steps.iter().enumerate() {
+        let case = step.case;
         s += &format!("** {}\n*STEP\n*STATIC\n", case.name.replace(['\n', '\r'], " "));
-        // a step after the first takes away the loads of the one before, even when it has none of that kind
+        // a step after the first takes away the loads and temperature of the one before, even when it has none of that kind
         let again = if k > 0 { ", OP=NEW" } else { "" };
-        let forces: Vec<String> =
-            f.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(i, v)| format!("{}, {}, {}\n", i / 3 + 1, i % 3 + 1, num(*v))).collect();
+        let forces: Vec<String> = step
+            .forces
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v != 0.0)
+            .map(|(i, v)| format!("{}, {}, {}\n", i / 3 + 1, i % 3 + 1, num(*v)))
+            .collect();
         if k > 0 || !forces.is_empty() {
             s += &format!("*CLOAD{again}\n");
             s.extend(forces);
@@ -164,6 +211,18 @@ fn write(filled: &Filled, sys: &System, material: &Material, cases: &[(&LoadCase
             if size > 0.0 {
                 s += &format!("EALL, GRAV, {}, {}\n", num(size), join(g.map(|c| num(c / size))));
             }
+        }
+        if heated && (k > 0 || case.temperature.is_some()) {
+            s += &format!("*TEMPERATURE{again}\n");
+        }
+        match &case.temperature {
+            Some(Temperature::Uniform(t)) => s += &format!("NALL, {}\n", num(*t)),
+            Some(Temperature::Field(_)) => {
+                for (i, t) in step.temperatures.iter().flatten().enumerate() {
+                    s += &format!("{}, {}\n", i + 1, num(*t));
+                }
+            }
+            None => {}
         }
         s += "*NODE FILE\nU\n*EL FILE\nS\n*END STEP\n";
     }
@@ -287,22 +346,25 @@ fn said(text: &str) -> String {
 /// study's order, as our own run gives them. `stop` stops it from another thread; `progress` gets a fraction (0..1) and what
 /// is being done.
 pub fn run(part: &Part, study: &Study, ccx: &Path, stop: &Stop, progress: &mut dyn FnMut(f32, &str)) -> Result<Vec<Report>, String> {
-    let (part, longest) = checked(part, study)?;
-    let filled = fill(&part, longest, study, progress)?;
-    let sys = filled.system(study)?;
+    let part = checked(part, study)?;
+    let filled = fill(&part, study.divisions, FINDING_SUPPORTS, progress)?;
+    let sys = filled.system(&part, study)?;
     let weight = filled.cube_mass(study) * filled.grid.solid_count() as f64;
-    let many = study.cases.len();
+    // every case worked out first: a study refused at a later case never starts CalculiX
+    let steps = study.cases.iter().map(|c| Step::of(&filled, &sys, c)).collect::<Result<Vec<_>, String>>()?;
+    let many = steps.len();
     let mut reports = Vec::with_capacity(many);
-    for (k, case) in study.cases.iter().enumerate() {
+    for (k, step) in steps.iter().enumerate() {
+        let case = step.case;
         let label = if many > 1 { format!("{}: CalculiX is solving", case.name) } else { "CalculiX is solving".into() };
         progress(0.08 + 0.92 * k as f32 / many as f32, &label);
-        let f = filled.load_forces(&sys, case)?;
-        let deck = write(&filled, &sys, &study.material, &[(case, f.clone())]);
+        let deck = write(&filled, &sys, study, std::slice::from_ref(step));
         let text = solve(ccx, &format!("case{}", k + 1), &case.name, &deck, stop)?;
         let mut solution = solution(&read_frd(&text)?, &filled, &sys).map_err(|e| format!("{}: {e}", case.name))?;
-        // the supports hold all the case pushes with (CalculiX solves exactly, so they balance)
+        // the supports hold all the case pushes with (CalculiX solves exactly, so they balance); a temperature pushes the part
+        // no way as a whole
         let g = case.gravity.unwrap_or([0.0; 3]);
-        solution.reaction = std::array::from_fn(|d| -(f.iter().skip(d).step_by(3).sum::<f64>() + weight * g[d]));
+        solution.reaction = std::array::from_fn(|d| -(step.forces.iter().skip(d).step_by(3).sum::<f64>() + weight * g[d]));
         reports.push(filled.report(&sys, study, &case.name, solution));
     }
     progress(1.0, "done");
@@ -500,6 +562,7 @@ pub fn read_frd(text: &str) -> Result<Frd, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thermal::TemperatureField;
     use crate::voxel::tests::boxed;
     use crate::{Load, LoadCase, Material};
 
@@ -511,8 +574,13 @@ mod tests {
         s.fixed = vec![0];
         s.divisions = 4;
         s.cases = vec![
-            LoadCase { name: "Tip load".into(), loads: vec![Load { faces: vec![1], force: [0.0, 0.0, -100.0] }], gravity: None },
-            LoadCase { name: "Own weight".into(), loads: vec![], gravity: Some([0.0, 0.0, -9.81]) },
+            LoadCase {
+                name: "Tip load".into(),
+                loads: vec![Load { faces: vec![1], force: [0.0, 0.0, -100.0] }],
+                gravity: None,
+                temperature: None,
+            },
+            LoadCase { name: "Own weight".into(), loads: vec![], gravity: Some([0.0, 0.0, -9.81]), temperature: None },
         ];
         (Part { triangles, face_of }, s)
     }
@@ -590,9 +658,265 @@ S
         assert_eq!(deck(&part, &study, &mut |_, _| {}).unwrap(), expected);
     }
 
+    /// The deck from its node set SUPPORTS on (the nodes and bricks before it are the small cantilever's).
+    fn from_supports(part: &Part, study: &Study) -> String {
+        let deck = deck(part, study, &mut |_, _| {}).unwrap();
+        deck[deck.find("*NSET, NSET=SUPPORTS").unwrap()..].to_string()
+    }
+
+    #[test]
+    fn a_sliding_support_holds_only_the_direction_across_its_face_in_the_deck() {
+        // the cantilever on sliding supports at its held end (x = 0), its side at y = 0 and its bottom (z = 0): node 1 is on all
+        // three and held every way, the other nodes on those faces only across the faces they are on
+        let (part, mut study) = cantilever();
+        study.fixed.clear();
+        study.sliding = vec![0, 2, 4];
+        study.cases.truncate(1);
+        let expected = "\
+*NSET, NSET=SUPPORTS
+1
+** steel
+*MATERIAL, NAME=STEEL
+*ELASTIC
+2e11, 0.3
+*DENSITY
+7850
+*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL
+*BOUNDARY
+SUPPORTS, 1, 3
+2, 2, 2
+2, 3, 3
+3, 2, 2
+3, 3, 3
+4, 2, 2
+4, 3, 3
+5, 2, 2
+5, 3, 3
+6, 1, 1
+6, 3, 3
+7, 3, 3
+8, 3, 3
+9, 3, 3
+10, 3, 3
+11, 1, 1
+11, 2, 2
+12, 2, 2
+13, 2, 2
+14, 2, 2
+15, 2, 2
+16, 1, 1
+** Tip load
+*STEP
+*STATIC
+*CLOAD
+5, 3, -25
+10, 3, -25
+15, 3, -25
+20, 3, -25
+*NODE FILE
+U
+*EL FILE
+S
+*END STEP
+";
+        assert_eq!(from_supports(&part, &study), expected);
+        assert!(crate::run(&part, &study, &mut |_, _| {}).is_ok(), "our own run solves the same study");
+    }
+
+    #[test]
+    fn a_deck_with_no_node_held_every_way_has_no_node_set_supports() {
+        // an L of five cubes, the cantilever with a cube on its end at x = 0 (that cube's faces numbered 6 to 11), hanging by
+        // its own weight from sliding supports that never meet at a corner: the free end (x = 40 mm, face 1) held along x, the
+        // side at y = 0 (faces 2 and 8) along y, the top of the cube on it (z = 20 mm, face 11) along z. The cube's top four
+        // nodes are 21 to 24; the grid's six nodes above the empty corner are in no cube, so not in the deck
+        let (bar, study) = cantilever();
+        let (mut triangles, mut face_of) = (bar.triangles, bar.face_of);
+        let (more, faces) = boxed([0.0, 0.0, 0.01], [0.01, 0.01, 0.02]);
+        triangles.extend(more);
+        face_of.extend(faces.iter().map(|f| f + 6));
+        let part = Part { triangles, face_of };
+        let study = Study { fixed: vec![], sliding: vec![1, 2, 8, 11], cases: vec![study.cases[1].clone()], ..study };
+        let expected = "\
+** A Daedalus Stress Test study for CalculiX: units m, N, Pa, kg
+** 5 cubes of 0.01 m as C3D8I bricks, 24 nodes, 1 load case
+*NODE, NSET=NALL
+1, 0, 0, 0
+2, 0.01, 0, 0
+3, 0.02, 0, 0
+4, 0.03, 0, 0
+5, 0.04, 0, 0
+6, 0, 0.01, 0
+7, 0.01, 0.01, 0
+8, 0.02, 0.01, 0
+9, 0.03, 0.01, 0
+10, 0.04, 0.01, 0
+11, 0, 0, 0.01
+12, 0.01, 0, 0.01
+13, 0.02, 0, 0.01
+14, 0.03, 0, 0.01
+15, 0.04, 0, 0.01
+16, 0, 0.01, 0.01
+17, 0.01, 0.01, 0.01
+18, 0.02, 0.01, 0.01
+19, 0.03, 0.01, 0.01
+20, 0.04, 0.01, 0.01
+21, 0, 0, 0.02
+22, 0.01, 0, 0.02
+23, 0, 0.01, 0.02
+24, 0.01, 0.01, 0.02
+*ELEMENT, TYPE=C3D8I, ELSET=EALL
+1, 1, 2, 7, 6, 11, 12, 17, 16
+2, 2, 3, 8, 7, 12, 13, 18, 17
+3, 3, 4, 9, 8, 13, 14, 19, 18
+4, 4, 5, 10, 9, 14, 15, 20, 19
+5, 11, 12, 17, 16, 21, 22, 24, 23
+** steel
+*MATERIAL, NAME=STEEL
+*ELASTIC
+2e11, 0.3
+*DENSITY
+7850
+*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL
+*BOUNDARY
+1, 2, 2
+2, 2, 2
+3, 2, 2
+4, 2, 2
+5, 1, 1
+5, 2, 2
+10, 1, 1
+11, 2, 2
+12, 2, 2
+13, 2, 2
+14, 2, 2
+15, 1, 1
+15, 2, 2
+20, 1, 1
+21, 2, 2
+21, 3, 3
+22, 2, 2
+22, 3, 3
+23, 3, 3
+24, 3, 3
+** Own weight
+*STEP
+*STATIC
+*DLOAD
+EALL, GRAV, 9.81, 0, 0, -1
+*NODE FILE
+U
+*EL FILE
+S
+*END STEP
+";
+        assert_eq!(deck(&part, &study, &mut |_, _| {}).unwrap(), expected);
+        // our own run solves the same study: the top holds the L's weight
+        let r = crate::run(&part, &study, &mut |_, _| {}).unwrap().remove(0);
+        let weight = 7850.0 * 5e-6 * 9.81;
+        assert!((r.reaction[2] - weight).abs() / weight < 0.01, "{:?}", r.reaction);
+    }
+
+    #[test]
+    fn a_temperature_is_written_for_the_whole_part_or_for_each_node_in_the_deck() {
+        // the cantilever (α = 12 µm/(m K), free of stress at 25 °C) at 70 °C, then at a heat study's temperatures falling from
+        // 100 °C at the held end to 20 °C at the free end (on points at the nodes), then with its tip load and no temperature:
+        // each step after the first goes back to 25 °C before its own temperature
+        let (part, mut study) = cantilever();
+        study.material = study.material.with_heat(50.0, 486.0, 12.0);
+        study.reference_temperature = 25.0;
+        let field = TemperatureField {
+            origin: [0.0; 3],
+            h: 0.01,
+            n: [5, 2, 2],
+            values: (0..20).map(|m| Some(100.0 - 20.0 * (m % 5) as f64)).collect(),
+        };
+        let tip = study.cases[0].clone();
+        study.cases = vec![
+            LoadCase { temperature: Some(Temperature::Uniform(70.0)), ..LoadCase::new("Heated") },
+            LoadCase { temperature: Some(Temperature::Field(field)), ..LoadCase::new("Hot end") },
+            tip,
+        ];
+        let expected = "\
+*NSET, NSET=SUPPORTS
+1, 6, 11, 16
+** steel
+*MATERIAL, NAME=STEEL
+*ELASTIC
+2e11, 0.3
+*DENSITY
+7850
+*EXPANSION, ZERO=25
+1.2e-5
+*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL
+*BOUNDARY
+SUPPORTS, 1, 3
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+NALL, 25
+** Heated
+*STEP
+*STATIC
+*TEMPERATURE
+NALL, 70
+*NODE FILE
+U
+*EL FILE
+S
+*END STEP
+** Hot end
+*STEP
+*STATIC
+*CLOAD, OP=NEW
+*DLOAD, OP=NEW
+*TEMPERATURE, OP=NEW
+1, 100
+2, 80
+3, 60
+4, 40
+5, 20
+6, 100
+7, 80
+8, 60
+9, 40
+10, 20
+11, 100
+12, 80
+13, 60
+14, 40
+15, 20
+16, 100
+17, 80
+18, 60
+19, 40
+20, 20
+*NODE FILE
+U
+*EL FILE
+S
+*END STEP
+** Tip load
+*STEP
+*STATIC
+*CLOAD, OP=NEW
+5, 3, -25
+10, 3, -25
+15, 3, -25
+20, 3, -25
+*DLOAD, OP=NEW
+*TEMPERATURE, OP=NEW
+*NODE FILE
+U
+*EL FILE
+S
+*END STEP
+";
+        assert_eq!(from_supports(&part, &study), expected);
+        assert!(crate::run(&part, &study, &mut |_, _| {}).is_ok(), "our own run solves the same study");
+    }
+
     #[test]
     fn a_deck_and_a_run_in_calculix_are_refused_for_what_our_own_run_refuses() {
-        // one study refused at each step of our own run: its checks, the cubes, the supports, a piece left free, the loads
+        // one study refused at each step of our own run: its checks, the cubes, the supports, a piece left free, the loads, the
+        // temperatures
         let (part, study) = cantilever();
         // two boxes as one part, the second one's faces numbered 6 to 11
         let two = |a: [[f64; 3]; 2], b: [[f64; 3]; 2]| {
@@ -617,6 +941,27 @@ S
         let mut s = study.clone();
         s.cases[0].loads[0].faces = vec![9];
         broken.push((part.clone(), s, "the faces of load 1 of Tip load are too small"));
+        let mut s = study.clone();
+        s.cases[0].loads[0].force[2] = f64::NAN;
+        broken.push((part.clone(), s, "Tip load: every force and the gravity must be numbers"));
+        // a temperature with a material that does not expand, and a heat study's temperatures for another shape
+        let mut s = study.clone();
+        s.cases[0].temperature = Some(Temperature::Uniform(70.0));
+        broken.push((part.clone(), s, "thermal expansion above zero"));
+        let mut s = Study { material: study.material.clone().with_heat(50.0, 486.0, 12.0), ..study.clone() };
+        let elsewhere = TemperatureField { origin: [1.0; 3], h: 0.01, n: [2, 2, 2], values: vec![Some(70.0); 8] };
+        s.cases[1].temperature = Some(Temperature::Field(elsewhere));
+        broken.push((part.clone(), s, "Own weight: the temperatures do not cover the part"));
+        // sliding supports on a face the part does not have, on a slanted face (the part turned 30° about z), and only on
+        // faces it could slide along
+        broken.push((part.clone(), Study { sliding: vec![42], ..study.clone() }, "face 42, which the part does not have"));
+        let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let turned = Part {
+            triangles: part.triangles.iter().map(|t| t.map(|p| [p[0] * c - p[1] * sn, p[0] * sn + p[1] * c, p[2]])).collect(),
+            face_of: part.face_of.clone(),
+        };
+        broken.push((turned, Study { sliding: vec![2], ..study.clone() }, "square to the x, y or z axis"));
+        broken.push((part.clone(), Study { fixed: vec![], sliding: vec![0, 1], ..study.clone() }, "slide freely"));
         // a ccx that is not there: a study refused before CalculiX is started never finds out
         let ccx = Path::new("daedalus-no-ccx-here");
         for (part, study, why) in broken {
@@ -851,6 +1196,48 @@ S
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_heated_study_on_sliding_supports_runs_in_ccx_as_any_other() {
+        let dir = scratch("ccx-heated");
+        // a stand-in for ccx that keeps its deck and answers as the one above: node n moved n µm down, its stress n MPa
+        let nodes: Vec<[f64; 3]> = (0..20).map(|m| [(m % 5) as f64 * 0.01, (m / 5 % 2) as f64 * 0.01, (m / 10) as f64 * 0.01]).collect();
+        let disp: Vec<[f64; 3]> = (1..=20).map(|n| [0.0, 0.0, -(n as f64) * 1e-6]).collect();
+        let stress: Vec<[f64; 6]> = (1..=20).map(|n| [n as f64 * 1e6, 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+        std::fs::write(dir.join("answer.frd"), results_file(&nodes, &disp, &stress)).unwrap();
+        let d = dir.display();
+        let ccx = dir.join("ccx");
+        runnable_file(&ccx, &format!("#!/bin/sh\ncp \"$2.inp\" '{d}/'\ncp '{d}/answer.frd' \"$2.frd\"\n"));
+        // the cantilever on sliding supports, its tip load at 70 °C, its own weight at the reference temperature
+        let (part, mut study) = cantilever();
+        study.material = study.material.with_heat(50.0, 486.0, 12.0);
+        study.fixed.clear();
+        study.sliding = vec![0, 2, 4];
+        study.cases[0].temperature = Some(Temperature::Uniform(70.0));
+        let reports = run(&part, &study, &ccx, &Stop::default(), &mut |_, _| {}).unwrap();
+        // each case's deck is the study's deck with that case alone: the heated one with its temperature, the other without
+        for (k, case) in study.cases.iter().enumerate() {
+            let alone = Study { cases: vec![case.clone()], ..study.clone() };
+            let deck = deck(&part, &alone, &mut |_, _| {}).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join(format!("case{}.inp", k + 1))).unwrap(), deck);
+            assert!(deck.contains("\n6, 1, 1\n6, 3, 3\n"), "held only across the sliding faces");
+            assert_eq!(deck.contains("*TEMPERATURE\nNALL, 70\n"), k == 0, "{deck}");
+        }
+        // read back as any other: node 20 the furthest moved and the most stressed; the supports hold the tip load and the
+        // weight, the temperature adds nothing to them
+        let r = &reports[0];
+        assert!(
+            (r.max_displacement - 20e-6).abs() < 1e-12 && (r.max_stress - 20e6).abs() < 1e-3,
+            "{} {}",
+            r.max_displacement,
+            r.max_stress
+        );
+        assert!((r.reaction[2] - 100.0).abs() < 1e-9 && r.reaction[0].abs() < 1e-9, "{:?}", r.reaction);
+        let weight = 7850.0 * 4e-6 * 9.81;
+        assert!((reports[1].reaction[2] - weight).abs() < 1e-9, "{:?}", reports[1].reaction);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Whether a process of that number is there (`kill -0` asks without sending anything).
     #[cfg(unix)]
     fn alive(pid: &str) -> bool {
@@ -919,5 +1306,37 @@ S
         let tip = |r: &Report| r.max_displacement;
         assert!((tip(&theirs) - beam).abs() / beam < 0.05, "CalculiX {} mm, beam {} mm", tip(&theirs) * 1e3, beam * 1e3);
         assert!((tip(&theirs) - tip(&ours)).abs() / tip(&ours) < 0.05, "CalculiX {} mm, ours {} mm", tip(&theirs) * 1e3, tip(&ours) * 1e3);
+    }
+
+    #[test]
+    fn ccx_squeezes_a_heated_bar_held_at_both_ends_by_e_alpha_dt() {
+        let Some(ccx) = find() else {
+            // straight to the terminal: the test harness keeps back what a passing test prints with eprintln!
+            use std::io::Write;
+            let skipped =
+                "calculix::tests::ccx_squeezes_a_heated_bar_held_at_both_ends_by_e_alpha_dt skipped: CalculiX (ccx) is not installed";
+            let _ = writeln!(std::io::stderr(), "{skipped}");
+            return;
+        };
+        // the 100 x 10 x 10 mm steel bar (α = 12 µm/(m K)) 50 K above its reference temperature on sliding supports at both
+        // ends, one side and the bottom: σ = -E α ΔT = -120 MPa along it everywhere (von Mises 120 MPa), and it spreads across
+        // by (1 + ν) α ΔT, its far edge from the side and the bottom 1.3 * 600e-6 * √2 * 10 mm = 11 µm. CalculiX's stress is
+        // the one the part carries, as ours: its strain less the thermal strain
+        let (triangles, face_of) = boxed([0.0, 0.0, 0.0], [0.1, 0.01, 0.01]);
+        let part = Part { triangles, face_of };
+        let mut study = Study::new(Material::new("steel", 200.0, 0.3, 250.0, 7850.0).with_heat(50.0, 486.0, 12.0));
+        study.sliding = vec![0, 1, 2, 4];
+        study.divisions = 40;
+        study.cases[0].temperature = Some(Temperature::Uniform(70.0));
+        let theirs = run(&part, &study, &ccx, &Stop::default(), &mut |_, _| {}).unwrap().remove(0);
+        let squeeze = 200e9 * 12e-6 * 50.0;
+        for q in &theirs.surface {
+            for s in q.stress {
+                // the results file keeps six digits
+                assert!((s - squeeze).abs() < 1e-4 * squeeze, "{} MPa", s / 1e6);
+            }
+        }
+        let spread = 1.3 * 12e-6 * 50.0 * 2f64.sqrt() * 0.01;
+        assert!((theirs.max_displacement - spread).abs() < 1e-4 * spread, "{} µm vs {} µm", theirs.max_displacement * 1e6, spread * 1e6);
     }
 }

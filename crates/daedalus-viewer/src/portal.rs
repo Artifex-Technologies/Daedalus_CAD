@@ -28,12 +28,13 @@ fn globs(f: Format) -> Vec<&'static str> {
         Format::Dae => vec!["*.dae"],
         Format::Dxf => vec!["*.dxf"],
         Format::Gltf => vec!["*.glb", "*.gltf"],
+        Format::ThreeMf => vec!["*.3mf"],
     }
 }
 
 /// The filters offered, the first one selected: (label, glob patterns).
 fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
-    let models = vec!["*.ddls", "*.daedalus", "*.step", "*.stp", "*.skp", "*.dskp", "*.stl", "*.obj", "*.dxf", "*.dae"];
+    let models = vec!["*.ddls", "*.daedalus", "*.step", "*.stp", "*.skp", "*.dskp", "*.stl", "*.obj", "*.dxf", "*.dae", "*.ply"];
     match purpose {
         Purpose::Open => vec![
             ("Models Daedalus opens", models),
@@ -43,7 +44,7 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
             ("All files", vec!["*"]),
         ],
         Purpose::Import => vec![
-            ("STEP, STL, OBJ, DXF, COLLADA", vec!["*.step", "*.stp", "*.stl", "*.obj", "*.dxf", "*.dae"]),
+            ("STEP, STL, OBJ, DXF, COLLADA, PLY", vec!["*.step", "*.stp", "*.stl", "*.obj", "*.dxf", "*.dae", "*.ply"]),
             #[cfg(feature = "fbx")]
             ("FBX meshes (.fbx)", vec!["*.fbx"]),
             ("SketchUp models (.skp)", vec!["*.skp", "*.dskp"]),
@@ -66,6 +67,7 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
             ("COLLADA (.dae)", vec!["*.dae"]),
             ("glTF binary (.glb)", vec!["*.glb"]),
             ("glTF text (.gltf)", vec!["*.gltf"]),
+            ("3MF, for 3D printing (.3mf)", vec!["*.3mf"]),
         ],
     }
 }
@@ -196,7 +198,7 @@ mod tests {
     #[test]
     fn save_offers_every_format_the_one_it_starts_in_first() {
         let f = filters(Purpose::SaveAs(Format::Obj));
-        assert_eq!(f.len(), 7);
+        assert_eq!(f.len(), 8);
         assert_eq!(f[0], (Format::Obj.label(), vec!["*.obj"]));
         assert_eq!(f[1].1, vec!["*.step", "*.stp"]);
         assert_eq!(filters(Purpose::SaveAs(Format::Step))[0].0, "STEP (.step): opens in every CAD program");

@@ -2,31 +2,36 @@
 //!
 //! A solid part (a closed triangle mesh, faces numbered) is filled with cubes (`voxel`), each cube an 8-node brick with
 //! incompatible modes (`hex8`), and K u = f is solved on the grid without storing K (`solve`). Faces of the part are held
-//! (supports) or pushed (loads: a total force spread evenly over the faces); the part's own weight can be added. A study
-//! holds one or more load cases (each its own loads and weight over the same supports and cubes), and a run gives a result
-//! for each: the displacement of every grid node, the stress of every cube, the highest von Mises stress and the safety
-//! factor against the material's yield strength.
+//! (supports: held in place, or sliding, held only across a face square to an axis) or pushed (loads: a total force spread
+//! evenly over the faces); the part's own weight can be added, and a temperature (one for the whole part, or a heat study's
+//! result, `thermal`) makes it expand against its supports. A study holds one or more load cases (each its own loads, weight
+//! and temperature over the same supports and cubes), and a run gives a result for each: the displacement of every grid node,
+//! the stress of every cube, the highest von Mises stress and the safety factor against the material's yield strength.
 //!
 //! What it is: linear (small deflections, the material stays elastic), one material, static loads. What it is not: buckling,
 //! fatigue, contact, plasticity, bolts or welds. A voxel model has stair-stepped surfaces, so stresses at sharp inside corners
 //! and at the edges of supports read high; finer cubes bring them closer (until the corner's true peak, which a perfectly
 //! sharp corner does not have).
 //!
-//! Checked against textbook answers in the tests: a bar in tension (stress F/A, stretch FL/AE) and a cantilever (tip
-//! deflection PL³/3EI plus shear, stress Mc/I).
+//! Checked against textbook answers in the tests: a bar in tension (stress F/A, stretch FL/AE), a cantilever (tip
+//! deflection PL³/3EI plus shear, stress Mc/I), and a bar heated evenly, held at both ends (stress -E α ΔT) and free (no
+//! stress, growing α ΔT L).
 //!
-//! `calculix` writes the same cubes, supports and loads as a CalculiX input deck, and runs CalculiX on it when it is installed:
-//! a second solver for the same cubes (direct by default, where this one may stop before it settles), within the same limits.
+//! `calculix` writes the same cubes, supports, loads and temperatures as a CalculiX input deck, and runs CalculiX on it when it
+//! is installed: a second solver for the same cubes (direct by default, where this one may stop before it settles), within the
+//! same limits.
 
 pub mod calculix;
 pub mod hex8;
 pub mod material;
 pub mod shell;
 pub mod solve;
+pub mod thermal;
 pub mod voxel;
 
 pub use material::Material;
 use std::borrow::Cow;
+use thermal::TemperatureField;
 use voxel::{Grid, Tri};
 
 /// A part: its surface as triangles (m, outward), each with the number of the model face it belongs to.
@@ -43,18 +48,30 @@ pub struct Load {
     pub force: [f64; 3],
 }
 
-/// One way the part is loaded: its own forces, and perhaps its own weight. The supports are the study's.
+/// The part's temperature in a load case, °C. It expands by α (T - T_ref) from the study's reference temperature where its
+/// supports let it, and is stressed where they do not.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Temperature {
+    /// The whole part at one temperature.
+    Uniform(f64),
+    /// Temperatures over the part: a heat study's result (`thermal::Report::field`).
+    Field(TemperatureField),
+}
+
+/// One way the part is loaded: its own forces, perhaps its own weight and a temperature. The supports are the study's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadCase {
     pub name: String,
     pub loads: Vec<Load>,
     /// Gravity (m/s², e.g. [0, 0, -9.81]) for the part's own weight, or none.
     pub gravity: Option<[f64; 3]>,
+    /// The part's temperature, or none (at the reference temperature, no thermal strain).
+    pub temperature: Option<Temperature>,
 }
 
 impl LoadCase {
     pub fn new(name: &str) -> LoadCase {
-        LoadCase { name: name.to_string(), loads: vec![], gravity: None }
+        LoadCase { name: name.to_string(), loads: vec![], gravity: None, temperature: None }
     }
 }
 
@@ -63,6 +80,11 @@ pub struct Study {
     pub material: Material,
     /// Faces held in place (all three directions).
     pub fixed: Vec<usize>,
+    /// Faces held only across themselves, free to slide in their own plane (a support without friction, or a plane the part
+    /// is symmetric about). Each must be flat and square to the x, y or z axis.
+    pub sliding: Vec<usize>,
+    /// The temperature at which the part is free of stress, °C (for the load cases' temperatures).
+    pub reference_temperature: f64,
     /// The load cases, each solved on the same cubes and supports; a run gives one report for each, in this order.
     pub cases: Vec<LoadCase>,
     /// Cubes along the part's longest side (the cube size follows); 0: chosen here (`AUTO`). For a plate made of shell
@@ -75,7 +97,15 @@ pub struct Study {
 impl Study {
     /// A study with one empty load case, "Case 1".
     pub fn new(material: Material) -> Study {
-        Study { material, fixed: vec![], cases: vec![LoadCase::new("Case 1")], divisions: 60, shells: true }
+        Study {
+            material,
+            fixed: vec![],
+            sliding: vec![],
+            reference_temperature: 20.0,
+            cases: vec![LoadCase::new("Case 1")],
+            divisions: 60,
+            shells: true,
+        }
     }
 }
 
@@ -116,7 +146,8 @@ pub struct Report {
     pub volume_error: f64,
     pub iterations: usize,
     pub converged: bool,
-    /// Sum of all forces on the part at the supports (should balance the loads): N.
+    /// Sum of all forces on the part at the supports (should balance the loads): N. A temperature adds nothing to it (it
+    /// pushes the part no way as a whole), however hard the supports hold the part against it.
     pub reaction: [f64; 3],
     pub surface: Vec<SurfaceQuad>,
     /// Things to know about this result (thin walls, a mesh not closed, ...).
@@ -139,7 +170,8 @@ const SIDES: [([i8; 3], [usize; 4]); 6] = [
 ];
 
 struct Quad {
-    cube: usize,
+    /// Which side of its cube it is (`SIDES`).
+    side: usize,
     nodes: [usize; 4],
     face: Option<usize>,
 }
@@ -206,9 +238,9 @@ fn surface(grid: &Grid, part: &Part) -> Vec<Quad> {
         }
         let [i, j, k] = grid.cube_ijk(c);
         let nodes = grid.cube_nodes(c);
-        for (n, corners) in SIDES.iter() {
+        for (side, (n, corners)) in SIDES.iter().enumerate() {
             if !grid.solid_at(i as isize + n[0] as isize, j as isize + n[1] as isize, k as isize + n[2] as isize) {
-                quads.push(Quad { cube: c, nodes: corners.map(|l| nodes[l]), face: None });
+                quads.push(Quad { side, nodes: corners.map(|l| nodes[l]), face: None });
             }
         }
     }
@@ -230,7 +262,7 @@ fn surface(grid: &Grid, part: &Part) -> Vec<Quad> {
             let info = &info;
             s.spawn(move || {
                 for q in chunk {
-                    let side = SIDES.iter().find(|(_, corners)| corners.map(|l| grid.cube_nodes(q.cube)[l]) == q.nodes).unwrap().0;
+                    let side = SIDES[q.side].0;
                     let normal = [side[0] as f64, side[1] as f64, side[2] as f64];
                     let ps: Vec<[f64; 3]> = q.nodes.iter().map(|n| grid.node_position(*n)).collect();
                     let centre = [0, 1, 2].map(|a| ps.iter().map(|p| p[a]).sum::<f64>() / 4.0);
@@ -262,43 +294,92 @@ pub fn nearest_face(part: &Part, p: [f64; 3]) -> Option<usize> {
         .map(|(_, f)| f)
 }
 
-/// The checks every run makes before any work. Returns the part wound outward (supports and loads are matched by which way
-/// faces look, so a part wound inward is turned round first) and its longest side.
-fn checked<'a>(part: &'a Part, study: &Study) -> Result<(Cow<'a, Part>, f64), String> {
+/// The part with its triangles facing outward (supports and loads are matched by which way faces look): a part wound inward
+/// is turned round.
+fn outward(part: &Part) -> Cow<'_, Part> {
+    if voxel::mesh_volume(&part.triangles) < 0.0 {
+        Cow::Owned(Part { triangles: part.triangles.iter().map(|t| [t[0], t[2], t[1]]).collect(), face_of: part.face_of.clone() })
+    } else {
+        Cow::Borrowed(part)
+    }
+}
+
+/// The area of each model face, m² (indexed by face number).
+fn face_areas(part: &Part) -> Vec<f64> {
+    let mut area = vec![0.0; part.face_of.iter().max().map_or(0, |f| f + 1)];
+    for (t, f) in part.triangles.iter().zip(&part.face_of) {
+        area[*f] += len(cross(sub(t[1], t[0]), sub(t[2], t[0]))) / 2.0;
+    }
+    area
+}
+
+/// The axis a model face is square to, if it is flat and square to one.
+fn face_axis(part: &Part, face: usize) -> Option<usize> {
+    let mut axis = None;
+    for (t, _) in part.triangles.iter().zip(&part.face_of).filter(|(_, f)| **f == face) {
+        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let l = len(n);
+        if l == 0.0 {
+            continue;
+        }
+        let a = (0..3).find(|&a| n[a].abs() > l * (1.0 - 1e-9))?;
+        if axis.is_some_and(|b| b != a) {
+            return None;
+        }
+        axis = Some(a);
+    }
+    axis
+}
+
+/// The checks every run makes before any work, our own and CalculiX's: the study's numbers, the part's surface and that
+/// something holds it. Returns the part wound outward (`outward`).
+fn checked<'a>(part: &'a Part, study: &Study) -> Result<Cow<'a, Part>, String> {
     study.material.check()?;
     if study.cases.is_empty() {
         return Err("the study has no load case".into());
     }
     for case in &study.cases {
-        if case.loads.is_empty() && case.gravity.is_none() {
-            return Err(format!("{}: nothing pushes the part: add a load or the part's own weight", case.name));
+        if case.loads.is_empty() && case.gravity.is_none() && case.temperature.is_none() {
+            return Err(format!("{}: nothing pushes the part: add a load, the part's own weight or a temperature", case.name));
+        }
+        if case.loads.iter().flat_map(|l| l.force).chain(case.gravity.into_iter().flatten()).any(|v| !v.is_finite()) {
+            return Err(format!("{}: every force and the gravity must be numbers", case.name));
+        }
+        match &case.temperature {
+            Some(Temperature::Uniform(v)) if !v.is_finite() => {
+                return Err(format!("{}: the temperature must be a number", case.name));
+            }
+            Some(Temperature::Field(field)) => field.check().map_err(|e| format!("{}: {e}", case.name))?,
+            _ => {}
+        }
+    }
+    if study.cases.iter().any(|c| c.temperature.is_some()) {
+        let m = &study.material;
+        if !(m.expansion > 0.0 && m.expansion.is_finite()) {
+            return Err("a temperature needs the material's thermal expansion above zero".into());
+        }
+        if !study.reference_temperature.is_finite() {
+            return Err("the reference temperature must be a number".into());
         }
     }
     if part.triangles.is_empty() || part.triangles.len() != part.face_of.len() {
         return Err("the part has no surface".into());
     }
-    let part = if voxel::mesh_volume(&part.triangles) < 0.0 {
-        Cow::Owned(Part { triangles: part.triangles.iter().map(|t| [t[0], t[2], t[1]]).collect(), face_of: part.face_of.clone() })
-    } else {
-        Cow::Borrowed(part)
-    };
-    if study.fixed.is_empty() {
+    let part = outward(part);
+    if study.fixed.is_empty() && study.sliding.is_empty() {
         return Err("nothing holds the part: choose at least one face as a support".into());
     }
-    let (lo, hi) = voxel::bounds(&part.triangles);
-    let longest = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
-    if longest.is_nan() || longest <= 0.0 {
-        return Err("the part has no size".into());
-    }
-    Ok((part, longest))
+    Ok(part)
 }
 
-/// A part filled with cubes, their outer squares matched to its faces: what our own run solves and a CalculiX deck holds.
+/// A part filled with cubes, their outer squares matched to its faces: what our own stress and heat runs solve and a CalculiX
+/// deck holds.
 struct Filled {
     grid: Grid,
     /// Cubes along the longest side (as given, or as chosen).
     divisions: usize,
     quads: Vec<Quad>,
+    /// (cubes' volume - part's volume) / part's volume.
     volume_error: f64,
     /// Notes on the cubes, for every case's report.
     notes: Vec<String>,
@@ -316,13 +397,22 @@ struct Solution {
     notes: Vec<String>,
 }
 
-/// Fills the part with cubes (as many along its longest side as the study says, or the coarsest that fill it) and matches their
-/// outer squares to its faces.
-fn fill(part: &Part, longest: f64, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<Filled, String> {
+/// What a stress run, our own or CalculiX's, says it is doing while its cubes' outer squares are matched to the faces.
+const FINDING_SUPPORTS: &str = "finding the supports and loads";
+
+/// Fills the part (facing outward) with cubes, `divisions` along its longest side or for 0 the coarsest of `AUTO` that keeps
+/// its volume, and matches their outer squares to its faces. `progress` gets a fraction (0..1) and what is being done, the
+/// matching said as `finding`.
+fn fill(part: &Part, divisions: usize, finding: &str, progress: &mut dyn FnMut(f32, &str)) -> Result<Filled, String> {
+    let (lo, hi) = voxel::bounds(&part.triangles);
+    let longest = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max);
+    if longest.is_nan() || longest <= 0.0 {
+        return Err("the part has no size".into());
+    }
     let true_volume = voxel::mesh_volume(&part.triangles).abs();
     let error_of = |g: &Grid| if true_volume > 0.0 { (g.volume() - true_volume) / true_volume } else { 0.0 };
     progress(0.02, "filling the part with cubes");
-    let (grid, divisions) = if study.divisions == 0 {
+    let (grid, divisions) = if divisions == 0 {
         // the coarsest grid that fills the part to within 3% of its volume (so thin walls get their thickness), as long as it
         // stays under the cube limit
         let mut chosen = None;
@@ -339,7 +429,7 @@ fn fill(part: &Part, longest: f64, study: &Study, progress: &mut dyn FnMut(f32, 
         }
         chosen.expect("AUTO is not empty")
     } else {
-        let d = study.divisions.clamp(4, 400);
+        let d = divisions.clamp(4, 400);
         (voxel::voxelize(&part.triangles, longest / d as f64), d)
     };
     let cubes = grid.solid_count();
@@ -363,14 +453,15 @@ fn fill(part: &Part, longest: f64, study: &Study, progress: &mut dyn FnMut(f32, 
             volume_error * 100.0
         ));
     }
-    progress(0.05, "finding the supports and loads");
+    progress(0.05, finding);
     let quads = surface(&grid, part);
     Ok(Filled { grid, divisions, quads, volume_error, notes })
 }
 
 impl Filled {
-    /// The grid's equations with the nodes of the support faces held; every piece of the part must touch a support.
-    fn system(&self, study: &Study) -> Result<solve::System<'_>, String> {
+    /// The grid's equations with the nodes of the support faces held: all three directions on a held face, only the one across
+    /// it on a sliding face. Every piece of the part must be held in all three directions.
+    fn system(&self, part: &Part, study: &Study) -> Result<solve::System<'_>, String> {
         let mut sys = solve::System::new(&self.grid, study.material.youngs_modulus, study.material.poissons_ratio);
         let mut held = 0;
         for q in self.quads.iter().filter(|q| q.face.is_some_and(|f| study.fixed.contains(&f))) {
@@ -379,6 +470,20 @@ impl Filled {
                 let at = sys.index[n] as usize * 3;
                 for d in 0..3 {
                     sys.fixed[at + d] = true;
+                }
+            }
+        }
+        for &f in &study.sliding {
+            if !part.face_of.contains(&f) {
+                return Err(format!("a sliding support is on face {f}, which the part does not have"));
+            }
+            let Some(axis) = face_axis(part, f) else {
+                return Err("a sliding support must be on a flat face square to the x, y or z axis".into());
+            };
+            for q in self.quads.iter().filter(|q| q.face == Some(f)) {
+                held += 1;
+                for n in q.nodes {
+                    sys.fixed[sys.index[n] as usize * 3 + axis] = true;
                 }
             }
         }
@@ -418,6 +523,27 @@ impl Filled {
             }
         }
         Ok(f)
+    }
+
+    /// A case's temperature at each node of `sys`, °C, or none when it has none.
+    fn temperatures(&self, sys: &solve::System, case: &LoadCase) -> Result<Option<Vec<f64>>, String> {
+        let grid = &self.grid;
+        match &case.temperature {
+            None => Ok(None),
+            Some(Temperature::Uniform(v)) => Ok(Some(vec![*v; sys.nodes.len()])),
+            // a node of these cubes stands up to most of a cube out of the part, and a heat study's outer points up to most of
+            // one of its cubes inside it: a field further off belongs to another shape
+            Some(Temperature::Field(field)) => sys
+                .nodes
+                .iter()
+                .map(|&n| {
+                    field.at(grid.node_position(n), 2.0 * (grid.h + field.h)).ok_or_else(|| {
+                        format!("{}: the temperatures do not cover the part (they were worked out for another shape)", case.name)
+                    })
+                })
+                .collect::<Result<Vec<f64>, String>>()
+                .map(Some),
+        }
     }
 
     /// A case's report from what a solver found at the nodes: the highest stress and displacement, and the coloured surface.
@@ -474,14 +600,19 @@ impl Filled {
 /// Runs the study: the part is filled with cubes once, and each load case is solved on them. A report for each case, in the
 /// study's order. `progress` gets a fraction (0..1) and what is being done.
 pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<Vec<Report>, String> {
-    let (part, longest) = checked(part, study)?;
+    let part = checked(part, study)?;
+    let mut plate_notes = Vec::new();
     if study.shells {
         if let Some(plate) = shell::plate(&part) {
-            return shell::run(&plate, &part, study, progress);
+            if study.sliding.is_empty() && study.cases.iter().all(|c| c.temperature.is_none()) {
+                return shell::run(&plate, &part, study, progress);
+            }
+            plate_notes.push("shell elements take neither sliding supports nor temperatures, so this plate is made of cubes".to_string());
         }
     }
-    let filled = fill(&part, longest, study, progress)?;
-    let sys = filled.system(study)?;
+    let mut filled = fill(&part, study.divisions, FINDING_SUPPORTS, progress)?;
+    filled.notes.extend(plate_notes);
+    let sys = filled.system(&part, study)?;
     let grid = &filled.grid;
     let h = grid.h;
     let cube_mass = filled.cube_mass(study);
@@ -508,6 +639,27 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
                 }
             }
         }
+        // each node's thermal strain α (T - T_ref), and the forces of the cubes' expanding
+        let thermal = match filled.temperatures(&sys, case)? {
+            None => vec![0.0; sys.nodes.len()],
+            Some(temperatures) => {
+                let (alpha, reference) = (study.material.expansion, study.reference_temperature);
+                let strain: Vec<f64> = temperatures.iter().map(|v| alpha * (v - reference)).collect();
+                let s = study.material.youngs_modulus * h * h;
+                for c in 0..grid.solid.len() {
+                    if !grid.solid[c] {
+                        continue;
+                    }
+                    let corners = grid.cube_nodes(c);
+                    let e = corners.map(|n| strain[sys.index[n] as usize]);
+                    for (i, row) in element.thermal_forces.iter().enumerate() {
+                        let at = sys.index[corners[i / 3]] as usize * 3 + i % 3;
+                        f[at] += s * row.iter().zip(&e).map(|(g, e)| g * e).sum::<f64>();
+                    }
+                }
+                strain
+            }
+        };
         progress(start, &label(&format!("solving {unknowns} unknowns")));
         let max_iter = (unknowns / 2).clamp(2000, 40_000);
         let solved = sys.solve(&f, 1e-8, max_iter, &mut |it, r| {
@@ -516,16 +668,17 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
             progress(start + share * 0.95 * done, &label(&format!("solving: step {it}")));
         });
         let u = &solved.displacement;
-        // stresses: each cube's at its corners (bubbles included, so a bent cube shows its outer-fibre stress), averaged at
-        // each node over the cubes that share it
+        // stresses: each cube's at its corners (bubbles included, so a bent cube shows its outer-fibre stress; its thermal
+        // strain taken off), averaged at each node over the cubes that share it
         let mut sum = vec![[0.0f64; 6]; sys.nodes.len()];
         let mut count = vec![0u8; sys.nodes.len()];
         for c in 0..grid.solid.len() {
             if !grid.solid[c] {
                 continue;
             }
-            let strains = element.corner_strains(&sys.cube_displacements(c, u), h);
-            for (corner, n) in grid.cube_nodes(c).iter().enumerate() {
+            let corners = grid.cube_nodes(c);
+            let strains = element.corner_strains(&sys.cube_displacements(c, u), &corners.map(|n| thermal[sys.index[n] as usize]), h);
+            for (corner, n) in corners.iter().enumerate() {
                 let at = sys.index[*n] as usize;
                 for r in 0..6 {
                     for k in 0..6 {
@@ -569,36 +722,27 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
     Ok(reports)
 }
 
-/// Every piece of the part (cubes joined face to face) must touch a support, or it could move freely.
+/// Every piece of the part (cubes joined face to face) must be held in all three directions by its supports, or it could
+/// move freely.
 fn held_everywhere(grid: &Grid, sys: &solve::System) -> Result<(), String> {
-    let mut seen = vec![false; grid.solid.len()];
-    let mut stack = Vec::new();
-    for start in 0..grid.solid.len() {
-        if !grid.solid[start] || seen[start] {
-            continue;
-        }
-        let mut held = false;
-        seen[start] = true;
-        stack.push(start);
-        while let Some(c) = stack.pop() {
-            if !held && grid.cube_nodes(c).iter().any(|n| sys.fixed[sys.index[*n] as usize * 3]) {
-                held = true;
-            }
-            let [i, j, k] = grid.cube_ijk(c);
-            for (n, _) in SIDES.iter() {
-                let (a, b, e) = (i as isize + n[0] as isize, j as isize + n[1] as isize, k as isize + n[2] as isize);
-                if grid.solid_at(a, b, e) {
-                    let m = grid.cube(a as usize, b as usize, e as usize);
-                    if !seen[m] {
-                        seen[m] = true;
-                        stack.push(m);
-                    }
+    let (piece, count) = grid.pieces();
+    // per piece: the directions some node of it is held in
+    let mut held = vec![[false; 3]; count];
+    for c in 0..grid.solid.len() {
+        if grid.solid[c] {
+            let p = &mut held[piece[c] as usize];
+            for n in grid.cube_nodes(c) {
+                for (d, h) in p.iter_mut().enumerate() {
+                    *h |= sys.fixed[sys.index[n] as usize * 3 + d];
                 }
             }
         }
-        if !held {
-            return Err("a piece of the part is not held by any support (it would move freely): add a support on it".into());
-        }
+    }
+    if held.iter().any(|p| !p.iter().any(|h| *h)) {
+        return Err("a piece of the part is not held by any support (it would move freely): add a support on it".into());
+    }
+    if held.iter().any(|p| !p.iter().all(|h| *h)) {
+        return Err("a piece of the part is held in only some directions (it would slide freely): add a support across them".into());
     }
     Ok(())
 }
@@ -746,9 +890,19 @@ mod tests {
         // three cases over one bar held at x = 0: 100 N down, 200 N down, 1000 N pulling along it, and its own weight
         let (part, mut study) = bar(40, [0.0, 0.0, -100.0]);
         study.cases[0].name = "light".into();
-        study.cases.push(LoadCase { name: "heavy".into(), loads: vec![Load { faces: vec![1], force: [0.0, 0.0, -200.0] }], gravity: None });
-        study.cases.push(LoadCase { name: "pull".into(), loads: vec![Load { faces: vec![1], force: [1000.0, 0.0, 0.0] }], gravity: None });
-        study.cases.push(LoadCase { name: "weight".into(), loads: vec![], gravity: Some([0.0, 0.0, -9.81]) });
+        study.cases.push(LoadCase {
+            name: "heavy".into(),
+            loads: vec![Load { faces: vec![1], force: [0.0, 0.0, -200.0] }],
+            gravity: None,
+            temperature: None,
+        });
+        study.cases.push(LoadCase {
+            name: "pull".into(),
+            loads: vec![Load { faces: vec![1], force: [1000.0, 0.0, 0.0] }],
+            gravity: None,
+            temperature: None,
+        });
+        study.cases.push(LoadCase { name: "weight".into(), loads: vec![], gravity: Some([0.0, 0.0, -9.81]), temperature: None });
         let mut seen = Vec::new();
         let reports = run(&part, &study, &mut |f, what| seen.push((f, what.to_string()))).unwrap();
         assert_eq!(reports.iter().map(|r| r.case.as_str()).collect::<Vec<_>>(), ["light", "heavy", "pull", "weight"]);
@@ -803,12 +957,257 @@ mod tests {
     #[test]
     fn a_thin_part_is_made_of_shell_elements_and_a_block_of_cubes() {
         let (triangles, face_of) = boxed([0.0, 0.0, 0.0], [0.1, 0.02, 0.002]);
+        let part = Part { triangles, face_of };
         let mut s = Study::new(steel());
         s.fixed = vec![0];
         s.cases[0].loads = vec![Load { faces: vec![1], force: [0.0, 0.0, -1.0] }];
-        let plate = one(&Part { triangles, face_of }, &s);
+        let plate = one(&part, &s);
         assert!(plate.shells && plate.notes[0].contains("thin plate"), "{:?}", plate.notes);
+        let (bar_part, study) = bar(20, [0.0, 0.0, -100.0]);
+        assert!(!one(&bar_part, &study).shells, "a square bar is a solid");
+        // shell elements take no temperature: the plate is made of cubes then
+        s.material = steel().with_heat(50.0, 486.0, 12.0);
+        s.cases[0].temperature = Some(Temperature::Uniform(30.0));
+        let hot = one(&part, &s);
+        assert!(!hot.shells && hot.notes.iter().any(|n| n.contains("shell elements take neither")), "{:?}", hot.notes);
+    }
+
+    /// The part turned 30° about z.
+    fn turned(part: &Part) -> Part {
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        Part {
+            triangles: part.triangles.iter().map(|t| t.map(|p| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]])).collect(),
+            face_of: part.face_of.clone(),
+        }
+    }
+
+    /// E α ΔT for the hot bar: 200 GPa * 12 µm/(m K) * 50 K = 120 MPa.
+    const SQUEEZE: f64 = 200e9 * 12e-6 * 50.0;
+
+    /// The 100 x 10 x 10 mm steel bar (α = 12 µm/(m K)) at `temperature`, free of stress at 20 °C, on the given supports;
+    /// 2.5 mm cubes.
+    fn hot_bar(fixed: &[usize], sliding: &[usize], temperature: Temperature) -> Report {
+        let (part, mut study) = bar(40, [0.0; 3]);
+        study.material = steel().with_heat(50.0, 486.0, 12.0);
+        study.fixed = fixed.to_vec();
+        study.sliding = sliding.to_vec();
+        study.cases[0].loads.clear();
+        study.cases[0].temperature = Some(temperature);
+        one(&part, &study)
+    }
+
+    /// Stress and displacement at every surface corner halfway along the bar, on the given face.
+    fn halfway(r: &Report, face: usize) -> Vec<(f64, [f64; 3])> {
+        r.surface
+            .iter()
+            .filter(|q| q.face == Some(face))
+            .flat_map(|q| {
+                (0..4).filter(|&c| (q.corners[c][0] - 0.05).abs() < 1e-9).map(|c| (q.stress[c], q.displacement[c])).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_bar_heated_and_held_at_both_ends_is_squeezed_by_e_alpha_dt() {
+        // 50 K hotter and not let grow: σ = -E α ΔT = -120 MPa along it, nothing across it, so von Mises 120 MPa. Squeezed,
+        // its sides bulge by (1 + ν) α ΔT across it (a bar pulled to the same stress would show 1 - ν)
+        let bulge = 1.3 * 12e-6 * 50.0;
+        // held by sliding supports at both ends (and on one side and the bottom, which only stop it sliding off): the
+        // textbook bar exactly, the same stress everywhere and the side at y = 10 mm out by 1.3 * 600e-6 * 10 mm = 7.8 µm
+        let r = hot_bar(&[], &[0, 1, 2, 4], Temperature::Uniform(70.0));
+        assert!(r.converged);
+        for q in &r.surface {
+            for s in q.stress {
+                assert!((s - SQUEEZE).abs() < 1e-6 * SQUEEZE, "{} MPa", s / 1e6);
+            }
+        }
+        for q in r.surface.iter().filter(|q| q.face == Some(3)) {
+            for d in q.displacement {
+                assert!((d[1] - bulge * 0.01).abs() < 1e-6 * bulge * 0.01 && d[0].abs() < 1e-12, "{d:?}");
+            }
+        }
+        // the force the ends hold it with is E α ΔT A = 120 MPa * 100 mm² = 12 kN: pushing the heated bar's far end back with
+        // it (sliding on the near end only) keeps the bar at its length, squeezed the same everywhere, and the near end takes it
+        let force = SQUEEZE * 1e-4;
+        let (part, mut study) = bar(40, [-force, 0.0, 0.0]);
+        study.material = steel().with_heat(50.0, 486.0, 12.0);
+        study.fixed.clear();
+        study.sliding = vec![0, 2, 4];
+        study.cases[0].temperature = Some(Temperature::Uniform(70.0));
+        let pushed = one(&part, &study);
+        for q in &pushed.surface {
+            for (s, d) in q.stress.iter().zip(q.displacement) {
+                assert!((s - SQUEEZE).abs() < 1e-6 * SQUEEZE, "{} MPa", s / 1e6);
+                assert!(d[0].abs() < 1e-6 * 12e-6 * 50.0 * 0.1, "{d:?}");
+            }
+        }
+        assert!((pushed.reaction[0] - force).abs() < 1e-6 * force, "{:?}", pushed.reaction);
+        // held in place at both ends: the ends cannot bulge either. Held across, a piece pushes out along the bar instead,
+        // by 2ν(1 + ν)/(1 - ν) α ΔT = 1.11 α ΔT, so the rest of the bar is squeezed a little harder than the textbook bar: by
+        // a few percent for a bar ten times as long as it is wide (3% with these cubes, falling slowly with finer ones, as
+        // the clamped edges' peaks sharpen). Halfway along, the side bulges out from the middle (1 + ν) α ΔT * 5 mm = 3.9 µm
+        // (0.7% more, from the harder squeeze)
+        let r = hot_bar(&[0, 1], &[], Temperature::Uniform(70.0));
+        let mid = halfway(&r, 3);
+        assert!(!mid.is_empty());
+        for (s, d) in mid {
+            assert!(s > SQUEEZE && s < 1.04 * SQUEEZE, "{} MPa", s / 1e6);
+            assert!((d[1] - bulge * 0.005).abs() < 0.01 * bulge * 0.005 && d[0].abs() < 1e-9, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_free_bar_heated_evenly_grows_alpha_dt_l_without_stress() {
+        // sliding supports on three faces square to each other only stop it moving away: it grows α ΔT = 600 µm/m every
+        // way, its far end by 600e-6 * 100 mm = 60 µm, and nothing is stressed
+        let grow = 12e-6 * 50.0;
+        let r = hot_bar(&[], &[0, 2, 4], Temperature::Uniform(70.0));
+        assert!(r.max_stress < 1e-6 * SQUEEZE, "{} Pa", r.max_stress);
+        for q in r.surface.iter().filter(|q| q.face == Some(1)) {
+            for d in q.displacement {
+                assert!((d[0] - grow * 0.1).abs() < 1e-6 * grow * 0.1, "{d:?}");
+            }
+        }
+        // the far corner moves α ΔT times its distance from the held corner
+        let corner = grow * (0.1f64 * 0.1 + 2.0 * 0.01 * 0.01).sqrt();
+        assert!((r.max_displacement - corner).abs() < 1e-6 * corner, "{} vs {corner}", r.max_displacement);
+    }
+
+    #[test]
+    fn a_heat_study_s_temperatures_load_the_stress_study() {
+        // the heat study's rod (the same bar, the same cubes): held at 70 °C at both ends it is 70 °C all through, and as a
+        // load the even heating above
+        let (part, _) = bar(40, [0.0; 3]);
+        let mut heat = thermal::Study::new(steel().with_heat(50.0, 486.0, 12.0));
+        heat.divisions = 40;
+        let held = |t0: f64, t1: f64| {
+            vec![
+                thermal::FixedTemperature { faces: vec![0], temperature: t0 },
+                thermal::FixedTemperature { faces: vec![1], temperature: t1 },
+            ]
+        };
+        heat.cases[0].temperatures = held(70.0, 70.0);
+        heat.cases.push(thermal::Case { temperatures: held(100.0, 20.0), ..thermal::Case::new("100 to 20") });
+        let temps = thermal::run(&part, &heat, &mut |_, _| {}).unwrap();
+        let even = hot_bar(&[], &[0, 2, 4], Temperature::Field(temps[0].field.clone()));
+        let grow = 12e-6 * 50.0;
+        assert!(even.max_stress < 1e-6 * SQUEEZE, "{} Pa", even.max_stress);
+        let corner = grow * (0.1f64 * 0.1 + 2.0 * 0.01 * 0.01).sqrt();
+        assert!((even.max_displacement - corner).abs() < 1e-6 * corner);
+        // 100 °C at one end, 20 °C at the other: free, it grows α ∫ (T - 20) dx = 12e-6 * 40 * 0.1 = 48 µm, unstressed. Its
+        // sides spread more at the hot end, so its ends bow (the free shape has u_x = α ((T₀ - 20) x + (dT/dx)(x² - y² - z²)/2)): the
+        // far end by α |dT/dx| (y² + z²) / 2, 12e-6 * 800 * 2e-4 / 2 = 0.96 µm from its centre to the corner. The sliding
+        // support keeps the held end flat, which stresses that end only: halfway along there is none
+        let sloped = hot_bar(&[], &[0, 2, 4], Temperature::Field(temps[1].field.clone()));
+        let far: Vec<f64> = sloped.surface.iter().filter(|q| q.face == Some(1)).flat_map(|q| q.displacement.map(|d| d[0])).collect();
+        let mean = far.iter().sum::<f64>() / far.len() as f64;
+        assert!((mean - 48e-6).abs() < 1e-6 * 48e-6, "{} µm", mean * 1e6);
+        let bow = far.iter().fold(f64::MIN, |a, b| a.max(*b)) - far.iter().fold(f64::MAX, |a, b| a.min(*b));
+        assert!((bow - 0.96e-6).abs() < 0.01 * 0.96e-6, "{} µm", bow * 1e6);
+        for (s, _) in halfway(&sloped, 3) {
+            assert!(s < 1e-4 * 200e9 * 12e-6 * 80.0, "{} MPa halfway", s / 1e6);
+        }
+        assert!(sloped.max_stress_at[0] < 1e-9, "at the held end: {:?}", sloped.max_stress_at);
+    }
+
+    #[test]
+    fn a_heat_study_on_finer_cubes_loads_a_turned_part() {
+        // the bar 100 °C at one end and 20 °C at the other, held in place at the hot end: it grows α ∫ (T - 20) dx = 48 µm
+        // along itself, and about 2.4% more from the held end, which (kept from spreading across) pushes out along the bar
+        let growth = |part: &Part, along: [f64; 3], heat_divisions: usize| {
+            let mut heat = thermal::Study::new(steel().with_heat(50.0, 486.0, 12.0));
+            heat.divisions = heat_divisions;
+            heat.cases[0].temperatures = vec![
+                thermal::FixedTemperature { faces: vec![0], temperature: 100.0 },
+                thermal::FixedTemperature { faces: vec![1], temperature: 20.0 },
+            ];
+            let field = thermal::run(part, &heat, &mut |_, _| {}).unwrap().remove(0).field;
+            let mut study = Study::new(steel().with_heat(50.0, 486.0, 12.0));
+            study.fixed = vec![0];
+            study.divisions = 40;
+            study.cases[0].temperature = Some(Temperature::Field(field));
+            let r = one(part, &study);
+            let far: Vec<f64> =
+                r.surface.iter().filter(|q| q.face == Some(1)).flat_map(|q| q.displacement.map(|d| dot3(d, along))).collect();
+            far.iter().sum::<f64>() / far.len() as f64
+        };
+        let (straight, _) = bar(40, [0.0; 3]);
+        let lined_up = growth(&straight, [1.0, 0.0, 0.0], 40);
+        assert!(lined_up > 48e-6 && lined_up < 1.04 * 48e-6, "{} µm", lined_up * 1e6);
+        // turned 30° about z, on 2.3 mm cubes: their stair steps stand out of the part well past the outer points of a heat
+        // study on cubes a quarter their size, and take the nearest point's temperature there. It grows as with the heat study
+        // on its own cubes, and as the bar lined up with the axes
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let part = turned(&straight);
+        let (same, finer) = (growth(&part, [c, s, 0.0], 40), growth(&part, [c, s, 0.0], 160));
+        assert!((finer - same).abs() < 0.002 * same, "{} µm vs {} µm", finer * 1e6, same * 1e6);
+        assert!((finer - lined_up).abs() < 0.01 * lined_up, "{} µm vs {} µm lined up", finer * 1e6, lined_up * 1e6);
+    }
+
+    #[test]
+    fn a_force_or_temperature_that_is_not_a_number_is_refused() {
+        let (part, mut study) = bar(20, [0.0, 0.0, f64::NAN]);
+        let refused = |study: &Study| run(&part, study, &mut |_, _| {}).unwrap_err();
+        assert!(refused(&study).contains("Case 1: every force and the gravity must be numbers"));
+        study.cases[0].loads.clear();
+        study.cases[0].gravity = Some([0.0, 0.0, f64::INFINITY]);
+        assert!(refused(&study).contains("every force and the gravity must be numbers"));
+        study.cases[0].gravity = None;
+        study.material = steel().with_heat(50.0, 486.0, 12.0);
+        for v in [f64::NAN, f64::INFINITY] {
+            study.cases[0].temperature = Some(Temperature::Uniform(v));
+            assert!(refused(&study).contains("Case 1: the temperature must be a number"));
+        }
+        // a heat study's temperatures with one that is not a number, and with no spacing
+        let mut field = thermal::TemperatureField { origin: [-0.01; 3], h: 0.05, n: [4, 2, 2], values: vec![Some(70.0); 16] };
+        field.values[3] = Some(f64::NAN);
+        study.cases[0].temperature = Some(Temperature::Field(field.clone()));
+        assert!(refused(&study).contains("Case 1: every temperature must be a number"));
+        study.cases[0].temperature = Some(Temperature::Field(thermal::TemperatureField { h: 0.0, ..field }));
+        assert!(refused(&study).contains("Case 1: the temperatures are not laid out on a grid"));
+    }
+
+    #[test]
+    fn what_holds_a_heated_part_and_what_cannot() {
+        let (part, mut study) = bar(20, [0.0; 3]);
+        study.cases[0].loads.clear();
+        study.cases[0].temperature = Some(Temperature::Uniform(70.0));
+        // the material has no expansion
+        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("thermal expansion"));
+        study.material = steel().with_heat(50.0, 486.0, 12.0);
+        // sliding on its ends only: free to slide sideways
+        study.fixed.clear();
+        study.sliding = vec![0, 1];
+        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("slide freely"));
+        // a sliding support on a slanted face, and on a face the part does not have
+        study.sliding = vec![0, 4];
+        assert!(run(&turned(&part), &study, &mut |_, _| {}).unwrap_err().contains("square to the x, y or z axis"));
+        study.sliding = vec![0, 2, 4, 42];
+        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("face 42, which the part does not have"));
+        // a heat study's temperatures for another shape
+        let field = thermal::TemperatureField { origin: [1.0; 3], h: 0.01, n: [2, 2, 2], values: vec![Some(70.0); 8] };
+        study.sliding = vec![0, 2, 4];
+        study.cases[0].temperature = Some(Temperature::Field(field));
+        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("do not cover the part"));
+    }
+
+    #[test]
+    fn a_stress_run_says_it_finds_the_supports_and_loads_where_a_heat_run_finds_its_faces() {
+        // both match the cubes' outer squares to the faces: our own run and the CalculiX deck say it as the Stress Test always
+        // has, a heat study as its own
         let (part, study) = bar(20, [0.0, 0.0, -100.0]);
-        assert!(!one(&part, &study).shells, "a square bar is a solid");
+        let mut ours = Vec::new();
+        run(&part, &study, &mut |_, what| ours.push(what.to_string())).unwrap();
+        let mut deck = Vec::new();
+        calculix::deck(&part, &study, &mut |_, what| deck.push(what.to_string())).unwrap();
+        let mut heat = thermal::Study::new(steel().with_heat(50.0, 486.0, 12.0));
+        heat.divisions = 20;
+        heat.cases[0].temperatures = vec![thermal::FixedTemperature { faces: vec![0], temperature: 20.0 }];
+        let mut warmed = Vec::new();
+        thermal::run(&part, &heat, &mut |_, what| warmed.push(what.to_string())).unwrap();
+        for said in [&ours, &deck] {
+            assert!(said.iter().any(|w| w == "finding the supports and loads"), "{said:?}");
+        }
+        assert!(warmed.iter().any(|w| w == "finding the faces"), "{warmed:?}");
     }
 }
