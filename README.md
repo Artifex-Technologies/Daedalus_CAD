@@ -11,8 +11,8 @@ A SketchUp-style modeler in Rust, built from first principles (no code derived f
 
 **How it is tested.** Every push runs CI on Arch Linux (formatting, clippy, then `cargo test` for the whole workspace) and
 on Windows (build and test). The tests cover the modelling core (faces, push/pull, undo), the file formats (written and
-read back), the sheet-metal flat patterns against numbers I worked out by hand, and the stress test against the textbook
-formulas.
+read back), the sheet-metal flat patterns against numbers I worked out by hand, and the stress test and the heat solver
+against the textbook formulas.
 
 ## Goals
 One multi-purpose CAD tool: SketchUp-style 3D modeling for buildings and layouts, top-down 2D
@@ -22,7 +22,8 @@ laser/waterjet and bending services). SketchUp's tools and controls are the mode
 ## Layout
 - `daedalus-core`: `Mesh` (interchange), `HalfEdgeMesh` (topology checks, normals, `split_face`,
   `push_pull`, `erase_face`), `Model` (document with atomic undo/redo), `sketch` (workplanes,
-  rectangle, circle, polygon) and `triangulate` (ear clipping for concave faces)
+  rectangle, circle, polygon), `triangulate` (ear clipping for concave faces) and `scan` (3D scans: point clouds, their
+  clean-up and a mesh made of one)
 - `daedalus-io`: format importers/exporters behind `MeshImporter` / `MeshExporter`
 - `daedalus-app`: CLI that prints mesh stats
 - `daedalus-viewer`: the modeler (wgpu + egui). `cargo run -p daedalus-viewer [-- model.stl]`
@@ -32,7 +33,7 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 
 | Tool | Key | Use |
 |---|---|---|
-| Select | Space | click a face, an edge or a line (Ctrl adds, Shift toggles); drag a box: left to right takes what is wholly inside, right to left what it touches (Ctrl+Shift takes out); drag screen text to move it; Delete erases it |
+| Select | Space | click a face, an edge or a line (Ctrl adds, Shift toggles); drag a box: left to right takes what is wholly inside, right to left what it touches (Ctrl+Shift takes out); drag text to move it (text with a leader keeps its point); Delete erases it |
 | Line | L | click corners; click the start point to close the loop into a face |
 | Rectangle | R | two corners, or type `width,height` after the first |
 | Circle | C | centre, then radius (click or type); type `24s` to set segments |
@@ -83,8 +84,12 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   on a picked edge lets it go), then type the distance across the faces, or the radius, and press Enter: one undo step. A
   chamfer is one flat cut; a fillet is a rounded strip of equal segments (the Measurements box takes `12s` for the
   segments, 8 to start), recognised as an arc on the end faces, with soft edges across it so it shades smooth. Convex edges lose
-  material, concave edges gain it. Edges that share a corner are done one at a time; a size too large for the faces is
-  refused with the reason.
+  material, concave edges gain it. Two picked edges that meet at a corner join in a mitre, where the corner looks the same
+  from both (a block's corner, a prism's top, the inside corner of an L); an edge that ends on a strip made before meets it
+  the same way when the size and segments match. All three edges at a corner, picked together, end in a triangle (chamfer)
+  or a piece of a ball of the fillet's radius, so filleting every edge of a block makes a rounded box. The strips and
+  corners take the paint, layer and Hide state of the faces beside them. Corners where more than three edges meet, faces
+  with openings, faces that are not flat and a size too large for the faces are refused with the reason.
 - Trim and Extend (Tools menu and toolbar), on loose lines: Trim takes the stretch of a line between the crossings either side
   of your click away (back to the line's end where nothing crosses that side); Extend lengthens the end of a line nearest your
   click to the first line or edge it would meet, and closes the face that completes. A line drawn in two goes counts as one;
@@ -92,9 +97,12 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type; Enter starts a new line, and a click away (or Ctrl+Enter)
-  finishes. Clicked in empty space it makes screen text, fixed to the view: drag it with Select or Move to move it, or click
-  it with Move and click where it goes (one undo step; Esc puts it back). 3D Text: type the words, height and depth, then
-  click a face or the ground. Axes: pick a new origin, red and green direction; Tools > Reset Axes.
+  finishes. Clicked in empty space it makes screen text, fixed to the view. Drag either kind with Select or Move to move it,
+  or click it with Move and click where it goes (one undo step; Esc puts it back); text with a leader moves its words and
+  keeps its point, and its words stay by the mouse when the view is turned or zoomed meanwhile. With nothing selected, Move
+  lights the text under the mouse, not the face or group behind it; with a selection, Move moves the selection from
+  wherever it is clicked, text or not. 3D Text: type the words, height and depth, then click a face or the ground. Axes:
+  pick a new origin, red and green direction; Tools > Reset Axes.
 
 ## Solid inspector
 Checks whether a model is a valid solid (open borders, non-manifold edges, flipped or inverted
@@ -162,7 +170,9 @@ no source from those projects is used.
 - Native save format; SKP read through `skp-convert` instead of the SDK
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry, moved by dragging it); either may run over several lines
-- Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed)
+- 3D printing: 3MF export and a print check (bed size, filament, overhangs, thin walls), then on to OrcaSlicer
+- Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed). When CalculiX (`ccx`) is installed, the panel also runs the same cubes in it (Run in CalculiX, its result shown like our own) and exports the study as a CalculiX input deck to run elsewhere (both with Run's limits on the number of cubes); without it those buttons are not there
+- 3D scans (in the core so far; the modeler does not show point clouds or offer these steps yet): point clouds read from PLY, XYZ and PTS files, cropped to a box, cleared of the table the object stood on (the plane holding the most points, found by RANSAC) and of outliers (points much farther from their nearest neighbours than the rest), thinned to one point per cell of a voxel grid, given normals (fitted to each point's neighbours and turned to agree across the surface) and made a mesh by ball pivoting (Bernardini et al. 1999), our own implementation from the paper
 
 Known limitations: no sheet layouts with vector PDF/DXF output.
 
@@ -177,6 +187,7 @@ highest stress is at the foot of the upright, and the bend is drawn larger so it
 | STL, OBJ | import + export | hand-written parsers; neither says which way is up, so File > Up axis for OBJ and STL turns a Y-up file to Z-up on opening (Z up is the default), and Save writes a file opened that way back Y-up; STL's corners closer than a millionth of the model's size are welded into one vertex on import (a triangle that collapses is left out) |
 | DXF | import + export | ASCII and binary. Reads `3DFACE`, polyface and polygon meshes, `SOLID`, `TRACE` and `HATCH` (its boundary as a face, islands as holes), `LINE`, `ARC`, `CIRCLE`, `ELLIPSE`, `SPLINE` (control points, knots and weights, or fit points: the cubic through them that CAD programs draw, its knots at the lengths of the chords, along the end tangents when given, else with no bend at its ends), `LWPOLYLINE` and `POLYLINE` (bulges too; curves as segments, which are one arc or circle again where they are one), and `BLOCK`s placed by `INSERT` (scale, rotation, extrusion direction, and rows and columns of copies) as components (anonymous ones, `*`, as groups); `TEXT`, `MTEXT` and shown `ATTRIB`s as text, aligned and linear `DIMENSION`s as dimensions (other kinds, and one with its own text, drawn from their block), `POINT` as a guide point and `XLINE` and `RAY` as guide lines; `$INSUNITS` sets the scale and the units shown; a drawing that names none follows `$MEASUREMENT` (inches or millimetres), and one with neither opens in metres and says so. Points closer than a billionth of the size of what the lines and faces span (far from the origin, a hundred-billionth of their distance from it) are one, so the end of an arc meets the line drawn to it. Faces take their colour: the true colour (420), else the colour number (62) by the AutoCAD Colour Index (7, white or black by the background, is none), BYLAYER the layer's, BYBLOCK the colour of the `INSERT` placing the block (its copies share the first one's colours, and a note says so). Every entity goes on the layer it names, as a layer of the model (layer `0`, or one named Layer0 in any case, is Layer0; layers frozen or off in the LAYER table come in switched off), and written back on it, with a layer table (a layer switched off is written off, with what is on it; each layer's colour as its true colour, read back too). Faces are joined again across invisible edges (`3DFACE` edge flags, a polyface mesh's negative indices): pieces in one plane become one face, holes too, and an edge between faces at an angle is a soft edge. Every other entity (ACIS solids such as `3DSOLID` and `REGION`, leaders, images...) is named in a message on opening, with how many, and a line lying on one on another layer is read once, on the first one's layer, and noted. Writes each face as one `3DFACE` (a triangle or a convex quad) or as triangles whose edges inside it are invisible (soft and hidden edges invisible too), in its colour (the true colour, 420, and the nearest colour number, 62, a grey's the nearest grey; a face with no paint is colour 7, not its layer's), so a DXF saved and opened again has the same faces; loose arcs and circles as `ARC` and `CIRCLE` with their own centre, radius and angles, each number to the digits rounding leaves it, and the same numbers when saved again (they open again with a segment every 7.5 degrees, at least four), other loose lines as `LINE`; components as named `BLOCK`s and groups as anonymous ones placed by `INSERT`s (each opens as what it was; one placed with a shear or an uneven scale, and a Dynamic Component, as its geometry); text notes as `TEXT`, one per line (without the leader) and dimensions as aligned `DIMENSION`s with their `*D` block, text 1/50 of the model's largest side high; what Hide hides is left out, and named. Save writes the lengths in the units shown (feet and inches as feet) with their `$INSUNITS` line, so a drawing in inches stays in inches |
 | GLB, glTF (glTF 2.0 binary, and the JSON form with the buffer embedded as a data URI) | export | triangles, one primitive per paint colour (`baseColorFactor`), loose lines as lines; flat normals, except that faces joined by soft edges share the average of their face normals at those vertices (smooth shading along soft edges only); Y-up and metres, as glTF is (the model is turned from Z-up on the way out); textures are not written |
+| 3MF (`.3mf`) | export | for 3D printers' slicers. Our own writer (`daedalus-io/src/threemf.rs`, from the 3MF Core Specification and the ZIP format's): the package's `[Content_Types].xml`, `_rels/.rels` and `3D/3dmodel.model`, stored uncompressed (as 3MF allows; no compression library). Each group or component at the top of the model is an object, and each copy of a component a build item placing that one object with its transform (a mirrored copy and a Dynamic Component are written out as objects of their own); groups and components inside it are written into it, and the loose faces are one object more. Faces as triangles, paint as base materials (`displaycolor`); Save writes lengths in the units shown (feet and inches as inches), Export in millimetres; what Hide hides and layers switched off are left out, as are lines, guides, notes and textures |
 | DAE | import + export | triangles, polylist, polygons; nodes place each geometry (`matrix`, `translate`, `rotate`, `scale`, `lookat`, `skew`, nested nodes, `instance_node`); an `instance_controller` shows a skin's mesh in the pose it was bound in (its bind shape matrix) and a morph's base mesh; a face takes its material's diffuse colour, or the average colour of its diffuse texture's image when that is a PNG, JPEG, TIFF or BMP file in the model's folder or a folder inside it (a file with no visual scene is read geometry by geometry, painted by the first `instance_geometry` that binds materials to it); `<unit meter>` scales to metres and `<up_axis>` (Y_UP, the COLLADA default, or X_UP) is turned to Z-up. Opening one names what is not read: joints and weights, morph targets, animation, the textures themselves, and textures in other slots than diffuse (specular, bump and so on) |
 | JPEG/PNG/TIFF/BMP/DIB | load | `image` crate |
 | PSD | load | flattened composite only (`psd` crate) |
@@ -184,7 +195,10 @@ highest stress is at the foot of the upright, and the bend is drawn larger so it
 | FBX | import (optional) | meshes, FBX 7.x binary or text, behind the cargo feature `fbx` (`cargo build -p daedalus-viewer --features fbx`; off by default so the plain build stays lean). Reads each mesh's vertices and polygons, placed by every model it is connected to and that model's parents (translation, rotation in its rotation order, scaling, pre- and post-rotation, pivots and offsets as the FBX SDK documents them, and the geometric offset), scaled to metres by the file's unit; a face takes the diffuse colour of the material its polygon names. The file's own axes (`UpAxis`, `FrontAxis`, `CoordAxis` of its global settings, left-handed ones mirrored) turn it to Z up when it names them, and File > Up axis ("The file's own" to start with, or Z up or Y up) overrides it, as it does for OBJ and STL. Opening one names what is not read: animation (the model is read as it stands), skins and blend shapes, textures, NURBS and other geometry. The installer (`packaging/install.sh`) builds with it. The binary form is read with the pure-Rust `fbxcel` crate (MIT or Apache-2.0), the text form by our own reader |
 | Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again; version 8 records what is hidden; version 11 records layers, what is on them and the saved scenes; version 12 records each face's identity, which stays with it through edits; version 13 records a layer's colour when it is not the one it was given); `.daedalus`, its earlier name, still opens and saves under its own name |
 | SKP | import | through `tools/skp-convert` (OpenSKP, installed apart), which writes `.dskp` for Daedalus to read |
-| STEP (`.step`, `.stp`) | read (flat faces, cylinders, cones, spheres, tori) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units; the model's layers and scenes are left out, and named (what is on a layer that is off is left out, as what Hide hides is). Cylinders, cones, spheres and tori are read as triangles on the true surface with soft edges between them (circles stay circles); B-spline faces are made from their outline only, and other surfaces are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |
+| STEP (`.step`, `.stp`) | read (flat and curved faces) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units; the model's layers and scenes are left out, and named (what is on a layer that is off is left out, as what Hide hides is). Faces on cylinders, cones, spheres, tori, surfaces of revolution and extrusion, B-spline surfaces (rational too) and offset surfaces are read as triangles on the true surface with soft edges between them (circles stay circles, B-spline edges in as many segments); whole spheres and tori and holes across a surface's seam are read too. A B-spline face that cannot be made on its surface is made from its outline only, and other surfaces are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |
+| PLY | import | ASCII and binary (little and big endian), read from Paul Bourke's description of the format: a file with faces opens as a mesh, each face painted its own colour or the mean of its corners' colours (vertex normals, and elements other than vertices and faces, are not kept); a PLY of points only is a point cloud, which the core reads with its colours and normals (`daedalus_io::read_point_cloud`) and the modeler does not open yet. Save writes a scan opened as a mesh beside it as STEP |
+| XYZ, PTS | read as a point cloud | text, a point per line: `x y z`, then a colour (`r g b`, 0 to 255 or 0 to 1) or a normal, or (PTS) `intensity r g b`, a count line before each scan; in metres; decimal commas are read too. Read by the core (`daedalus_io::read_point_cloud`); the modeler does not open point clouds yet |
+| CalculiX input deck (`.inp`) | export (Stress Test panel, when `ccx` is installed) | the study's cubes as C3D8I bricks (nodes numbered from 1 in the grid's order), the material, the support faces' nodes held (`*BOUNDARY` on the set SUPPORTS) and a static step for each load case: its loads as forces at the nodes (`*CLOAD`), the part's own weight as `*DLOAD` `GRAV`; units m, N, Pa, °C. A study's sliding supports and temperatures, which the panel does not set yet, are written too: a sliding support's nodes held only in the direction across its face, a temperature (one for the whole part, or a heat study's at each node) as `*TEMPERATURE` with the material's expansion (`*EXPANSION`) and the part starting at the study's reference temperature (`*INITIAL CONDITIONS`). Run in CalculiX reads `ccx`'s text results (`.frd`: displacements and stresses at the nodes, the stress the part carries, its thermal strain taken off, as our own) back onto the part |
 | DWG | not supported | LibreDWG is GPLv3, so isolate in an optional crate |
 | F3D/F3Z/CAM360 | blocked | no public spec; use STEP instead |
 | RBZ | not supported | needs a reimplementation of the public SketchUp Ruby API |
@@ -224,8 +238,8 @@ notices below). Here a house modelled in SketchUp, opened in Daedalus:
 Files are meant to be shared, so they should not need Daedalus to be opened. File > Save (Ctrl+S) keeps the format a model
 was opened in when Daedalus writes it (STEP, `.ddls`, OBJ, STL, DAE, DXF) and writes the file in place, with no dialog; a
 `.daedalus` file is saved back under its own name. A new model asks where, with STEP chosen to start with; `.ddls` (keeps
-everything), OBJ, STL, DAE and DXF are offered too. A SketchUp model (`.skp`, or `.dskp`) is saved beside itself as STEP,
-never over the `.skp`, and so is a STEP file Daedalus read only in part (surfaces it does not read); after that, Save goes to the file
+everything), OBJ, STL, DAE, DXF, glTF and 3MF are offered too. A SketchUp model (`.skp`, or `.dskp`) is saved beside itself as STEP,
+never over the `.skp`, and so are a PLY scan and a STEP file Daedalus read only in part (surfaces it does not read); after that, Save goes to the file
 chosen. When the format cannot hold everything, a notice says what was left out (STEP: notes, textures, Dynamic Component
 formulas, sheet-metal steps; STL: groups and components, colours, lines, the faces' shapes, the unit, and so on), with a
 button to save a full `.ddls` copy beside it too. File > Export STEP for Fabrication is something else: exact solids for a
@@ -235,12 +249,36 @@ shop (sheet-metal parts with true bends), leaving out what is not a closed solid
 first line, so it is readable, diffable and kept bit-exact. It holds lines, colours, groups and components, guides,
 dimensions, text, the section plane, the drawing axes, textures, Dynamic Components and sheet-metal parts. Opening a STEP
 file takes its length unit; what Daedalus does not read yet (some surfaces) is named in a notice. Open, Save As, Import
-(STEP, STL, OBJ, DXF, DAE) and Export use the desktop's own file dialog (Minos on the Yggdrasil desktop), or a file browser
+(STEP, STL, OBJ, DXF, DAE, PLY) and Export use the desktop's own file dialog (Minos on the Yggdrasil desktop), or a file browser
 built into the window where there is none. The title shows a dot while there are unsaved changes, and New, Open, Import or
 closing the window asks before throwing them away.
 
 The demo models in these pictures are drawn by `cargo run -p daedalus-io --example demo_models -- FOLDER`, and the bracket
 and the tray by `cargo run -p daedalus-sheet --example feature_models -- FOLDER`, with the same calls the tools make.
+
+## 3D printing
+File > 3D Print opens a panel that checks the model for a 3D printer, as it prints (what is shown, groups and components in
+place, its lowest point on the bed):
+- the bed: a short list of common printers' build sizes, or another size typed in; the model fits it as it lies, turned a
+  quarter, or not at all;
+- its volume, and for a filament (PLA, PETG, ABS, ASA or TPU, 1.75 mm) its mass and the length of filament it takes, printed
+  solid (a slicer's infill makes both less);
+- overhangs: faces looking down that lean out further than an angle from upright (45 degrees to start with), except those
+  lying all over on the bed or on the top of another group or component;
+- thin walls: faces where the part behind them is thinner than a size (0.8 mm to start with, two lines of a 0.4 mm nozzle),
+  measured by casting rays into the part from points spread over each face.
+
+Each group or component is checked as a part of its own, not joined to the others. A part standing on another does not
+overhang where it stands, but where two overlap the overlap counts twice in the volume, mass and filament, a face inside the
+other part is found as an overhang or a thin wall as it would be on its own, and a wall made of two parts side by side is
+measured part by part.
+
+While the panel is open and Show on the model is ticked, overhangs are painted orange on the model and thin walls violet;
+that paint is only shown, never part of the model. After an edit the panel says the model changed, and Check again checks
+it anew. When OrcaSlicer is installed (`orca-slicer` or `OrcaSlicer` in the PATH, or its flatpak
+`io.github.softfever.OrcaSlicer`), Open in OrcaSlicer writes the model as 3MF in millimetres into `~/.cache/daedalus/print`
+and opens it there; without OrcaSlicer the button is not shown. OrcaSlicer (AGPL-3.0) is a program of its own that Daedalus
+only starts with a file: none of its code is in Daedalus. File > Save As and File > Export write 3MF too (see Format status).
 
 ## Version
 

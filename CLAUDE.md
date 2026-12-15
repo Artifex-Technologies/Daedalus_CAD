@@ -58,10 +58,20 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   `split_face`, `erase_face`), `collapse` (what a push leaves tidied: welds, corners landed along edges, faces stretched over their own edges traced
   again by winding number (a block's foot pushed past the slab's edge: the part past it the overhang's bottom), faces landed on
   faces back to back taken apart), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
-  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair), `sheetmetal` (flat patterns)
+  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair), `sheetmetal` (flat patterns), `printcheck` (3D print check: bed fit,
+  filament, overhangs (a face resting all over on the bed or another part's top is none), thin walls by rays cast inward
+  through a box tree of the triangles; parts are checked one by one, not joined), `scan` (3D scans: `PointCloud` with optional
+  colours and normals; `crop`, `remove_base` (RANSAC plane, then what is near or under it), `remove_outliers` (statistical, k
+  nearest), `thin` (voxel grid, averaged), `estimate_normals` (PCA, turned along a minimum spanning tree as Hoppe et al., each
+  piece then facing out, or up when it has no clear outside), `ball_pivot` (Bernardini et al. 1999, from the paper) with
+  `ball_radius` from the spacing; each a pure function, neighbours from a private k-d tree, RANSAC's draws from a fixed LCG so
+  every run is the same; tested on synthetic scans of a cylinder)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
-  invisible "Soft edges" layer; STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree; run its tests with `--features fbx`), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
+  invisible "Soft edges" layer; STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down); 3MF in `threemf.rs`, write only, with its own ZIP writer (parts stored
+  uncompressed, its own CRC-32: no compression crate); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree; run its tests with `--features fbx`); PLY in
+  `ply.rs`, a file with faces as a mesh, a file of points refused there), `read_point_cloud` (scans as a `PointCloud`: PLY's
+  vertices, `xyz.rs` for XYZ and PTS), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
 - `crates/daedalus-app`: CLI (`inspect`, `flatten`, stats)
 - `crates/daedalus-sheet`: exact solids (B-rep) on SolidCraft's kernel (MIT/Apache, git dependency pinned to commit
@@ -69,19 +79,41 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   model copied and cut loose from its document (rules are plain numbers, `RuleValues`); `util.rs` the error type and 4x4
   helpers it needs. Rust 2024 edition for this crate only. Dependencies and this crate are optimised in debug builds
   (root `Cargo.toml`), or its tests take minutes. STEP comes from `kernel::step_export` (AP242, true cylinders).
-- `crates/daedalus-fea`: stress testing (linear static FEA). `voxel` fills a closed part with cubes, `hex8` the cube element
+- `crates/daedalus-fea`: stress testing (linear static FEA) and heat. `voxel` fills a closed part with cubes, `hex8` the cube element
   (8-node brick with Wilson's incompatible modes, condensed once; corner strains with the bubbles in), `solve` K u = f by
-  Jacobi-preconditioned conjugate gradients without storing K, `material` typical presets; `run` matches supports and loads to
-  model faces and reports peak von Mises, safety factor, deflection, reactions and the coloured surface, for each of the study's load
-  cases (one cube grid and set of supports, a solve per case). `shell`: a flat plate (thin prism, flat top and bottom) is made of
+  Jacobi-preconditioned conjugate gradients without storing K (`conjugate_gradients` is shared with the heat study), `material`
+  typical presets (stiffness, strength, density, conductivity, specific heat, expansion); `run` matches supports (held, or sliding:
+  held only across a face square to an axis) and loads to model faces and reports peak von Mises, safety factor, deflection,
+  reactions and the coloured surface, for each of the study's load cases (one cube grid and set of supports, a solve per case). A
+  case's `temperature` (one for the part, or a heat study's `field`, read by trilinear interpolation, and where another cube
+  size's stair steps stand out further, the nearest point's up to two of each study's cubes away) loads the cubes with their
+  thermal strain α (T - T_ref), bubbles included; a plate with sliding supports or a temperature goes to cubes. `checked` (the
+  study's checks) and `Filled::system` (the supports) are shared by `run` and `calculix`, so both refuse and hold alike; `fill`
+  (`Filled`: the cubes and their outer squares matched to faces) by `thermal` too. `thermal`: heat on
+  the same cubes (one temperature per corner, `hex8::unit_conductance`): faces held at a temperature, convection and heat in
+  through faces (each face's squares scaled to its true area), heat made inside; steady by the shared conjugate gradients, over time by
+  implicit Euler with lumped capacity; it reports the heat through each condition and the `field` for a stress case (no viewer
+  panel yet). `shell`: a flat plate (thin prism, flat top and bottom) is made of
   rectangular shell elements instead (membrane Q4 with incompatible modes + Mindlin plate with MITC4 shear, banded Cholesky, one
-  factor for all cases); bent or stepped sheets still go to the cubes. No dependencies.
+  factor for all cases); bent or stepped sheets still go to the cubes. `calculix`: the same cubes, supports, loads and
+  temperatures as a CalculiX input deck (`.inp`: C3D8I bricks; `*BOUNDARY` on the set SUPPORTS for the nodes held every way,
+  `node, d, d` for a direction only a sliding support holds; a `*STATIC` step per case with `*CLOAD`/`*DLOAD GRAV`; with a
+  temperature, `*EXPANSION, ZERO=T_ref`, `*INITIAL CONDITIONS, TYPE=TEMPERATURE` at T_ref and a `*TEMPERATURE` per step, for
+  `NALL` or each node's from a heat study's field as `run` reads it; a later step's loads and temperature `OP=NEW`; every case
+  worked out before `ccx` starts), `ccx` run on it (found on `PATH` as `ccx`, `ccx_2.x` or `CalculiX`; GPL, so only ever run as a separate program, its
+  source never read) with one deck per case, each in a temporary folder of its own, and its text `.frd` read back by columns
+  into a `Report` like our own (its stress `S` is the one carried, the strain less the thermal strain, as ours); a `Stop` from another thread kills `ccx` and removes the folder before `run` returns (the
+  Stress Test's job does this when it is dropped, so quitting leaves neither behind; the export runs on that thread too). The
+  same cube limits as our own run. The Stress Test panel's CalculiX buttons are hidden when it is not installed, and the test
+  against it skips with a message written straight to stderr (libtest hides a passing test's `eprintln!`). No dependencies.
 - `crates/daedalus-viewer`: wgpu 24 + winit 0.30 + egui 0.31 (pinned together on purpose; egui 0.32 needs wgpu 25).
-  `tools.rs` is the GPU-free tool state machine (unit-tested); `render.rs` GPU; `ui.rs` egui chrome; `main.rs` events,
+  `tools.rs` is the GPU-free tool state machine (unit-tested); `edgepick.rs` the edge under the mouse and how far along it a
+  click is (GPU-free, tested with a camera and a model); `render.rs` GPU; `ui.rs` egui chrome; `main.rs` events,
   snapping and the document (open, save, unsaved changes); `filedlg.rs` the built-in file browser (no GTK/Qt dialog);
   `portal.rs` the desktop's own open/save dialog (XDG FileChooser portal: Minos on Yggdrasil; the built-in `filedlg.rs` when
   there is no portal); `icons.rs` the toolbar's vector icons (thin line art in the theme's text colour, a few orange accents; no image files; our own drawings: IngeTrazo's look was the reference, from a screenshot only); `settings.rs` units and toolbar side;
-  `text3d.rs` 3D Text outlines; `frame.rs` the window's own frame on Linux (resize edges; the menu bar is the title bar, see below); `theme.rs` light or
+  `text3d.rs` 3D Text outlines; `printui.rs` the 3D Print panel (its paint is a copy of the drawn faces, never the model's);
+  `slicer.rs` finds OrcaSlicer (PATH or flatpak) and hands it a 3MF, never run in tests; `frame.rs` the window's own frame on Linux (resize edges; the menu bar is the title bar, see below); `theme.rs` light or
   dark chrome from the desktop (XDG portal over zbus on Linux, winit on Windows)
 
 ### Conventions
@@ -117,8 +149,20 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   model without a study it cannot read. Version 2 finds a part inside groups by its path of instance numbers and writes a
   result's surface as shared corners, squares and each case's values at the corners (four significant digits); a study
   version 1 holds (a part in the top level, no result) is still written as version 1.
+- 3MF: each group or component at the top is an object (a component's copies share it, each a build item with its
+  transform; a mirrored copy or Dynamic Component is baked into its own), nested ones are written into it, the loose faces
+  are one more object; paint as `basematerials`; Save writes the units shown (feet and inches as inches), Export and Open
+  in OrcaSlicer millimetres.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
   AP214 reader and writer (writes flat faces).
+- STEP's curved faces (`daedalus-io/src/step/curved.rs`; B-splines in `step/nurbs.rs`, from Cox-de Boor): faces on cylinders,
+  cones, spheres, tori, surfaces of revolution and extrusion, B-spline and offset surfaces are read as triangles on the true
+  surface (24 segments a turn) with soft edges. Corners are found on the (u, v) plane, whole spheres and tori are cut open
+  clear of their holes, and the triangles are a constrained Delaunay triangulation. On a surface that closes on itself a
+  loop's way round and the face's sense say which side of the loop the face is, but the face lies inside a loop marked
+  `FACE_OUTER_BOUND` whichever way that loop runs (noted when it ran against the face), as on a plane. A B-spline face that
+  cannot be made on its surface is made from its outline (noted); another curved face that cannot be made is skipped, with
+  the reason.
 
 ### The window on Linux
 No system frame (Hyprland draws none): the menu bar is the title bar (drag to move, double-click to maximize, buttons at its
