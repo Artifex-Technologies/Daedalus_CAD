@@ -902,7 +902,7 @@ mod tests {
     #[test]
     fn a_plate_under_its_own_weight_and_a_pressure_on_its_face() {
         let (part, mut study) = strip(Load { faces: vec![5], force: [0.0, 0.0, -10.0] });
-        study.cases.push(LoadCase { name: "weight".into(), loads: vec![], gravity: Some([0.0, 0.0, -9.81]) });
+        study.cases.push(LoadCase { name: "weight".into(), loads: vec![], gravity: Some([0.0, 0.0, -9.81]), temperature: None });
         let rs = solve(&part, &study);
         assert!((rs[0].reaction[2] - 10.0).abs() < 1e-6, "the whole 10 N on the top face is held: {:?}", rs[0].reaction);
         let weight = 7850.0 * 0.1 * 0.02 * 0.002 * 9.81;

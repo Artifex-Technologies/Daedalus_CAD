@@ -11,8 +11,8 @@ A SketchUp-style modeler in Rust, built from first principles (no code derived f
 
 **How it is tested.** Every push runs CI on Arch Linux (formatting, clippy, then `cargo test` for the whole workspace) and
 on Windows (build and test). The tests cover the modelling core (faces, push/pull, undo), the file formats (written and
-read back), the sheet-metal flat patterns against numbers I worked out by hand, and the stress test against the textbook
-formulas.
+read back), the sheet-metal flat patterns against numbers I worked out by hand, and the stress test and the heat solver
+against the textbook formulas.
 
 ## Goals
 One multi-purpose CAD tool: SketchUp-style 3D modeling for buildings and layouts, top-down 2D
