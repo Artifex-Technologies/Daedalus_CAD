@@ -398,7 +398,7 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     }
     faces.iter_mut().chain(holes.iter_mut().flatten()).flatten().for_each(|v| *v = new_index[*v as usize]);
     let lines: Vec<[u32; 2]> = lines.iter().map(|l| l.map(|v| new_index[v as usize])).collect();
-    // a vertex pair from `mesh` (a seam, a hidden edge, an edge's layer) as it is now: welded, then renumbered; None when it
+    // a vertex pair from `mesh` (a seam, a hidden edge, an edge's layer or colour) as it is now: welded, then renumbered; None when it
     // welded to a point or a vertex is gone
     let pair = |[a, b]: [u32; 2]| {
         let [a, b] = [a, b].map(|v| remap.get(v as usize).map_or(u32::MAX, |&w| new_index[w as usize]));
@@ -423,6 +423,7 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     }
     out.hidden_edges = mesh.hidden_edges.iter().filter_map(|&e| pair(e)).collect();
     out.edge_layers = mesh.edge_layers.iter().filter_map(|&(e, l)| pair(e).map(|e| (e, l))).collect();
+    out.edge_colors = mesh.edge_colors.iter().filter_map(|&(e, c)| pair(e).map(|e| (e, c))).collect();
     for (i, h) in holes.into_iter().enumerate() {
         out.set_holes(i, h);
     }
@@ -824,17 +825,19 @@ mod tests {
     }
 
     #[test]
-    fn repair_welds_the_seams_and_hidden_edges() {
+    fn repair_welds_the_seams_hidden_edges_and_edge_colours() {
         let mut m = cube();
         let w = m.add_vertex([1.0, 0.0, 0.0]); // vertex 1 again
         m.seams.push([0, w]);
         m.hidden_edges.push([0, w]);
         m.edge_layers.push(([w, 3], 2));
+        m.edge_colors.push(([3, w], [0, 0, 255]));
         let (fixed, s) = repair(&m, TOL);
         assert_eq!(s.welded_vertices, 1);
         assert_eq!(fixed.seams, vec![[0, 1]]);
         assert!(fixed.edge_hide_flag(0, 1));
         assert_eq!(fixed.edge_layer(1, 3), 2);
+        assert_eq!(fixed.edge_color(1, 3), Some([0, 0, 255]));
     }
 
     #[test]

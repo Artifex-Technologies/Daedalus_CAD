@@ -25,6 +25,8 @@
 //! lf 2 1                            face 2 is on layer 1 (version 11; faces not listed are on Layer0)
 //! le 0 1 1                          the edge or loose line between vertices 0 and 1 is on layer 1 (version 11)
 //!                                   an instance may end with "layer 1" after its "hidden" (version 11)
+//! ce 0 1 200 80 40                  the edge or loose line between vertices 0 and 1 has its own colour: red, green, blue
+//!                                   (version 14; edges not listed have the default edge colour)
 //! page "Front" shaded 0 0 0 10 0.3 0.7 0 1 2   a saved scene (version 11): name, face style, the camera's target x y z,
 //!                                   distance, yaw, pitch, 1 when parallel, 1 when back edges are drawn, then the layers it
 //!                                   switches off
@@ -61,8 +63,9 @@ use daedalus_core::{Mesh, Paint};
 
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
 /// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`); 11 layers and saved
-/// scenes (`layer`, `lf`, `le`, `page`); 12 the faces' identities (`fid`); 13 the layers' colours.
-pub const VERSION: u32 = 13;
+/// scenes (`layer`, `lf`, `le`, `page`); 12 the faces' identities (`fid`); 13 the layers' colours; 14 the edges' colours
+/// (`ce`).
+pub const VERSION: u32 = 14;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -312,6 +315,16 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
                 mesh.set_edge_layer(a, b, l as u16);
             }
+            "ce" if version >= 14 => {
+                let what = "an edge's colour is two vertex numbers and red, green, blue";
+                let idx = indices(rest, what, n)?;
+                let [a, b, r, g, bl] = idx[..] else { return Err(IoError::Parse(format!("line {n}: {what}"))) };
+                if a.max(b) as usize >= mesh.positions.len() || r.max(g).max(bl) > 255 {
+                    return Err(IoError::Parse(format!("line {n}: vertex {} is not defined above, or a colour is over 255", a.max(b))));
+                }
+                // listed as read (a file may list thousands); an edge listed twice takes its last colour, below
+                mesh.edge_colors.push(([a.min(b), a.max(b)], [r as u8, g as u8, bl as u8]));
+            }
             "page" if version >= 11 && block.is_none() => {
                 let what = "a scene is a name, a style, the camera and the layers it switches off";
                 if rest.len() < 10 {
@@ -483,6 +496,13 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
             d.ctx.mesh.join_seamed_faces();
         }
     }
+    // an edge given two colours (a file edited by hand) has the last
+    for c in std::iter::once(&mut scene.root).chain(scene.defs.iter_mut().map(|d| &mut d.ctx)) {
+        let mut seen = std::collections::HashSet::new();
+        let mut kept: Vec<([u32; 2], [u8; 3])> = c.mesh.edge_colors.drain(..).rev().filter(|&(e, _)| seen.insert(e)).collect();
+        kept.reverse();
+        c.mesh.edge_colors = kept;
+    }
     // an identity used twice in one mesh (a file edited by hand) stays with the first face; the later faces get new ones
     for c in std::iter::once(&mut scene.root).chain(scene.defs.iter_mut().map(|d| &mut d.ctx)) {
         let mut seen = std::collections::HashSet::new();
@@ -579,6 +599,9 @@ fn write_mesh(s: &mut String, mesh: &Mesh, layers: usize, textures: usize) {
     for [a, b] in &mesh.hidden_edges {
         s.push_str(&format!("he {a} {b}\n"));
     }
+    for ([a, b], [r, g, bl]) in &mesh.edge_colors {
+        s.push_str(&format!("ce {a} {b} {r} {g} {bl}\n"));
+    }
     for (f, c) in mesh.colors.iter().enumerate() {
         if let Some(Paint { rgb: [r, g, b], texture }) = c {
             match texture {
@@ -630,7 +653,10 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     let identities =
         std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| c.mesh.face_ids.iter().any(|&id| id != 0));
     let colors = scene.layers.iter().enumerate().any(|(i, l)| l.color != layer_color(i));
-    let version = if colors {
+    let edge_colors = std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| !c.mesh.edge_colors.is_empty());
+    let version = if edge_colors {
+        14
+    } else if colors {
         13
     } else if identities {
         12
@@ -942,7 +968,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 14\n").contains("newer Daedalus"), "{}", e("daedalus 14\n"));
+        assert!(e("daedalus 15\n").contains("newer Daedalus"), "{}", e("daedalus 15\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -1102,6 +1128,46 @@ mod tests {
         assert!(read_scene(old.replace("layer \"Roof\"", "layer \"Roof\" 1 2 3").as_bytes()).is_err());
         assert!(read_scene(text.replace("10 20 30", "10 20 300").as_bytes()).is_err());
         assert!(read_scene(text.replace("layer0 200 80 40", "layer0").as_bytes()).is_err());
+    }
+
+    /// DAE-90: the colours of lines and edges are saved as version 14 and come back, in a definition too; a model without
+    /// them is written as before, and an older file cannot have them.
+    #[test]
+    fn edge_colours_are_saved_as_version_14_and_read_back() {
+        let mut m = cube();
+        let far = m.add_vertex([5.0, 0.0, 0.0]);
+        m.lines.push([0, far]);
+        let mut s = Scene::from_mesh(m);
+        let plain = String::from_utf8(write_scene(&s)).unwrap();
+        assert!(plain.starts_with("daedalus 2\n"), "{plain}");
+        s.root.mesh.set_edge_color(far, 0, Some([200, 80, 40]));
+        s.root.mesh.set_edge_color(1, 3, Some([0, 0, 255]));
+        let mut group = cube();
+        group.set_edge_color(4, 5, Some([1, 2, 3]));
+        s.defs.push(Definition {
+            name: "Group#1".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: group, instances: Vec::new() },
+        });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        let text = String::from_utf8(write_scene(&s)).unwrap();
+        assert!(text.starts_with("daedalus 14\n"), "{text}");
+        assert!(text.contains("\nce 0 8 200 80 40\nce 1 3 0 0 255\n") && text.contains("\nce 4 5 1 2 3\n"), "{text}");
+        let back = read_scene(text.as_bytes()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.root.mesh.edge_color(8, 0), Some([200, 80, 40]));
+        // an edge listed twice takes its last colour; a colour needs version 14, its vertices and numbers up to 255
+        let twice = text.replace("\nce 1 3 0 0 255\n", "\nce 1 3 0 0 255\nce 3 1 9 9 9\n");
+        assert_eq!(read_scene(twice.as_bytes()).unwrap().root.mesh.edge_color(1, 3), Some([9, 9, 9]));
+        let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
+        assert!(e(&text.replace("daedalus 14", "daedalus 13")).contains("unknown entry"));
+        assert!(e(&text.replace("ce 0 8 200", "ce 0 9 200")).contains("not defined above"));
+        assert!(e(&text.replace("ce 0 8 200 80 40", "ce 0 8 200 80 400")).contains("over 255"));
+        assert!(e(&text.replace("ce 0 8 200 80 40", "ce 0 8 200 80")).contains("an edge's colour"));
     }
 
     #[test]

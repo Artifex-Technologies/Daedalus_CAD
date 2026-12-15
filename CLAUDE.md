@@ -97,7 +97,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   dialog (`formats::save_target`); new models default to STEP. `.skp`/`.dskp`, and STEP files read only in part, are saved
   beside themselves as STEP. A lossy save names what was left out and offers a full `.ddls` copy.
 - `.ddls` is versioned: a model with soft edges must be written as version 4 or later (versions 2 and 3 join faces across
-  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); a file
+  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); version 14 the colour of an edge or line that has one of its own (`ce a b r g b`, from `Mesh::edge_colors`: a line read from a DXF keeps its colour); a file
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag. Hiding changes what is
   drawn, picked and exported, not the solid: the Solid Tools work on `Scene::flatten_instance_whole` and `csg` carries the

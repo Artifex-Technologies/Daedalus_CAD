@@ -168,6 +168,7 @@ fn same(a: &Mesh, b: &Mesh) -> bool {
         && a.hidden_edges == b.hidden_edges
         && a.face_layers == b.face_layers
         && a.edge_layers == b.edge_layers
+        && a.edge_colors == b.edge_colors
         && a.layers_off == b.layers_off
 }
 
@@ -218,6 +219,11 @@ fn hash_mesh(m: &Mesh) -> u64 {
     for &(e, l) in &m.edge_layers {
         h.add(e[0] as u64 | (e[1] as u64) << 32);
         h.add(l as u64);
+    }
+    h.add(m.edge_colors.len() as u64);
+    for &(e, c) in &m.edge_colors {
+        h.add(e[0] as u64 | (e[1] as u64) << 32);
+        h.add(u64::from_le_bytes([c[0], c[1], c[2], 0, 0, 0, 0, 0]));
     }
     h.add(m.colors.len() as u64);
     for c in &m.colors {

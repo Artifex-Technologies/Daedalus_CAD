@@ -945,13 +945,12 @@ impl State {
         // the ones before, so the lists add up in order: what `self.display.visible_edges()` gives, without sorting it all)
         self.sync_textures();
         let tiles: Vec<[f64; 2]> = self.model.textures().iter().map(|t| t.size).collect();
-        let by_layer: Vec<Option<[u8; 3]>> = if self.color_by_layer {
+        // each face's layer colour with Colour by Layer, None without it (a drawing of lines alone has an empty list)
+        let by_layer: Option<Vec<Option<[u8; 3]>>> = self.color_by_layer.then(|| {
             let layers = self.model.layers();
             let color = |l: u16| layers.get(l as usize).map_or(daedalus_core::scene::layer_color(l as usize), |x| x.color);
             shown.iter().map(|l| l.map(color)).collect()
-        } else {
-            Vec::new()
-        };
+        });
         self.gpu.set_scene(
             &self.display,
             &self.tris,
@@ -961,7 +960,7 @@ impl State {
             &self.flagged,
             (self.faded_from, self.faded_vertex),
             &tiles,
-            &by_layer,
+            by_layer.as_deref(),
         );
         self.shown_highlight = highlight;
         self.window.request_redraw();

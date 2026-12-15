@@ -89,6 +89,8 @@ pub struct HalfEdgeMesh {
     pub face_layers: Vec<u16>,
     pub edge_layers: Vec<([u32; 2], u16)>,
     pub layers_off: Vec<u16>,
+    /// Edge colours (see `Mesh::edge_colors`).
+    pub edge_colors: Vec<([u32; 2], [u8; 3])>,
     /// The identity of each face, one per face (see [`FaceId`]): kept across the edits that keep a face, while its index moves.
     face_ids: Vec<FaceId>,
 }
@@ -110,10 +112,11 @@ impl HalfEdgeMesh {
         while he.hidden.last() == Some(&false) {
             he.hidden.pop();
         }
-        // a hidden edge is kept only while it is still an edge or a line
+        // a hidden edge (an edge's layer, its colour) is kept only while it is still an edge or a line
         let still: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
         he.hidden_edges = mesh.hidden_edges.iter().copied().filter(|&[a, b]| still.contains(&(a.min(b), a.max(b)))).collect();
         he.edge_layers = mesh.edge_layers.iter().copied().filter(|&([a, b], _)| still.contains(&(a.min(b), a.max(b)))).collect();
+        he.edge_colors = mesh.edge_colors.iter().copied().filter(|&([a, b], _)| still.contains(&(a.min(b), a.max(b)))).collect();
         he.face_layers = mesh.face_layers.iter().copied().take(mesh.faces.len()).collect();
         while he.face_layers.last() == Some(&0) {
             he.face_layers.pop();
@@ -171,6 +174,7 @@ impl HalfEdgeMesh {
             hidden_edges: self.hidden_edges.clone(),
             face_layers: self.face_layers.clone(),
             edge_layers: self.edge_layers.clone(),
+            edge_colors: self.edge_colors.clone(),
             layers_off: self.layers_off.clone(),
             holes: Vec::new(),
             face_ids: self.face_ids.clone(),
@@ -426,12 +430,22 @@ impl HalfEdgeMesh {
         Ok(made)
     }
 
-    /// Erases loose line `i` (the Eraser on a line). Its vertices stay so indices stay valid.
+    /// Erases loose line `i` (the Eraser on a line), with its Hide flag, layer and colour, so a line drawn there again has
+    /// none of them. Its vertices stay so indices stay valid.
     pub fn erase_line(&mut self, i: usize) -> Result<(), TopologyError> {
         if i >= self.lines.len() {
             return Err(TopologyError::FaceOutOfRange(i));
         }
-        self.lines.remove(i);
+        let [a, b] = self.lines.remove(i);
+        let same = |&[x, y]: &[u32; 2]| (x == a && y == b) || (x == b && y == a);
+        // kept while another line or a face's edge still joins the two points
+        let joined =
+            self.lines.iter().any(same) || self.half_edges.iter().any(|h| same(&[h.origin, self.half_edges[h.next as usize].origin]));
+        if !joined {
+            self.hidden_edges.retain(|e| !same(e));
+            self.edge_layers.retain(|(e, _)| !same(e));
+            self.edge_colors.retain(|(e, _)| !same(e));
+        }
         Ok(())
     }
 
