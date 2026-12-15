@@ -1,6 +1,7 @@
 mod boxsel;
 mod camera;
 mod cursors;
+mod edgepick;
 mod filedlg;
 mod frame;
 mod icons;
@@ -1088,7 +1089,7 @@ impl State {
             }
             let pa = self.camera.project(DVec3::from(self.display.positions[a as usize]), w, h)?;
             let pb = self.camera.project(DVec3::from(self.display.positions[b as usize]), w, h)?;
-            let d = segment_distance(self.cursor, pa, pb);
+            let d = edgepick::segment_distance(self.cursor, pa, pb);
             (d <= SNAP_RADIUS * 0.6).then_some((i, d))
         });
         let line = line.min_by(|x, y| x.1.total_cmp(&y.1)).map(|(i, _)| i);
@@ -1123,50 +1124,27 @@ impl State {
             })
     }
 
-    /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
-    /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
-    /// How far along the edge `a`-`b` (0 at `a`, 1 at `b`) the mouse is: where the pick ray passes nearest to it.
-    fn edge_click_param(&self, a: u32, b: u32) -> f64 {
-        let (w, h) = self.size();
-        let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
-        let (pa, pb) = (DVec3::from(self.display.positions[a as usize]), DVec3::from(self.display.positions[b as usize]));
-        let (e, r) = (pb - pa, pa - origin);
-        let (ee, de, dr, er) = (e.dot(e), dir.dot(e), dir.dot(r), e.dot(r));
-        let denom = ee * dir.dot(dir) - de * de;
-        if denom.abs() < 1e-18 {
-            return 0.5;
+    /// The screen as the edge pick sees it: the display, its triangles and the edges drawn.
+    fn screen(&self) -> edgepick::Screen<'_> {
+        edgepick::Screen {
+            camera: &self.camera,
+            size: self.size(),
+            mesh: &self.display,
+            tris: &self.tris,
+            edges: &self.edges,
+            active_vertices: self.active_vertices,
         }
-        ((de * dr - dir.dot(dir) * er) / denom).clamp(0.0, 1.0)
     }
 
+    /// How far along the edge `a`-`b` (0 at `a`, 1 at `b`) the mouse is: where the pick ray passes nearest to it.
+    fn edge_click_param(&self, a: u32, b: u32) -> f64 {
+        self.screen().along(self.cursor, a, b)
+    }
+
+    /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
+    /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
     fn edge_at(&self) -> Option<[u32; 2]> {
-        let (w, h) = self.size();
-        let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
-        let face_t = self.display.pick_triangles(&self.tris, origin.into(), dir.into()).map(|(_, t)| t);
-        let mut best: Option<([u32; 2], f32)> = None;
-        for &(a, b) in &self.edges {
-            if a >= self.active_vertices || b >= self.active_vertices {
-                continue;
-            }
-            let (pa, pb) = (DVec3::from(self.display.positions[a as usize]), DVec3::from(self.display.positions[b as usize]));
-            let (Some(sa), Some(sb)) = (self.camera.project(pa, w, h), self.camera.project(pb, w, h)) else { continue };
-            let d = segment_distance(self.cursor, sa, sb);
-            if d > EDGE_PICK_RADIUS * self.window.scale_factor() as f32 || best.is_some_and(|(_, bd)| d >= bd) {
-                continue;
-            }
-            // the point of the edge under the mouse must not be hidden by a face nearer the eye (its own faces are at the
-            // same depth, so they do not hide it)
-            let (dx, dy) = (sb.0 - sa.0, sb.1 - sa.1);
-            let l2 = dx * dx + dy * dy;
-            let s = if l2 > 0.0 { (((self.cursor.0 - sa.0) * dx + (self.cursor.1 - sa.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            let q = pa + (pb - pa) * s as f64;
-            let depth = (q - origin).dot(dir);
-            if face_t.is_some_and(|t| depth > t * 1.001 + 1e-3 * (1.0 + depth.abs())) {
-                continue;
-            }
-            best = Some(([a.min(b), a.max(b)], d));
-        }
-        best.map(|(e, _)| e)
+        self.screen().edge_at(self.cursor, EDGE_PICK_RADIUS * self.window.scale_factor() as f32)
     }
 
     /// What Entity Info shows about the selection (worked out again only when the model or the selection changed).
@@ -4337,15 +4315,6 @@ fn main() {
     let event_loop = EventLoop::<AppEvent>::with_user_event().build().expect("event loop");
     let mut app = App { proxy: event_loop.create_proxy(), scene, path, title, state: None };
     event_loop.run_app(&mut app).expect("run app");
-}
-
-/// Distance in pixels from point `p` to the segment `a`-`b` on screen.
-fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
-    ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt()
 }
 
 /// The point of segment ab nearest p.

@@ -83,8 +83,12 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   on a picked edge lets it go), then type the distance across the faces, or the radius, and press Enter: one undo step. A
   chamfer is one flat cut; a fillet is a rounded strip of equal segments (the Measurements box takes `12s` for the
   segments, 8 to start), recognised as an arc on the end faces, with soft edges across it so it shades smooth. Convex edges lose
-  material, concave edges gain it. Edges that share a corner are done one at a time; a size too large for the faces is
-  refused with the reason.
+  material, concave edges gain it. Two picked edges that meet at a corner join in a mitre, where the corner looks the same
+  from both (a block's corner, a prism's top, the inside corner of an L); an edge that ends on a strip made before meets it
+  the same way when the size and segments match. All three edges at a corner, picked together, end in a triangle (chamfer)
+  or a piece of a ball of the fillet's radius, so filleting every edge of a block makes a rounded box. The strips and
+  corners take the paint, layer and Hide state of the faces beside them. Corners where more than three edges meet, faces
+  with openings, faces that are not flat and a size too large for the faces are refused with the reason.
 - Trim and Extend (Tools menu and toolbar), on loose lines: Trim takes the stretch of a line between the crossings either side
   of your click away (back to the line's end where nothing crosses that side); Extend lengthens the end of a line nearest your
   click to the first line or edge it would meet, and closes the face that completes. A line drawn in two goes counts as one;
