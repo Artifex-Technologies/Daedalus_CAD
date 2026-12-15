@@ -1,12 +1,14 @@
 //! Merging coplanar faces, as SketchUp does: neighbouring faces that lie in one plane become one face, and a point left in the
-//! middle of a straight edge (used by no other edge) is removed. Pushing a face of a box again then leaves no seam around the
+//! middle of a straight edge (used by no other edge, the edges either side of the same colour, layer, Hide flag and softness,
+//! which the edge they become keeps) is removed. Pushing a face of a box again then leaves no seam around the
 //! sides, and an STL's triangle pairs become the quads they were drawn as.
 //!
-//! A group of faces is merged only when its outline is one simple loop. A group whose outline would have a hole or a pinch (two
-//! loops, or a corner shared twice) is left as it is, because faces with holes are not supported yet.
+//! A group of faces is merged when its border is one outline, round any number of openings (a ring of faces round an opening
+//! becomes one face with that opening, as do faces that together hold another face's foot). A group whose border is pinched
+//! (a corner it passes twice) or in two pieces is left as it is.
 
 use crate::Mesh;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 type V3 = [f64; 3];
 
@@ -52,42 +54,63 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-/// The outline of a group of faces as one loop of vertices, or None when it is not one simple loop.
-fn outline(group: &[&Vec<u32>]) -> Option<Vec<u32>> {
+/// The border of a group of faces lying in one plane and facing `n` (the edges of their outlines whose reverse is not in the
+/// group) as one outline and the openings it goes round, or None when it is not that: the group is not cleanly oriented, its
+/// border is pinched (a corner it passes twice) or in two pieces, or a loop has no area. The faces' own openings are not
+/// among those returned.
+fn outline(m: &Mesh, group: &[usize], n: V3, tol: f64) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
     let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
-    for f in group {
-        for i in 0..f.len() {
-            *directed.entry((f[i], f[(i + 1) % f.len()])).or_default() += 1;
+    for &f in group {
+        let r = &m.faces[f];
+        for i in 0..r.len() {
+            *directed.entry((r[i], r[(i + 1) % r.len()])).or_default() += 1;
         }
     }
-    // the outline: edges whose reverse is not in the group
     let mut next: HashMap<u32, u32> = HashMap::new();
-    for (&(a, b), &n) in &directed {
-        if n != 1 {
+    for (&(a, b), &k) in &directed {
+        if k != 1 {
             return None; // the group is not cleanly oriented
         }
         if !directed.contains_key(&(b, a)) && next.insert(a, b).is_some() {
-            return None; // a corner the outline passes twice: a pinch
+            return None; // a corner the border passes twice: a pinch
         }
     }
-    let start = *next.keys().min()?;
-    let mut loop_ = vec![start];
-    let mut at = next[&start];
-    while at != start {
-        loop_.push(at);
-        at = *next.get(&at)?;
-        if loop_.len() > next.len() {
-            return None;
+    // its loops, each from its lowest corner
+    let mut starts: Vec<u32> = next.keys().copied().collect();
+    starts.sort_unstable();
+    let mut loops: Vec<Vec<u32>> = Vec::new();
+    for start in starts {
+        let Some(mut at) = next.remove(&start) else { continue }; // on a loop already
+        let mut ring = vec![start];
+        while at != start {
+            ring.push(at);
+            at = next.remove(&at)?;
         }
+        loops.push(ring);
     }
-    // every outline edge must be on this one loop (more edges: a hole, or a second piece)
-    (loop_.len() == next.len()).then_some(loop_)
+    if loops.len() == 1 {
+        return loops.pop().map(|l| (l, Vec::new()));
+    }
+    // the outline runs round `n`, the openings the other way, each inside the outline (they share no corner with it)
+    let areas: Vec<f64> = loops.iter().map(|l| crate::collapse::area_about(m, l, n)).collect();
+    if areas.iter().any(|a| a.abs() <= tol * tol) || areas.iter().filter(|&&a| a > 0.0).count() != 1 {
+        return None;
+    }
+    let outer = loops.remove(areas.iter().position(|&a| a > 0.0)?);
+    let ring: Vec<V3> = outer.iter().map(|&v| p(m, v)).collect();
+    loops.iter().all(|h| crate::halfedge::point_in_ring(&ring, p(m, h[0]), n)).then_some((outer, loops))
 }
 
-/// Faces `a` and `b` as one outline, if they lie in one plane, face the same way and together make one simple loop (the
-/// Eraser on the edge between them, as in SketchUp). None otherwise.
-pub(crate) fn join_pair(mesh: &Mesh, a: usize, b: usize, tol: f64) -> Option<Vec<u32>> {
-    coplanar(mesh, a, b, tol).then(|| outline(&[&mesh.faces[a], &mesh.faces[b]])).flatten()
+/// Faces `a` and `b` as one face, its outline and its openings (theirs, and any the two make together), if they lie in one
+/// plane, face the same way and together make one outline (the Eraser on the edge between them, as in SketchUp). None
+/// otherwise.
+pub(crate) fn join_pair(mesh: &Mesh, a: usize, b: usize, tol: f64) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
+    if !coplanar(mesh, a, b, tol) {
+        return None;
+    }
+    let (n, _) = plane(mesh, &mesh.faces[a])?;
+    let (ring, made) = outline(mesh, &[a, b], n, tol)?;
+    Some((ring, mesh.holes_of(a).iter().chain(mesh.holes_of(b)).cloned().chain(made).collect()))
 }
 
 /// Whether faces `a` and `b` lie in one plane (within `tol`) and face the same way.
@@ -154,16 +177,18 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
                 && mesh.hide_flag(i) == mesh.hide_flag(members[0])
                 && mesh.layer_of(i) == mesh.layer_of(members[0])
         });
-        let merged =
-            if members.len() > 1 && same_color { outline(&members.iter().map(|&i| &mesh.faces[i]).collect::<Vec<_>>()) } else { None };
+        let merged = match planes[members[0]] {
+            Some((n, _)) if members.len() > 1 && same_color => outline(mesh, members, n, tol),
+            _ => None,
+        };
         match merged {
-            Some(loop_) => {
+            Some((loop_, made)) => {
                 for &i in members {
                     map[i] = faces.len();
                 }
                 faces.push(loop_);
-                // the holes of the faces joined, all in the one face now
-                holes.push(members.iter().flat_map(|&i| mesh.holes_of(i).iter().cloned()).collect());
+                // the openings of the faces joined and those they make together, all in the one face now
+                holes.push(members.iter().flat_map(|&i| mesh.holes_of(i).iter().cloned()).chain(made).collect());
                 colors.push(mesh.color_of(members[0]));
                 hidden.push(mesh.hide_flag(members[0]));
                 layers.push(mesh.layer_of(members[0]));
@@ -205,6 +230,23 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
         neighbours.entry(a).or_default().push(b);
         neighbours.entry(b).or_default().push(a);
     }
+    // what an edge carries of its own (its colour, layer, Hide flag and whether it is soft), looked up once a point may go:
+    // the two edges through a point that goes agree on it, and the edge they become keeps it
+    let key = |a: u32, b: u32| (a.min(b), a.max(b));
+    type Lookup = (HashMap<(u32, u32), [u8; 3]>, HashMap<(u32, u32), u16>, HashSet<(u32, u32)>, HashSet<(u32, u32)>);
+    let lookup: std::cell::OnceCell<Lookup> = std::cell::OnceCell::new();
+    let marks = |a: u32, b: u32| {
+        let (colours, edge_layers, hidden_edges, soft) = lookup.get_or_init(|| {
+            (
+                mesh.edge_colors.iter().map(|&([a, b], c)| (key(a, b), c)).collect(),
+                mesh.edge_layers.iter().map(|&([a, b], l)| (key(a, b), l)).collect(),
+                mesh.hidden_edges.iter().map(|&[a, b]| key(a, b)).collect(),
+                mesh.seams.iter().map(|&[a, b]| key(a, b)).collect(),
+            )
+        });
+        let k = key(a, b);
+        (colours.get(&k).copied(), edge_layers.get(&k).copied().unwrap_or(0), hidden_edges.contains(&k), soft.contains(&k))
+    };
     let straight = |v: u32| -> bool {
         if !on_touched[v as usize] {
             return false;
@@ -215,16 +257,27 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
         let [a, b] = n[..] else { return false };
         let (d1, d2) = (sub(p(mesh, v), p(mesh, a)), sub(p(mesh, b), p(mesh, v)));
         let (l1, l2) = (len(d1), len(d2));
-        l1 > 0.0 && l2 > 0.0 && len(cross(d1, d2)) <= tol * (l1 + l2) && dot(d1, d2) > 0.0
+        l1 > 0.0 && l2 > 0.0 && len(cross(d1, d2)) <= tol * (l1 + l2) && dot(d1, d2) > 0.0 && marks(a, v) == marks(v, b)
     };
+    // each edge joined through points that go, (low end, high end), and one of its pieces
+    let mut joined: Vec<((u32, u32), (u32, u32))> = Vec::new();
     for f in faces.iter_mut().chain(holes.iter_mut().flatten()) {
         if f.len() > 3 {
-            let keep: Vec<u32> = f.iter().copied().filter(|&v| !straight(v)).collect();
-            if keep.len() >= 3 {
-                *f = keep;
+            let goes: Vec<bool> = f.iter().map(|&v| straight(v)).collect();
+            let kept = goes.iter().filter(|&&g| !g).count();
+            if kept >= 3 && kept < f.len() {
+                let k = f.len();
+                for i in (0..k).filter(|&i| goes[i] && !goes[(i + k - 1) % k]) {
+                    let from = f[(i + k - 1) % k];
+                    let to = (i..i + k).find(|&j| !goes[j % k]).map(|j| f[j % k]).expect("a corner kept");
+                    joined.push((key(from, to), (from, f[i])));
+                }
+                *f = f.iter().zip(&goes).filter(|(_, &g)| !g).map(|(&v, _)| v).collect();
             }
         }
     }
+    joined.sort_unstable();
+    joined.dedup_by_key(|j| j.0);
     // only the vertices still used, numbered in their old order
     let mut used = vec![false; mesh.positions.len()];
     for f in faces.iter().chain(holes.iter().flatten()) {
@@ -279,6 +332,16 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
     out.seams = mesh.seams.iter().map(|l| l.map(|v| renumber[v as usize])).filter(|l| l[0] != u32::MAX && l[1] != u32::MAX).collect();
     out.hidden_edges =
         mesh.hidden_edges.iter().map(|l| l.map(|v| renumber[v as usize])).filter(|l| l[0] != u32::MAX && l[1] != u32::MAX).collect();
+    for ((a, b), (x, y)) in joined {
+        let (colour, layer, hidden, seam) = marks(x, y);
+        let [a, b] = [a, b].map(|v| renumber[v as usize]);
+        out.set_edge_color(a, b, colour);
+        out.set_edge_layer(a, b, layer);
+        out.set_edge_hidden(a, b, hidden);
+        if seam {
+            out.seams.push([a, b]);
+        }
+    }
     (out, map)
 }
 
@@ -341,18 +404,76 @@ mod tests {
     }
 
     #[test]
-    fn different_planes_and_holes_are_left_alone() {
-        // a ring of four quads around a square hole: one plane, but the outline would have a hole
+    fn a_ring_of_faces_round_an_opening_becomes_one_face_with_that_opening() {
+        // DAE-97: four quads round a square opening, the first with a small opening of its own: one face, its outline the
+        // ring's outside, round both openings
         let mut m = Mesh::new();
         let pts = [[0.0, 0.0], [3.0, 0.0], [3.0, 3.0], [0.0, 3.0], [1.0, 1.0], [2.0, 1.0], [2.0, 2.0], [1.0, 2.0]];
-        for [x, y] in pts {
+        for [x, y] in pts.into_iter().chain([[1.4, 0.2], [1.6, 0.2], [1.6, 0.4], [1.4, 0.4]]) {
             m.add_vertex([x, y, 0.0]);
         }
         for f in [[0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
             m.add_face(f.to_vec());
         }
+        m.set_holes(0, vec![vec![8, 11, 10, 9]]);
+        for f in 0..4 {
+            m.set_face_id(f, 40 + f as u64);
+        }
+        let (after, map) = merge_coplanar(&m, 1e-5);
+        assert_eq!(after.faces, vec![vec![0, 1, 2, 3]], "one face, the ring's outside its outline");
+        assert_eq!(after.holes_of(0), &[vec![8, 11, 10, 9], vec![4, 7, 6, 5]], "its own opening, and the one the ring made");
+        assert_eq!(map, vec![0; 4]);
+        assert_eq!(after.face_ids, vec![40], "the first face's identity");
+        let h = HalfEdgeMesh::from_mesh(&after).unwrap();
+        assert_eq!(h.face_holes(0).len(), 2);
+        // 9, less the opening 1 and the small one 0.04
+        let area: f64 = after.triangulate_face(0).iter().map(|t| crate::inspect::area(&after.positions, t)).sum();
+        assert!((area - 7.96).abs() < 1e-9, "{area}");
+    }
+
+    #[test]
+    fn a_ring_pinched_at_a_corner_is_left_as_it_is() {
+        // two faces round a diamond whose bottom corner lies on the outline: their border passes that corner twice
+        let mut m = Mesh::new();
+        for [x, y] in [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0], [1.0, 1.5], [1.0, 2.0], [0.0, 2.0], [2.0, 0.0], [2.0, 2.0], [1.5, 1.0]] {
+            m.add_vertex([x, y, 0.0]);
+        }
+        m.add_face(vec![0, 1, 2, 3, 4, 5]);
+        m.add_face(vec![1, 6, 7, 4, 3, 8]);
         let (after, _) = merge_coplanar(&m, 1e-5);
-        assert_eq!(after.faces.len(), 4, "a face with a hole cannot be made yet");
+        assert_eq!(after.faces.len(), 2);
+        assert!(after.holes.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_point_on_a_straight_edge_goes_only_when_the_edges_either_side_carry_the_same_marks() {
+        // two squares side by side, joined: the corners in the middle of the long sides lie on straight edges. The bottom's
+        // halves are of different colours, so its middle stays; the top's are both green, on layer 2 and hidden, so its
+        // middle goes and the long edge they become is all three
+        let mut w = Mesh::new();
+        for [x, y] in [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 1.0]] {
+            w.add_vertex([x, y, 0.0]);
+        }
+        w.add_face(vec![0, 1, 4, 3]);
+        w.add_face(vec![1, 2, 5, 4]);
+        let (red, blue, green) = ([200, 0, 0], [0, 0, 200], [0, 200, 0]);
+        w.set_edge_color(0, 1, Some(red));
+        w.set_edge_color(1, 2, Some(blue));
+        for (a, b) in [(3, 4), (4, 5)] {
+            w.set_edge_color(a, b, Some(green));
+            w.set_edge_layer(a, b, 2);
+            w.set_edge_hidden(a, b, true);
+        }
+        let (m, _) = merge_coplanar(&w, 1e-9);
+        // the top's middle gone, the corners after it one down
+        assert_eq!(m.faces, vec![vec![0, 1, 2, 4, 3]]);
+        assert_eq!((m.edge_color(0, 1), m.edge_color(1, 2)), (Some(red), Some(blue)));
+        assert_eq!((m.edge_color(3, 4), m.edge_layer(3, 4), m.edge_hide_flag(3, 4)), (Some(green), 2, true));
+        assert_eq!((m.edge_colors.len(), m.edge_layers.len(), m.hidden_edges.len()), (3, 1, 1), "nothing left of the pieces");
+    }
+
+    #[test]
+    fn faces_at_an_angle_stay_apart() {
         // two quads at an angle (a fold) stay two
         let mut fold = Mesh::new();
         for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]] {
