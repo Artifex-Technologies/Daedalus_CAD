@@ -37,7 +37,8 @@ pub enum TopologyError {
     /// What was asked for is on a layer that is switched off (it is not shown, so it cannot be opened or picked).
     LayerOff,
     /// The face would land against other faces so that more than two faces meet at an edge (two blocks touching along an edge
-    /// only), or on faces it cannot be taken apart from: no valid solid.
+    /// only), on faces it cannot be taken apart from, or would stretch a face so that it overlaps itself (a block's foot pushed
+    /// over another's): no valid solid.
     NoValidSolid,
 }
 
@@ -58,7 +59,7 @@ impl fmt::Display for TopologyError {
             TopologyError::NoValidSolid => write!(
                 f,
                 "the face would land on other faces so that no valid solid is left: more than two faces would meet at an edge, \
-                 or faces landed on each other could not be taken apart"
+                 faces landed on each other could not be taken apart, or a face would be stretched to overlap itself"
             ),
         }
     }
@@ -701,7 +702,8 @@ impl HalfEdgeMesh {
         let at = if attached {
             let new: Vec<u32> = (first_new..m.positions.len() as u32).collect();
             let last = m.faces.len() - 1;
-            crate::collapse::settle(&mut m, &new, last)?
+            // the moved corners are new ones (the walls' and the far face's): no face had them before the push
+            crate::collapse::settle(&mut m, &new, last, &HashMap::new())?
         } else {
             Some(m.faces.len() - 1)
         };
@@ -733,6 +735,8 @@ impl HalfEdgeMesh {
                 return Ok(None);
             }
         }
+        // the way each of them faces: one the move stretches past its own edge is traced again facing that way
+        let mut facing: HashMap<FaceId, [f64; 3]> = around.iter().map(|&f| (self.face_id(f), self.face_normal(f))).collect();
 
         let before = self.to_mesh();
         let volume_before = crate::inspect::signed_volume(&before);
@@ -757,9 +761,11 @@ impl HalfEdgeMesh {
             for ring in m.faces.iter_mut().chain(m.holes.iter_mut().flatten()) {
                 ring.reverse();
             }
+            // and so each face round it faces the other way
+            facing.values_mut().for_each(|w| *w = w.map(|c| -c));
         }
         let moved: Vec<u32> = moved.into_iter().collect();
-        let at = crate::collapse::settle(&mut m, &moved, face)?;
+        let at = crate::collapse::settle(&mut m, &moved, face, &facing)?;
         *self = Self::landed(&m)?;
         Ok(Some(at.unwrap_or(0).min(self.face_count().saturating_sub(1))))
     }
@@ -1037,7 +1043,9 @@ pub fn ray_triangle(origin: [f64; 3], dir: [f64; 3], tri: [[f64; 3]; 3]) -> Opti
     let e2 = sub(tri[2], tri[0]);
     let p = cross(dir, e2);
     let det = dot(e1, p);
-    if det.abs() < 1e-9 {
+    // a ray along the triangle's plane, or a triangle of no area, misses; measured against the sizes of the triangle and the
+    // ray, so a triangle a hundredth of a millimetre across is met as surely as one a metre across
+    if det * det <= 1e-24 * dot(e1, e1) * dot(e2, e2) * dot(dir, dir) {
         return None;
     }
     let inv = 1.0 / det;
@@ -1180,6 +1188,25 @@ mod tests {
         let (face, _) = h.pick_face([0.5, 0.5, -5.0], [0.0, 0.0, 1.0]).unwrap();
         assert_eq!(face, 0);
         assert!(h.pick_face([5.0, 5.0, 5.0], [0.0, 0.0, -1.0]).is_none());
+    }
+
+    #[test]
+    fn a_ray_meets_a_tiny_triangle_as_surely_as_a_large_one() {
+        // sides of a hundredth of a millimetre, a metre and a kilometre: met straight on, at a slant and grazing, at the
+        // same point a quarter of the way in
+        for s in [1e-5, 1.0, 1000.0] {
+            let tri = [[0.0, 0.0, 0.0], [s, 0.0, 0.0], [0.0, s, 0.0]];
+            let hit = [s / 4.0, s / 4.0, 0.0];
+            for dir in [[0.0, 0.0, -1.0], [0.0, 0.6, -0.8], [0.999_95, 0.0, -0.01]] {
+                let len = dot(dir, dir).sqrt();
+                let from = [0, 1, 2].map(|a| hit[a] - dir[a] / len * s);
+                let t = ray_triangle(from, dir.map(|c| c / len), tri);
+                assert!(t.is_some_and(|t| (t - s).abs() <= s * 1e-9), "{s} {dir:?}: {t:?}");
+            }
+            // along its plane, and a triangle of no area: no hit
+            assert_eq!(ray_triangle([-s, s / 4.0, 0.0], [1.0, 0.0, 0.0], tri), None, "{s}");
+            assert_eq!(ray_triangle([s / 4.0, 0.0, s], [0.0, 0.0, -1.0], [[0.0; 3], [s, 0.0, 0.0], [2.0 * s, 0.0, 0.0]]), None);
+        }
     }
 
     #[test]
@@ -1471,10 +1498,11 @@ mod tests {
 
     #[test]
     fn no_valid_solid_names_each_way_a_landing_fails() {
-        // a push returns it for more than two faces at an edge and for faces landed on each other that cannot be taken
-        // apart; the status bar shows this text for both
+        // a push returns it for more than two faces at an edge, for faces landed on each other that cannot be taken apart, and
+        // for a face stretched over itself (a block's foot pushed over another's); the status bar shows this text for each
         let why = TopologyError::NoValidSolid.to_string();
         assert!(why.contains("more than two faces would meet at an edge"), "{why}");
         assert!(why.contains("could not be taken apart"), "{why}");
+        assert!(why.contains("stretched to overlap itself"), "{why}");
     }
 }

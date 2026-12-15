@@ -1,7 +1,8 @@
 use glam::{DMat4, DVec3};
 use std::f64::consts::{FRAC_PI_2, PI};
 
-const FOV_Y: f64 = 45.0 * std::f64::consts::PI / 180.0;
+/// The vertical field of view (a parallel projection frames the target as the perspective view does).
+pub const FOV_Y: f64 = 45.0 * std::f64::consts::PI / 180.0;
 
 /// Orbit camera, Z-up, looking at `target`. `ortho` switches to parallel
 /// projection (Camera > Parallel Projection in SketchUp). Copied whole for
