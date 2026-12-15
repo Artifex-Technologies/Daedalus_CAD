@@ -30,3 +30,4 @@ The text form `tools/skp-convert` writes from a SketchUp `.skp` (through OpenSKP
 | XDG FileChooser portal (open and save dialogs) | the desktop's portal (on Yggdrasil: `yggdrasil-portal`, Minos) | `crates/daedalus-viewer/src/portal.rs`; the built-in `filedlg.rs` when there is no portal |
 | XDG Settings portal (`color-scheme`) | the desktop's portal | `crates/daedalus-viewer/src/theme.rs` (light or dark chrome) |
 | SolidCraft's kernel (git dependency pinned to commit 871014f) | SolidCraft (MIT/Apache) | `crates/daedalus-sheet` |
+| CalculiX's solver, optional: `ccx -i job` on an input deck (`.inp`), its results as text (`.frd`) | CalculiX (GPL: only run as a separate program, never linked) | `crates/daedalus-fea/src/calculix.rs`; the Stress Test panel's Run in CalculiX and Export for CalculiX, hidden when `ccx` is not on the `PATH` |

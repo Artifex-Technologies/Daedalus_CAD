@@ -73,7 +73,14 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   model faces and reports peak von Mises, safety factor, deflection, reactions and the coloured surface, for each of the study's load
   cases (one cube grid and set of supports, a solve per case). `shell`: a flat plate (thin prism, flat top and bottom) is made of
   rectangular shell elements instead (membrane Q4 with incompatible modes + Mindlin plate with MITC4 shear, banded Cholesky, one
-  factor for all cases); bent or stepped sheets still go to the cubes. No dependencies.
+  factor for all cases); bent or stepped sheets still go to the cubes. `calculix`: the same cubes, supports and loads as a
+  CalculiX input deck (`.inp`: C3D8I bricks, `*BOUNDARY` on the set SUPPORTS, a `*STATIC` step per case with `*CLOAD`/`*DLOAD
+  GRAV`), `ccx` run on it (found on `PATH` as `ccx`, `ccx_2.x` or `CalculiX`; GPL, so only ever run as a separate program, its
+  source never read) with one deck per case, each in a temporary folder of its own, and its text `.frd` read back by columns
+  into a `Report` like our own; a `Stop` from another thread kills `ccx` and removes the folder before `run` returns (the
+  Stress Test's job does this when it is dropped, so quitting leaves neither behind; the export runs on that thread too). The
+  same cube limits as our own run. The Stress Test panel's CalculiX buttons are hidden when it is not installed, and the test
+  against it skips with a message written straight to stderr (libtest hides a passing test's `eprintln!`). No dependencies.
 - `crates/daedalus-viewer`: wgpu 24 + winit 0.30 + egui 0.31 (pinned together on purpose; egui 0.32 needs wgpu 25).
   `tools.rs` is the GPU-free tool state machine (unit-tested); `render.rs` GPU; `ui.rs` egui chrome; `main.rs` events,
   snapping and the document (open, save, unsaved changes); `filedlg.rs` the built-in file browser (no GTK/Qt dialog);

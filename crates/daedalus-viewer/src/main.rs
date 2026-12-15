@@ -692,6 +692,9 @@ impl State {
                         Purpose::FlatDxf => {
                             path.set_extension("dxf");
                         }
+                        Purpose::CalculixDeck => {
+                            path.set_extension("inp");
+                        }
                         _ => {}
                     }
                 }
@@ -764,6 +767,20 @@ impl State {
                     Ok(()) => format!("Exported the flat pattern to {}.", short(&path)),
                     Err(e) => format!("Not exported: {e}."),
                 });
+            }
+            Purpose::CalculixDeck => {
+                // written on the stress test's own thread (a fine grid's deck takes seconds); render() says when it is done
+                let state = self.model.state();
+                let started = match &mut self.stress {
+                    Some(s) if s.state == state => s.export_calculix(path),
+                    Some(_) => Err("the model changed; click the part again to read it as it is now".into()),
+                    None => Err("pick a part in Stress Test first".into()),
+                };
+                self.message = Some(match started {
+                    Ok(()) => "Stress Test: writing the CalculiX input deck…".into(),
+                    Err(e) => format!("Not exported: {e}."),
+                });
+                self.window.request_redraw();
             }
         }
     }
@@ -2915,19 +2932,28 @@ impl State {
                 }
                 self.refresh();
             }
-            UiAction::StressRun => {
+            UiAction::StressRun | UiAction::StressCalculix => {
                 let state = self.model.state();
+                let calculix = action == UiAction::StressCalculix;
                 if let Some(s) = &mut self.stress {
                     if s.state != state {
                         self.message = Some("Stress Test: the model changed; click the part again to read it as it is now.".into());
                     } else {
-                        match s.run(state) {
-                            Ok(()) => self.message = Some("Stress Test: solving…".into()),
-                            Err(e) => self.message = Some(format!("Stress Test: {e}.")),
-                        }
+                        let started = if calculix { s.run_calculix(state) } else { s.run(state) };
+                        self.message = Some(match started {
+                            Ok(()) if calculix => "Stress Test: CalculiX is solving…".into(),
+                            Ok(()) => "Stress Test: solving…".into(),
+                            Err(e) => format!("Stress Test: {e}."),
+                        });
                     }
                 }
                 self.window.request_redraw();
+            }
+            UiAction::StressExportCalculix => {
+                if let Some(s) = &self.stress {
+                    let name = format!("{} CalculiX.inp", s.name().replace('#', " "));
+                    self.choose(Purpose::CalculixDeck, &name);
+                }
             }
             UiAction::StressShow(show, exaggerate) => {
                 if let Some(s) = &mut self.stress {
@@ -3138,17 +3164,17 @@ impl State {
     }
 
     fn render(&mut self) {
-        // the stress test's solver runs on its own thread: its result is taken here, and the window redraws while it works
-        let mut stress_done = false;
+        // the stress test's solver (or an export for CalculiX) runs on its own thread: what it leaves is taken here, and the
+        // window redraws while it works
+        let mut stress_done = None;
         if let Some(s) = &mut self.stress {
-            if s.poll() {
-                stress_done = true;
-            } else if s.running() {
+            stress_done = s.poll();
+            if stress_done.is_none() && s.running() {
                 self.window.request_redraw();
             }
         }
-        if stress_done {
-            self.message = Some("Stress Test: done.".into());
+        if let Some(said) = stress_done {
+            self.message = Some(said);
             self.refresh();
         }
         let ctx = self.egui_ctx.clone();

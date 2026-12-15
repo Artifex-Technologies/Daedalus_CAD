@@ -58,6 +58,7 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
         Purpose::Step | Purpose::PartStep => vec![("STEP (.step)", vec!["*.step", "*.stp"])],
         Purpose::FlatDxf => vec![("DXF flat pattern (.dxf)", vec!["*.dxf"])],
         Purpose::BendTable => vec![("Bend tables (.csv)", vec!["*.csv", "*.txt"]), ("All files", vec!["*"])],
+        Purpose::CalculixDeck => vec![("CalculiX input deck (.inp)", vec!["*.inp"])],
         Purpose::Export => vec![
             ("STL", vec!["*.stl"]),
             ("OBJ", vec!["*.obj"]),
@@ -81,6 +82,7 @@ fn title(purpose: Purpose) -> &'static str {
         Purpose::PartStep => "Export the part as STEP",
         Purpose::FlatDxf => "Export the flat pattern as DXF",
         Purpose::BendTable => "Choose your fabricator's bend table (CSV)",
+        Purpose::CalculixDeck => "Export the Stress Test for CalculiX",
     }
 }
 
@@ -135,8 +137,7 @@ fn request(purpose: Purpose, folder: Option<PathBuf>, name: &str) -> Option<Answ
     opts.insert("modal", Value::from(true));
     opts.insert("current_filter", Value::from(filters[0].clone()));
     opts.insert("filters", Value::from(filters));
-    let saving =
-        matches!(purpose, Purpose::SaveAs(_) | Purpose::Copy | Purpose::Export | Purpose::Step | Purpose::PartStep | Purpose::FlatDxf);
+    let saving = purpose.writes();
     if saving && !name.is_empty() {
         opts.insert("current_name", Value::from(name));
     }

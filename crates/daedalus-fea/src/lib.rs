@@ -14,7 +14,11 @@
 //!
 //! Checked against textbook answers in the tests: a bar in tension (stress F/A, stretch FL/AE) and a cantilever (tip
 //! deflection PL³/3EI plus shear, stress Mc/I).
+//!
+//! `calculix` writes the same cubes, supports and loads as a CalculiX input deck, and runs CalculiX on it when it is installed:
+//! a second solver for the same cubes (direct by default, where this one may stop before it settles), within the same limits.
 
+pub mod calculix;
 pub mod hex8;
 pub mod material;
 pub mod shell;
@@ -22,6 +26,7 @@ pub mod solve;
 pub mod voxel;
 
 pub use material::Material;
+use std::borrow::Cow;
 use voxel::{Grid, Tri};
 
 /// A part: its surface as triangles (m, outward), each with the number of the model face it belongs to.
@@ -257,9 +262,9 @@ pub fn nearest_face(part: &Part, p: [f64; 3]) -> Option<usize> {
         .map(|(_, f)| f)
 }
 
-/// Runs the study: the part is filled with cubes once, and each load case is solved on them. A report for each case, in the
-/// study's order. `progress` gets a fraction (0..1) and what is being done.
-pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<Vec<Report>, String> {
+/// The checks every run makes before any work. Returns the part wound outward (supports and loads are matched by which way
+/// faces look, so a part wound inward is turned round first) and its longest side.
+fn checked<'a>(part: &'a Part, study: &Study) -> Result<(Cow<'a, Part>, f64), String> {
     study.material.check()?;
     if study.cases.is_empty() {
         return Err("the study has no load case".into());
@@ -272,13 +277,10 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
     if part.triangles.is_empty() || part.triangles.len() != part.face_of.len() {
         return Err("the part has no surface".into());
     }
-    // supports and loads are matched by which way faces look: a part wound inward is turned round first
-    let turned;
     let part = if voxel::mesh_volume(&part.triangles) < 0.0 {
-        turned = Part { triangles: part.triangles.iter().map(|t| [t[0], t[2], t[1]]).collect(), face_of: part.face_of.clone() };
-        &turned
+        Cow::Owned(Part { triangles: part.triangles.iter().map(|t| [t[0], t[2], t[1]]).collect(), face_of: part.face_of.clone() })
     } else {
-        part
+        Cow::Borrowed(part)
     };
     if study.fixed.is_empty() {
         return Err("nothing holds the part: choose at least one face as a support".into());
@@ -288,11 +290,35 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
     if longest.is_nan() || longest <= 0.0 {
         return Err("the part has no size".into());
     }
-    if study.shells {
-        if let Some(plate) = shell::plate(part) {
-            return shell::run(&plate, part, study, progress);
-        }
-    }
+    Ok((part, longest))
+}
+
+/// A part filled with cubes, their outer squares matched to its faces: what our own run solves and a CalculiX deck holds.
+struct Filled {
+    grid: Grid,
+    /// Cubes along the longest side (as given, or as chosen).
+    divisions: usize,
+    quads: Vec<Quad>,
+    volume_error: f64,
+    /// Notes on the cubes, for every case's report.
+    notes: Vec<String>,
+}
+
+/// What a solver found at the nodes for one load case.
+struct Solution {
+    /// Per node of the grid's `System::nodes`: its displacement, m, and its von Mises stress, Pa.
+    displacement: Vec<[f64; 3]>,
+    stress: Vec<f64>,
+    iterations: usize,
+    converged: bool,
+    reaction: [f64; 3],
+    /// Notes on this result, after the cubes' own.
+    notes: Vec<String>,
+}
+
+/// Fills the part with cubes (as many along its longest side as the study says, or the coarsest that fill it) and matches their
+/// outer squares to its faces.
+fn fill(part: &Part, longest: f64, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<Filled, String> {
     let true_volume = voxel::mesh_volume(&part.triangles).abs();
     let error_of = |g: &Grid| if true_volume > 0.0 { (g.volume() - true_volume) / true_volume } else { 0.0 };
     progress(0.02, "filling the part with cubes");
@@ -316,7 +342,6 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
         let d = study.divisions.clamp(4, 400);
         (voxel::voxelize(&part.triangles, longest / d as f64), d)
     };
-    let h = grid.h;
     let cubes = grid.solid_count();
     if cubes == 0 {
         return Err("the part is too thin for this many cubes: raise the number of cubes".into());
@@ -340,36 +365,41 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
     }
     progress(0.05, "finding the supports and loads");
     let quads = surface(&grid, part);
-    let sys0 = solve::System::new(&grid, study.material.youngs_modulus, study.material.poissons_ratio);
-    let mut sys = sys0;
-    let mut held = 0;
-    for q in quads.iter().filter(|q| q.face.is_some_and(|f| study.fixed.contains(&f))) {
-        held += 1;
-        for n in q.nodes {
-            let at = sys.index[n] as usize * 3;
-            for d in 0..3 {
-                sys.fixed[at + d] = true;
+    Ok(Filled { grid, divisions, quads, volume_error, notes })
+}
+
+impl Filled {
+    /// The grid's equations with the nodes of the support faces held; every piece of the part must touch a support.
+    fn system(&self, study: &Study) -> Result<solve::System<'_>, String> {
+        let mut sys = solve::System::new(&self.grid, study.material.youngs_modulus, study.material.poissons_ratio);
+        let mut held = 0;
+        for q in self.quads.iter().filter(|q| q.face.is_some_and(|f| study.fixed.contains(&f))) {
+            held += 1;
+            for n in q.nodes {
+                let at = sys.index[n] as usize * 3;
+                for d in 0..3 {
+                    sys.fixed[at + d] = true;
+                }
             }
         }
+        if held == 0 {
+            return Err("the faces chosen as supports are too small for this cube size: raise the number of cubes".into());
+        }
+        held_everywhere(&self.grid, &sys)?;
+        Ok(sys)
     }
-    if held == 0 {
-        return Err("the faces chosen as supports are too small for this cube size: raise the number of cubes".into());
+
+    /// The mass of one cube, kg.
+    fn cube_mass(&self, study: &Study) -> f64 {
+        study.material.density * self.grid.h.powi(3)
     }
-    let cube_mass = study.material.density * h.powi(3);
-    held_everywhere(&grid, &sys)?;
-    let unknowns = sys.unknowns();
-    let d = study.material.elasticity();
-    let element = hex8::Element::new(study.material.poissons_ratio);
-    let many = study.cases.len();
-    let mut reports = Vec::with_capacity(many);
-    for (ci, case) in study.cases.iter().enumerate() {
-        // this case's share of the progress bar: the setup took the first 8%
-        let share = 0.92 / many as f32;
-        let start = 0.08 + share * ci as f32;
-        let label = |what: &str| if many > 1 { format!("{}: {what}", case.name) } else { what.to_string() };
-        let mut f = vec![0.0; unknowns];
+
+    /// A case's loads as forces at the nodes (three numbers per node of `sys`): each load's total shared evenly by the corners
+    /// of the squares on its faces. The part's own weight is not in them.
+    fn load_forces(&self, sys: &solve::System, case: &LoadCase) -> Result<Vec<f64>, String> {
+        let mut f = vec![0.0; sys.unknowns()];
         for (li, load) in case.loads.iter().enumerate() {
-            let on: Vec<&Quad> = quads.iter().filter(|q| q.face.is_some_and(|fc| load.faces.contains(&fc))).collect();
+            let on: Vec<&Quad> = self.quads.iter().filter(|q| q.face.is_some_and(|fc| load.faces.contains(&fc))).collect();
             if on.is_empty() {
                 return Err(format!(
                     "the faces of load {} of {} are too small for this cube size: raise the number of cubes",
@@ -387,6 +417,85 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
                 }
             }
         }
+        Ok(f)
+    }
+
+    /// A case's report from what a solver found at the nodes: the highest stress and displacement, and the coloured surface.
+    fn report(&self, sys: &solve::System, study: &Study, case: &str, s: Solution) -> Report {
+        let grid = &self.grid;
+        let (mut max_stress, mut max_stress_at) = (0.0f64, [0.0; 3]);
+        for (i, vm) in s.stress.iter().enumerate() {
+            if *vm > max_stress {
+                max_stress = *vm;
+                max_stress_at = grid.node_position(sys.nodes[i]);
+            }
+        }
+        let (mut max_displacement, mut max_displacement_at) = (0.0f64, [0.0; 3]);
+        for (i, v) in s.displacement.iter().enumerate() {
+            let l = len(*v);
+            if l > max_displacement {
+                max_displacement = l;
+                max_displacement_at = grid.node_position(sys.nodes[i]);
+            }
+        }
+        let surface = self
+            .quads
+            .iter()
+            .map(|q| SurfaceQuad {
+                corners: q.nodes.map(|n| grid.node_position(n)),
+                displacement: q.nodes.map(|n| s.displacement[sys.index[n] as usize]),
+                stress: q.nodes.map(|n| s.stress[sys.index[n] as usize]),
+                face: q.face,
+            })
+            .collect();
+        let cubes = grid.solid_count();
+        Report {
+            case: case.to_string(),
+            cubes,
+            divisions: self.divisions,
+            cube_size: grid.h,
+            shells: false,
+            max_stress,
+            max_stress_at,
+            max_displacement,
+            max_displacement_at,
+            safety_factor: if max_stress > 0.0 { study.material.yield_strength / max_stress } else { f64::INFINITY },
+            mass: self.cube_mass(study) * cubes as f64,
+            volume_error: self.volume_error,
+            iterations: s.iterations,
+            converged: s.converged,
+            reaction: s.reaction,
+            surface,
+            notes: self.notes.iter().cloned().chain(s.notes).collect(),
+        }
+    }
+}
+
+/// Runs the study: the part is filled with cubes once, and each load case is solved on them. A report for each case, in the
+/// study's order. `progress` gets a fraction (0..1) and what is being done.
+pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<Vec<Report>, String> {
+    let (part, longest) = checked(part, study)?;
+    if study.shells {
+        if let Some(plate) = shell::plate(&part) {
+            return shell::run(&plate, &part, study, progress);
+        }
+    }
+    let filled = fill(&part, longest, study, progress)?;
+    let sys = filled.system(study)?;
+    let grid = &filled.grid;
+    let h = grid.h;
+    let cube_mass = filled.cube_mass(study);
+    let unknowns = sys.unknowns();
+    let d = study.material.elasticity();
+    let element = hex8::Element::new(study.material.poissons_ratio);
+    let many = study.cases.len();
+    let mut reports = Vec::with_capacity(many);
+    for (ci, case) in study.cases.iter().enumerate() {
+        // this case's share of the progress bar: the setup took the first 8%
+        let share = 0.92 / many as f32;
+        let start = 0.08 + share * ci as f32;
+        let label = |what: &str| if many > 1 { format!("{}: {what}", case.name) } else { what.to_string() };
+        let mut f = filled.load_forces(&sys, case)?;
         if let Some(g) = case.gravity {
             for c in 0..grid.solid.len() {
                 if grid.solid[c] {
@@ -427,21 +536,6 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
             }
         }
         let node_stress: Vec<f64> = sum.iter().zip(&count).map(|(s, c)| hex8::von_mises(&s.map(|v| v / (*c).max(1) as f64))).collect();
-        let (mut max_stress, mut max_stress_at) = (0.0f64, [0.0; 3]);
-        for (i, vm) in node_stress.iter().enumerate() {
-            if *vm > max_stress {
-                max_stress = *vm;
-                max_stress_at = grid.node_position(sys.nodes[i]);
-            }
-        }
-        let (mut max_displacement, mut max_displacement_at) = (0.0f64, [0.0; 3]);
-        for (i, v) in u.iter().enumerate() {
-            let l = len(*v);
-            if l > max_displacement {
-                max_displacement = l;
-                max_displacement_at = grid.node_position(sys.nodes[i]);
-            }
-        }
         // reactions: K u at the supports
         let mut ku = vec![0.0; unknowns];
         let flat: Vec<f64> = u.iter().flatten().copied().collect();
@@ -452,38 +546,24 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
                 reaction[i % 3] += ku[i] - f[i];
             }
         }
-        let mut case_notes = notes.clone();
-        if !solved.converged {
-            case_notes.push(format!("the solver stopped before it settled (after {} steps); the numbers are rough", solved.iterations));
-        }
-        let surface = quads
-            .iter()
-            .map(|q| SurfaceQuad {
-                corners: q.nodes.map(|n| grid.node_position(n)),
-                displacement: q.nodes.map(|n| u[sys.index[n] as usize]),
-                stress: q.nodes.map(|n| node_stress[sys.index[n] as usize]),
-                face: q.face,
-            })
-            .collect();
-        reports.push(Report {
-            case: case.name.clone(),
-            cubes,
-            divisions,
-            cube_size: h,
-            shells: false,
-            max_stress,
-            max_stress_at,
-            max_displacement,
-            max_displacement_at,
-            safety_factor: if max_stress > 0.0 { study.material.yield_strength / max_stress } else { f64::INFINITY },
-            mass: cube_mass * cubes as f64,
-            volume_error,
-            iterations: solved.iterations,
-            converged: solved.converged,
-            reaction,
-            surface,
-            notes: case_notes,
-        });
+        let notes = if solved.converged {
+            vec![]
+        } else {
+            vec![format!("the solver stopped before it settled (after {} steps); the numbers are rough", solved.iterations)]
+        };
+        reports.push(filled.report(
+            &sys,
+            study,
+            &case.name,
+            Solution {
+                displacement: solved.displacement,
+                stress: node_stress,
+                iterations: solved.iterations,
+                converged: solved.converged,
+                reaction,
+                notes,
+            },
+        ));
     }
     progress(1.0, "done");
     Ok(reports)
