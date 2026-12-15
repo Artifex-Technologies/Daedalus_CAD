@@ -14,6 +14,9 @@ use egui::{Align, Color32, Layout, Pos2, RichText, Stroke};
 /// Hide's shortcut (SketchUp gives Hide none; H alone is Pan).
 pub const HIDE_SHORTCUT: &str = "Shift+H";
 
+/// The colour a colour button starts from when there is none yet: near the default material's grey.
+const PICKER_START: [u8; 3] = [200, 200, 205];
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiAction {
     Tool(Tool),
@@ -104,6 +107,11 @@ pub enum UiAction {
     /// Entity Info on a component: glue to faces, cut opening.
     GlueCut(bool, bool),
     CurveRadius(f64),
+    /// Entity Info on a group or component: a colour picked for it in its swatch (a drag in the picker is one undo step),
+    /// its paint taken off (Clear), or texture `i` put on it.
+    GroupColor([u8; 3]),
+    GroupPaintOff,
+    GroupTexture(usize),
     EditGroup,
     CloseGroup,
     Explode,
@@ -288,9 +296,20 @@ pub enum Info {
         cut: bool,
         /// Volume and surface area, shown in the units, when it is a closed solid.
         solid: Option<(String, String)>,
+        /// Its paint (None: none, so what has no colour inside it shows the paint round it, if any).
+        paint: Option<PaintInfo>,
     },
     /// Several things: how many.
     Many(usize),
+}
+
+/// A group's or component's paint as Entity Info shows it: its colour, the texture it is (its number), and its name (the
+/// texture's, or the colour's hex code).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintInfo {
+    pub rgb: [u8; 3],
+    pub texture: Option<usize>,
+    pub name: String,
 }
 
 pub struct UiView<'a> {
@@ -767,13 +786,14 @@ fn entity_info(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
                     ui.data_mut(|d| d.insert_temp(id, (tw, th)));
                 }
             }
-            Some(Info::Group { name, component, glue, cut, solid }) => {
+            Some(Info::Group { name, component, glue, cut, solid, paint }) => {
                 ui.label(if *component { "Component" } else { "Group" });
                 row(ui, "Name", name);
                 if let Some((volume, area)) = solid {
                     row(ui, "Volume", volume);
                     row(ui, "Surface area", area);
                 }
+                group_paint(ui, v, paint.as_ref(), actions);
                 if *component {
                     let (mut g, mut c) = (*glue, *cut);
                     let a = ui.checkbox(&mut g, "Glue to faces").on_hover_text("Moved, it stays on the face it sits on").clicked();
@@ -829,6 +849,41 @@ fn entity_info(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
             }
         }
     }
+}
+
+/// Entity Info on a group or component: its paint (a swatch that picks another colour, its name, a button that takes it
+/// off) and, when the model has textures, the texture to paint it with.
+fn group_paint(ui: &mut egui::Ui, v: &UiView, paint: Option<&PaintInfo>, actions: &mut Vec<UiAction>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Paint").weak());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if paint.is_some() && ui.small_button("Clear").on_hover_text("Take its paint off").clicked() {
+                actions.push(UiAction::GroupPaintOff);
+            }
+            let mut rgb = paint.map_or(PICKER_START, |p| p.rgb);
+            if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).on_hover_text("Paint it a colour").changed() {
+                actions.push(UiAction::GroupColor(rgb));
+            }
+            ui.label(paint.map_or("None", |p| p.name.as_str()));
+        });
+    });
+    if v.textures.is_empty() {
+        return;
+    }
+    let current = paint.and_then(|p| p.texture);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Texture").weak());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let shown = current.and_then(|t| v.textures.get(t)).map_or("None", String::as_str);
+            egui::ComboBox::from_id_salt("group-texture").selected_text(shown).show_ui(ui, |ui| {
+                for (t, name) in v.textures.iter().enumerate() {
+                    if ui.selectable_label(current == Some(t), name).clicked() {
+                        actions.push(UiAction::GroupTexture(t));
+                    }
+                }
+            });
+        });
+    });
 }
 
 pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
@@ -1293,7 +1348,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let mut rgb = v.paint_color.unwrap_or([200, 200, 205]);
+                let mut rgb = v.paint_color.unwrap_or(PICKER_START);
                 if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
                     actions.push(UiAction::PaintColor(Some(rgb)));
                 }

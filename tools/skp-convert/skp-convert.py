@@ -45,7 +45,7 @@ def _q(t: str) -> str:
 
 def _block(lines: list, d) -> None:
     """One definition's geometry (or the top level's) as .dskp lines: vertices in metres, faces as loops of vertex numbers
-    (the outer loop first), loose and soft edges, and the instances placed in it."""
+    (the outer loop first), loose and soft edges, and the instances placed in it with the material painted on each."""
     index = {}
     for vid, v in d.vertices.items():
         index[vid] = len(index)
@@ -87,7 +87,12 @@ def _block(lines: list, d) -> None:
         m = list(inst.matrix) + [0.0] * 13
         sc = m[12] if m[12] else 1.0
         rows = [[sc * m[0], sc * m[1], sc * m[2], sc * m[9] * INCH], [sc * m[3], sc * m[4], sc * m[5], sc * m[10] * INCH], [sc * m[6], sc * m[7], sc * m[8], sc * m[11] * INCH]]
-        lines.append("i " + str(inst.ref_idx) + " " + " ".join(repr(x) for row in rows for x in row))
+        line = "i " + str(inst.ref_idx) + " " + " ".join(repr(x) for row in rows for x in row)
+        # the material painted on the copy itself, when it has one: what has none of its own inside shows it
+        mat = getattr(inst, "material_id", None)
+        if mat is not None:
+            line += f" {mat}"
+        lines.append(line)
 
 
 def write_dskp(model, path: pathlib.Path) -> None:

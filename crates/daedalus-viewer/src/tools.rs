@@ -1579,6 +1579,14 @@ impl Tools {
         }
     }
 
+    /// Paint Bucket's Alt+click: takes up the paint that shows where the mouse is (see [`paint_shown`]; `show_hidden`: View >
+    /// Hidden Geometry is on); off every face it keeps the one it has.
+    pub fn pick_up_paint(&mut self, model: &mut Model, c: &Cursor, show_hidden: bool) {
+        if let Some(p) = paint_shown(model, c, show_hidden) {
+            self.paint_color = p;
+        }
+    }
+
     /// Left click. Returns a status message for errors the user should see.
     pub fn click(&mut self, model: &mut Model, c: &Cursor) -> Result<(), String> {
         self.hover(c);
@@ -2401,7 +2409,7 @@ impl Tools {
             (Tool::SectionPlane, _) => "Click a face: what is in front of it is cut away. Type a distance to move the plane in.",
             (Tool::PaintBucket, _) => {
                 "Click a face, group or component to paint it (a click on the selection paints all of it; a group shows its paint \
-                 on faces of no colour). Alt+click picks up a face's colour."
+                 on faces of no colour). Alt+click picks up the colour that shows under the mouse."
             }
             (Tool::Offset, _) => "Move in to set the distance and click, or type it.",
             (Tool::Pie, Op::Pie { start: None, .. }) => "Select start of the arc, or type a radius.",
@@ -2711,6 +2719,35 @@ fn target_points(model: &Model, t: &Target) -> Vec<[f64; 3]> {
         }
     }
     pts
+}
+
+/// The paint that shows where the mouse is, as it is drawn (`Some(None)`: the default material), or None when it is over
+/// no face. On the geometry being edited, the face's own, else the paint round the open group (`Model::open_paint`); on a
+/// group or component that is not open, that of the face inside it the mouse ray meets first (a hidden one too when
+/// `show_hidden`: View > Hidden Geometry draws it, and a click on it is on the group): its own, else the paint of the
+/// nearest painted group round it, a Dynamic Component's Material before any (`Piece::paint`).
+fn paint_shown(model: &mut Model, c: &Cursor, show_hidden: bool) -> Option<Option<daedalus_core::Paint>> {
+    let hit = c.hit?;
+    if let Some(f) = hit.face {
+        return Some(model.mesh().colors.get(f).copied().flatten().or(model.open_paint()));
+    }
+    let i = hit.instance?;
+    model.with_part_pieces(|inside, _| {
+        let (_, pieces) = inside.iter().find(|(k, _)| *k == i)?;
+        let mut nearest: Option<(f64, Option<daedalus_core::Paint>)> = None;
+        for p in pieces {
+            // the ray in the piece's own coordinates: an affine map keeps how far along the ray each point is
+            let Some(back) = p.xf.inverse() else { continue };
+            let origin = back.apply(c.origin);
+            let dir = sub(back.apply(add(c.origin, c.dir)), origin);
+            if let Some((f, t)) = p.mesh.pick_triangles(&p.mesh.face_triangles_with(show_hidden), origin, dir) {
+                if nearest.is_none_or(|(near, _)| t < near) {
+                    nearest = Some((t, p.mesh.color_of(f).or(p.paint)));
+                }
+            }
+        }
+        nearest.map(|(_, paint)| paint)
+    })
 }
 
 /// Every face joined to `face` through shared vertices.
@@ -3119,6 +3156,79 @@ mod tests {
         // a click on a group outside the selection paints just it
         t.click(&mut m, &on(None, Some(g0))).unwrap();
         assert_eq!(paints(&m), [blue, None]);
+    }
+
+    /// DAE-103: Paint Bucket's Alt+click picks up the paint that shows where the mouse is, as it is drawn: on a group or
+    /// component that is not open, that of the face inside it the mouse is over, its own, else the nearest painted group's
+    /// round it, a Dynamic Component's Material before both; on the geometry being edited, the face's own, else the open
+    /// group's; off every face, nothing. A hidden face inside a group counts only while View > Hidden Geometry draws it. The
+    /// model is not changed.
+    #[test]
+    fn alt_click_picks_up_the_paint_that_shows_on_a_group_or_component() {
+        use daedalus_core::Paint;
+        let (red, green, blue, yellow) =
+            (Paint::from([255, 0, 0]), Paint::from([0, 255, 0]), Paint::from([0, 0, 255]), Paint::from([255, 255, 0]));
+        let mut m = Model::new();
+        // a 2 x 2 x 2 box standing at x, its top painted blue or not, made a group or component of
+        let boxed = |m: &mut Model, x: f64, top: bool, component: bool| {
+            let f = m.add_rectangle([x, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+            m.push_pull(f, 2.0).unwrap();
+            if top {
+                let up = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+                m.paint(&[up], Some(blue)).unwrap();
+            }
+            let faces: Vec<usize> = (0..m.mesh().face_count()).collect();
+            m.make_group(&faces, &[], component).unwrap()
+        };
+        let g = boxed(&mut m, 0.0, true, false);
+        m.paint_all(&[], &[g], Some(red)).unwrap();
+        let inner = boxed(&mut m, 4.0, false, false);
+        let outer = m.make_group(&[], &[inner], false).unwrap();
+        m.paint_all(&[], &[outer], Some(green)).unwrap();
+        let dc = boxed(&mut m, 8.0, false, true);
+        let material = daedalus_core::dynamic::Attribute { name: "Material".into(), formula: "#ffff00".into(), label: None };
+        m.set_attributes(m.instances()[dc].def, vec![material]).unwrap();
+        m.paint_all(&[], &[dc], Some(red)).unwrap();
+        let state = m.state();
+        let (mut t, _) = with(Tool::PaintBucket);
+        let ray = |origin: [f64; 3], dir: [f64; 3], face: Option<usize>, instance: Option<usize>| Cursor {
+            origin,
+            dir,
+            hit: Some(Hit { point: origin, plane: Plane::ground(), face, line: None, instance, snap: Snap::OnFace }),
+        };
+        let down = [0.0, 0.0, -1.0];
+        let mut picked_with = |m: &mut Model, c: Cursor, show_hidden: bool| {
+            t.paint_color = Some(Paint::from([1, 2, 3]));
+            t.pick_up_paint(m, &c, show_hidden);
+            t.paint_color
+        };
+        let mut picked = |m: &mut Model, c: Cursor| picked_with(m, c, false);
+        assert_eq!(picked(&mut m, ray([1.0, 1.0, 10.0], down, None, Some(g))), Some(blue), "the face's own");
+        assert_eq!(picked(&mut m, ray([1.0, -10.0, 1.0], [0.0, 1.0, 0.0], None, Some(g))), Some(red), "the group's");
+        assert_eq!(picked(&mut m, ray([5.0, 1.0, 10.0], down, None, Some(outer))), Some(green), "the group's round it");
+        assert_eq!(picked(&mut m, ray([9.0, 1.0, 10.0], down, None, Some(dc))), Some(yellow), "the Material before the paint");
+        let unchanged = Some(Paint::from([1, 2, 3]));
+        assert_eq!(picked(&mut m, ray([1.0, 1.0, 10.0], [0.0, 0.0, 1.0], None, Some(g))), unchanged, "a ray meeting none of it");
+        assert_eq!(picked(&mut m, Cursor { origin: [1.0, 1.0, 10.0], dir: down, hit: None }), unchanged, "nothing under the mouse");
+        assert_eq!(m.state(), state, "the model is not changed");
+        // inside the group: its faces show their own paint, else the group's
+        m.open(g).unwrap();
+        let facing = |m: &Model, axis: usize| (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[axis] > 0.9).unwrap();
+        let (top, side) = (facing(&m, 2), facing(&m, 0));
+        assert_eq!(picked(&mut m, ray([1.0, 1.0, 10.0], down, Some(top), None)), Some(blue));
+        assert_eq!(picked(&mut m, ray([10.0, 1.0, 1.0], [-1.0, 0.0, 0.0], Some(side), None)), Some(red));
+        // a face of no colour with no paint round it: the default material
+        m.close();
+        let loose = m.add_rectangle([0.0, 5.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        assert_eq!(picked(&mut m, ray([0.5, 5.5, 10.0], down, Some(loose), None)), None);
+        // the group's blue top hidden: the mouse ray goes through it to the bottom, of no colour, unless View > Hidden
+        // Geometry draws it
+        m.open(g).unwrap();
+        m.hide(&[top], &[], &[]).unwrap();
+        m.close();
+        let at_top = ray([1.0, 1.0, 10.0], down, None, Some(g));
+        assert_eq!(picked_with(&mut m, at_top, false), Some(red), "the hidden top left out");
+        assert_eq!(picked_with(&mut m, at_top, true), Some(blue), "the hidden top drawn");
     }
 
     /// A 2 x 2 x 2 box standing on the ground at the origin, and the cursor on its top face.

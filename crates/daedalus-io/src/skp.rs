@@ -1,7 +1,8 @@
 //! SketchUp models, through `.dskp`: a plain text description written by the `skp-convert` helper, which reads `.skp`
 //! files with OpenSKP (MIT; SketchUp's own format is closed, and OpenSKP was made by studying it). This side builds a
 //! Daedalus scene from it: every SketchUp definition becomes a group or component, with its faces (holes kept), loose
-//! lines, soft edges (hidden seams, so curved surfaces show no stripes), face colours, and its placed copies.
+//! lines, soft edges (hidden seams, so curved surfaces show no stripes), face colours, and its placed copies with the paint
+//! each was given.
 //!
 //! ```text
 //! daedalus-skp 1
@@ -11,7 +12,8 @@
 //! f MATERIAL nx ny nz LOOPS  N i i i ...  N i i i ...    a face: its normal, then loops (the outer one first)
 //! l a b                              a loose edge
 //! s a b                              a soft or smooth edge (drawn hidden)
-//! i DEF r00 r01 r02 tx r10 r11 r12 ty r20 r21 r22 tz     a copy of definition DEF
+//! i DEF r00 r01 r02 tx r10 r11 r12 ty r20 r21 r22 tz [MATERIAL]    a copy of definition DEF, and the material painted on
+//!                                    it (what has none of its own inside shows it); a file without it reads as before
 //! end
 //! ```
 //!
@@ -40,7 +42,8 @@ struct Block {
     faces: Vec<FaceIn>,
     lines: Vec<[u32; 2]>,
     soft: Vec<[u32; 2]>,
-    instances: Vec<(i64, [f64; 12])>,
+    /// Each copy: its definition, its place and its material (-1: none).
+    instances: Vec<(i64, [f64; 12], i64)>,
 }
 
 /// Words of a line, "quoted text" as one word.
@@ -184,7 +187,8 @@ fn read_any(bytes: &[u8]) -> Result<Scene, IoError> {
                 for (k, v) in m.iter_mut().enumerate() {
                     *v = num(w.get(2 + k), n)?;
                 }
-                b.instances.push((def, m));
+                let material = if w.len() > 14 { num(w.get(14), n)? } else { -1 };
+                b.instances.push((def, m, material));
             }
             (other, _) => return Err(IoError::Parse(format!("line {n}: unexpected {other:?}"))),
         }
@@ -445,14 +449,14 @@ fn context(b: &Block, colors: &HashMap<i64, [u8; 3]>, scene: &mut Scene, ids: &H
     let mut instances: Vec<Instance> = b
         .instances
         .iter()
-        .filter_map(|(def, m)| {
+        .filter_map(|(def, m, material)| {
             let d = *ids.get(def)?;
             Some(Instance {
                 def: d,
                 xf: Xform([[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]]),
                 hidden: false,
                 layer: 0,
-                paint: None,
+                paint: colors.get(material).copied().map(daedalus_core::Paint::from),
                 id: 0,
             })
         })
@@ -630,6 +634,31 @@ end
         // and the hole in the front lets light through: less area than a full 1 x 1 face
         let flat = s.flatten();
         assert_eq!(flat.faces.len(), model.mesh().face_count() + 2 + 3);
+    }
+
+    /// DAE-103: a copy painted in SketchUp (a material at the end of its `i` line) keeps that paint: inside it, a face of no
+    /// colour of its own shows it and a face with one keeps it. A copy with none, or with a material the file does not list,
+    /// has none; a material that is not a number is refused.
+    #[test]
+    fn a_painted_sketchup_copy_keeps_its_material() {
+        let text = "daedalus-skp 1\n\
+            material 7 200 40 40 255 \"Red\"\nmaterial 8 20 160 60 255 \"Green\"\n\
+            def 900 component \"Post\"\n\
+            v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\n\
+            f -1 0 0 1 1 4 0 1 2 3\nf 7 0 -1 0 1 4 0 1 5 4\nend\n\
+            top\n\
+            i 900 1 0 0 0 0 1 0 0 0 0 1 0 8\n\
+            i 900 1 0 0 3 0 1 0 0 0 0 1 0\n\
+            i 900 1 0 0 6 0 1 0 0 0 0 1 0 99\n\
+            end\n";
+        let (red, green) = (daedalus_core::Paint::from([200, 40, 40]), daedalus_core::Paint::from([20, 160, 60]));
+        let s = read(text.as_bytes()).unwrap();
+        assert_eq!(s.root.instances.iter().map(|i| i.paint).collect::<Vec<_>>(), [Some(green), None, None]);
+        let flat = s.flatten();
+        let showing = |c: Option<daedalus_core::Paint>| (0..flat.faces.len()).filter(|&f| flat.color_of(f) == c).count();
+        assert_eq!((showing(Some(green)), showing(Some(red)), showing(None)), (1, 3, 2));
+        let e = read(text.replace(" 99\n", " Blue\n").as_bytes()).unwrap_err().to_string();
+        assert!(e.contains("line 17"), "{e}");
     }
 
     #[test]

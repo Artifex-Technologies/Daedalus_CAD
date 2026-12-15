@@ -334,9 +334,17 @@ pub struct Model {
     scene_revision: u64,
     /// The layer new geometry, groups and components are put on (see [`Model::current_layer`]).
     current_layer: u16,
-    /// The layer whose colour the last step changed, and the state it left: a colour picked again before anything else
-    /// is done joins that step (see [`Model::set_layer_color`]).
-    color_run: Option<(usize, u64)>,
+    /// What the last step coloured and the state it left: a colour picked again for it before anything else is done joins
+    /// that step (see [`Model::set_layer_color`] and [`Model::set_instance_color`]).
+    color_run: Option<(ColorRun, u64)>,
+}
+
+/// What colours picked one after another are for (see `Model::color_step`): a layer, or a group or component by its
+/// identity (its number is in the context open, and opening another changes nothing that marks a step).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ColorRun {
+    Layer(usize),
+    Instance(InstanceId),
 }
 
 /// Stamps for [`Model::revision`]: one count for all models, so no stamp is ever given out twice.
@@ -1912,26 +1920,30 @@ impl Model {
     /// Gives layer `i` the colour View > Colour by Layer draws what is on it in, as one undo step; colours picked for the
     /// same layer one after another with nothing done between (dragging in a colour picker) are one step together.
     pub fn set_layer_color(&mut self, i: usize, color: [u8; 3]) -> Result<(), String> {
-        let layer = self.scene.layers.get_mut(i).ok_or("there is no such layer")?;
-        if layer.color == color {
-            return Ok(());
+        let layer = self.scene.layers.get(i).ok_or("there is no such layer")?;
+        if layer.color != color {
+            self.color_step(ColorRun::Layer(i), |s, _| s.layers[i].color = color);
         }
+        Ok(())
+    }
+
+    /// A colour change `f` makes to what `run` names (found there before): one undo step, or part of the step on top when
+    /// that step's colour was picked for the same thing and nothing has been done since (a drag in a colour picker).
+    fn color_step(&mut self, run: ColorRun, f: impl FnOnce(&mut Scene, &[usize])) {
         // the step on top is still that run's (an undo since would have left a step to redo)
-        if self.color_run == Some((i, self.state)) && self.redo.is_empty() {
-            layer.color = color;
+        if self.color_run == Some((run, self.state)) && self.redo.is_empty() {
+            f(&mut self.scene, &self.open);
             self.next_state += 1;
             self.state = self.next_state;
             self.revision = fresh_revision();
             self.scene_revision = self.revision;
         } else {
-            self.edit_scene(|_, s, _| {
-                s.layers[i].color = color;
+            let _ = self.edit_scene(|_, s, open| {
+                f(s, open);
                 Ok(())
-            })
-            .map_err(|e| e.to_string())?;
+            });
         }
-        self.color_run = Some((i, self.state));
-        Ok(())
+        self.color_run = Some((run, self.state));
     }
 
     /// Puts a selection of the open context on `layer`, as one undo step: `faces` (with their edges that no unselected face
@@ -2361,6 +2373,37 @@ impl Model {
             }
             Ok(())
         })
+    }
+
+    /// Entity Info on a group or component (a texture picked, or Clear): paints instance `i` of the open context `paint`
+    /// (None: takes its paint off), as one undo step of its own, never joined to a run of picked colours (none when it has
+    /// that paint already).
+    pub fn set_instance_paint(&mut self, i: usize, paint: Option<Paint>) -> Result<(), TopologyError> {
+        let inst = self.instances().get(i).ok_or_else(nothing)?;
+        if inst.paint == paint {
+            return Ok(());
+        }
+        self.edit_scene(|_, s, open| {
+            s.ctx_mut(open).and_then(|c| c.instances.get_mut(i)).ok_or_else(nothing)?.paint = paint;
+            Ok(())
+        })
+    }
+
+    /// Entity Info's colour picker on a group or component: paints instance `i` of the open context the plain colour
+    /// `color`, as one undo step; colours picked for the same one one after another with nothing done between (a drag in
+    /// the picker) are one step together, as a layer's colours are (see [`Model::set_layer_color`]).
+    pub fn set_instance_color(&mut self, i: usize, color: [u8; 3]) -> Result<(), TopologyError> {
+        let inst = self.instances().get(i).ok_or_else(nothing)?;
+        let paint = Some(Paint::from(color));
+        if inst.paint != paint {
+            let id = inst.id;
+            self.color_step(ColorRun::Instance(id), |s, open| {
+                if let Some(inst) = s.ctx_mut(open).and_then(|c| c.instances.get_mut(i)) {
+                    inst.paint = paint;
+                }
+            });
+        }
+        Ok(())
     }
 
     /// Follow Me: sweeps face `profile` along `path` (points in order; `closed` when it runs round back to its start). The
@@ -5933,5 +5976,89 @@ mod tests {
             assert_eq!(paints, [Some(green)], "the group inside takes it too");
             assert!(m.undo());
         }
+    }
+
+    /// DAE-103: Entity Info's colour picker paints a group as one undo step; colours picked for the same group one after
+    /// another with nothing between (a drag in the picker) are one step, and another group between, or a group inside the
+    /// one opened, gets steps of its own.
+    #[test]
+    fn entity_info_paints_a_group_in_one_undo_step_and_a_drag_in_the_picker_is_one_too() {
+        let (red, blue, dark) = (Paint::from([255, 0, 0]), Paint::from([0, 0, 255]), Paint::from([4, 0, 0]));
+        let mut m = Model::new();
+        let a = box_at(&mut m, 0.0);
+        let inner = m.make_group(&a, &[], false).unwrap();
+        let outer = m.make_group(&[], &[inner], false).unwrap();
+        let b = box_at(&mut m, 4.0);
+        let other = m.make_group(&b, &[], false).unwrap();
+        let paints = |m: &Model| [outer, other].map(|i| m.instances()[i].paint);
+        let (steps, start) = (m.undo.len(), m.state());
+        m.set_instance_color(outer, red.rgb).unwrap();
+        let flat = m.flatten();
+        assert_eq!((0..flat.faces.len()).filter(|&f| flat.color_of(f) == Some(red)).count(), 6, "the box inside shows it");
+        for k in 0..5 {
+            m.set_instance_color(outer, [k, 0, 0]).unwrap();
+        }
+        assert_eq!(m.undo.len(), steps + 1, "one step");
+        assert_eq!(paints(&m), [Some(dark), None]);
+        m.set_instance_color(outer, dark.rgb).unwrap();
+        assert_eq!(m.undo.len(), steps + 1, "the paint it has: no step");
+        m.set_instance_color(other, blue.rgb).unwrap();
+        m.set_instance_color(outer, red.rgb).unwrap();
+        assert_eq!(m.undo.len(), steps + 3, "another group between: steps of their own");
+        assert_eq!(paints(&m), [Some(red), Some(blue)]);
+        assert!(m.undo());
+        assert_eq!(paints(&m), [Some(dark), Some(blue)]);
+        // an undo then a colour for the same group: a step of its own, so redo is not lost into it
+        m.set_instance_color(outer, red.rgb).unwrap();
+        assert!(m.undo());
+        assert_eq!(paints(&m), [Some(dark), Some(blue)]);
+        assert!(m.undo() && m.undo());
+        assert_eq!((m.state(), paints(&m)), (start, [None, None]));
+        // the group inside the one opened: a step of its own, though nothing was done between
+        m.set_instance_color(outer, red.rgb).unwrap();
+        m.open(outer).unwrap();
+        m.set_instance_color(0, blue.rgb).unwrap();
+        m.close();
+        assert_eq!(m.undo.len(), steps + 2);
+        let flat = m.flatten();
+        assert_eq!((0..flat.faces.len()).filter(|&f| flat.color_of(f) == Some(blue)).count(), 6, "the nearer paint shows");
+        assert!(m.undo());
+        assert_eq!((m.open_depth(), m.instances()[0].paint), (1, None), "undone, and open as it was then");
+        m.close();
+        assert_eq!(paints(&m), [Some(red), None]);
+        // a group that is not there: refused, and nothing changes
+        let before = (m.state(), m.undo.len());
+        assert!(m.set_instance_color(9, red.rgb).is_err());
+        assert!(m.set_instance_paint(9, Some(red)).is_err());
+        assert_eq!((m.state(), m.undo.len()), before);
+    }
+
+    /// DAE-103: Clear and a texture picked in Entity Info are steps of their own, straight after a colour picked for the
+    /// same group too, and a colour picked after them does not join them: each undo takes back one of them.
+    #[test]
+    fn clearing_or_texturing_a_group_after_a_picked_colour_is_a_step_of_its_own() {
+        let (red, green, blue) = (Paint::from([255, 0, 0]), Paint::from([0, 255, 0]), Paint::from([0, 0, 255]));
+        let mut m = Model::new();
+        let a = box_at(&mut m, 0.0);
+        let g = m.make_group(&a, &[], false).unwrap();
+        let texture = |m: &mut Model, name: &str| {
+            let t = m.add_texture(Texture { name: name.into(), path: format!("{name}.png"), size: [1.0, 1.0] });
+            Paint { rgb: [120, 90, 60], texture: Some(t as u16) }
+        };
+        let (brick, wood) = (texture(&mut m, "brick"), texture(&mut m, "wood"));
+        let steps = m.undo.len();
+        m.set_instance_color(g, red.rgb).unwrap();
+        m.set_instance_paint(g, None).unwrap();
+        m.set_instance_color(g, blue.rgb).unwrap();
+        m.set_instance_paint(g, Some(brick)).unwrap();
+        m.set_instance_paint(g, Some(wood)).unwrap();
+        m.set_instance_paint(g, Some(wood)).unwrap();
+        m.set_instance_color(g, green.rgb).unwrap();
+        assert_eq!(m.undo.len(), steps + 6, "each a step of its own; the paint it has again: none");
+        for (k, was) in [Some(wood), Some(brick), Some(blue), None, Some(red), None].into_iter().enumerate() {
+            assert!(m.undo());
+            assert_eq!(m.instances()[g].paint, was, "undo {k}");
+        }
+        assert_eq!(m.undo.len(), steps);
     }
 }
