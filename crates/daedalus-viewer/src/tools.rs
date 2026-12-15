@@ -84,8 +84,8 @@ pub enum Tool {
     /// Chamfer and Fillet: click the edges of a solid (a click again lets one go), then type the distance or radius.
     Chamfer,
     Fillet,
-    /// Trim and Extend: click a loose line; Trim takes it away back to the nearest crossings, Extend lengthens its nearer end
-    /// to the first line or edge it meets.
+    /// Trim and Extend: click a line or an edge; Trim takes it away back to the nearest crossings (an edge's faces go with
+    /// it, as with the Eraser), Extend lengthens its nearer end to the first line or edge it meets.
     Trim,
     Extend,
 }
@@ -2371,8 +2371,8 @@ impl Tools {
             (Tool::Fold, _) => "Click two points on a face of a sheet-metal part: the line to fold along (the side away from the larger part moves). Fold or jog, angle and step: Sheet Metal panel, 3D tab.",
             (Tool::Chamfer, _) => "Click the edges of a solid to cut (click one again to let it go; Select picks edges too), then type the distance across the faces and press Enter. Edges that meet at a corner: pick them together.",
             (Tool::Fillet, _) => "Click the edges of a solid to round (click one again to let it go), then type the radius and press Enter. A number followed by s sets the arc's segments. Edges that meet at a corner: pick them together.",
-            (Tool::Trim, _) => "Click a line where it is to go: the stretch between the crossings either side of the click is taken away (to the end of the line where nothing crosses that side).",
-            (Tool::Extend, _) => "Click a line near the end to lengthen: it runs to the first line or edge it would meet, and closes the face that completes.",
+            (Tool::Trim, _) => "Click a line or an edge where it is to go: the stretch between the crossings either side of the click is taken away (to the end of the line where nothing crosses that side), with the faces an edge bounded, as the Eraser takes them.",
+            (Tool::Extend, _) => "Click a line or an edge near the end to lengthen: it runs to the first line or edge it would meet, splits a face it runs across, and closes the face that completes.",
             (Tool::Stress, _) => "Click a solid group or component to test, then the faces that hold it (supports) and the faces that are pushed (loads); then Run in the Stress Test panel.",
             // with several groups selected, a click takes them all, or is refused by the tools that take two
             (t, _) if t.solid().is_some_and(|k| k.takes_many()) && self.instances.len() >= 2 => match t {

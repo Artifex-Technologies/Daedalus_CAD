@@ -264,7 +264,7 @@ fn bounds2(pts: &[P2]) -> (P2, P2) {
 /// before it does: a needle); its openings running the other way round from the outline, inside it and outside each other.
 /// Edges touch when they come within a thousandth of `tol` of each other, about as near as points computed to be one come,
 /// so a face thinner than `tol` is a face all the same, whatever its corners (a sliver). Called for faces with an area only.
-fn tangled(mesh: &Mesh, f: usize, tol: f64) -> Option<Vec<u32>> {
+pub(crate) fn tangled(mesh: &Mesh, f: usize, tol: f64) -> Option<Vec<u32>> {
     let touch = tol * 1e-3;
     let (outline, holes) = (&mesh.faces[f], mesh.holes_of(f));
     let mut n = [0.0f64; 3];

@@ -91,18 +91,28 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   on a picked edge lets it go), then type the distance across the faces, or the radius, and press Enter: one undo step. A
   chamfer is one flat cut; a fillet is a rounded strip of equal segments (the Measurements box takes `12s` for the
   segments, 8 to start), recognised as an arc on the end faces, with soft edges across it so it shades smooth. Convex edges lose
-  material, concave edges gain it. Two picked edges that meet at a corner join in a mitre, where the corner looks the same
-  from both (a block's corner, a prism's top, the inside corner of an L); an edge that ends on a strip made before meets it
-  the same way when the size and segments match. All three edges at a corner, picked together, end in a triangle (chamfer)
-  or a piece of a ball of the fillet's radius, so filleting every edge of a block makes a rounded box. The strips and
-  corners take the paint, layer and Hide state of the faces beside them, and an edge cut back where a strip begins keeps
-  its own layer, colour, Hide state and softness. Corners where more than three edges meet, faces with openings, faces
-  that are not flat and a size too large for the faces are refused with the reason.
-- Trim and Extend (Tools menu and toolbar), on loose lines: Trim takes the stretch of a line between the crossings either side
-  of your click away (back to the line's end where nothing crosses that side), and what is left keeps the line's colour,
-  layer and Hide state; Extend lengthens the end of a line nearest your click to the first line or edge it would meet,
-  and closes the face that completes. A line drawn in two goes counts as one; both are one undo step, and say why when
-  there is nothing to trim back to or nothing ahead.
+  material, concave edges gain it. Faces may have openings (the cut must stay clear of them), and the rim of an opening
+  rounds like any edge. Two picked edges that meet at a corner join where their strips cross: in a mitre where the corner
+  looks the same from both (a block's corner, a prism's top, the inside corner of an L), and where it does not (a
+  hexagonal prism's top edge with the upright edge under its end) the taller strip runs on across the other's face to the
+  edge left sharp; two that run straight on through a corner (a face split by a line there) are one strip. An edge that
+  ends on a strip made before meets it in a mitre when the size and segments match. All three edges at a corner, picked
+  together, end in a triangle (chamfer) or a piece of a ball of the fillet's radius that bulges out all over, so filleting
+  every edge of a block makes a rounded box. One edge ending where more than three edges meet (a pyramid's apex, a corner
+  with a line drawn from it across a face) ends on all the faces across its end, and the edges between them are cut back
+  where it crosses them; so a third edge chamfered after two were mitred one at a time ends in a point where the three
+  cuts meet (a fillet there is refused: pick all three together for the ball corner). The strips and corners take the
+  paint, layer and Hide state of the faces beside them, and an edge cut back where a strip begins keeps its own layer,
+  colour, Hide state and softness. Several edges ending where more than three meet, edges at a corner that do not all
+  stick out or all go in, faces that are not flat and a size too large for the faces are refused with the reason.
+- Trim and Extend (Tools menu and toolbar), on lines and on the edges of faces: Trim takes the stretch of a line or edge
+  between the crossings either side of your click away (back to the line's end where nothing crosses that side) as the
+  Eraser takes it: an edge takes the faces it bounded with it, or joins the two faces either side when they lie in one
+  plane (the rest of a line that split a face stays on it as a line), and what is left keeps the line's colour, layer and
+  Hide state. Extend lengthens the end of a line or edge nearest your click to the first line or edge it would meet,
+  drawn as a line is: across a face it splits it, and it closes the face that completes. A line drawn in two goes counts
+  as one; both are one undo step, and say why when there is nothing to trim back to or nothing ahead, or when the faces
+  either side of an edge could not become one face.
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type; Enter starts a new line, and a click away (or Ctrl+Enter)
