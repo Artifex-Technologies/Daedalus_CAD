@@ -2,7 +2,8 @@
 //!
 //! A node is `Name:`, its values and its children in braces; a value is a number, a quoted string, a bare word (`T`, `Y`)
 //! or an array, `*count { a: number, number, ... }`. Values run on over a line break only after a comma; `;` starts a
-//! comment. Whole numbers are kept as 64-bit integers and the rest as doubles (the reader takes any type of number).
+//! comment. Whole numbers are kept as 64-bit integers and the rest as doubles (the reader takes any type of number). A
+//! `Content` node's file (an image a `Video` holds) is written in base64, and kept as the bytes the binary form keeps.
 
 use crate::IoError;
 use fbxcel::low::v7400::AttributeValue;
@@ -171,6 +172,44 @@ fn values(lex: &mut Lexer, tree: &mut Tree, node: NodeId) -> Result<bool, IoErro
     }
 }
 
+/// The bytes base64 text stands for (the standard alphabet; line breaks and spaces passed over). A `=` ends a group of four
+/// early, so text cut into pieces, each with its own padding or none, decodes whole. None when it holds anything else.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut held) = (0u32, 0);
+    for c in text.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                // the bits left over belong to no byte
+                (bits, held) = (0, 0);
+                continue;
+            }
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+            bits &= (1 << held) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// A `Content` node's strings, its file in base64, made the bytes the binary form holds; left as they are when they are not
+/// base64.
+fn embedded(tree: &mut Tree, node: NodeId) {
+    let values = tree.take_attributes_vec(node);
+    let bytes = values.iter().map(AttributeValue::get_string).collect::<Option<String>>().and_then(|text| base64(&text));
+    tree.set_attributes_vec(node, bytes.map_or(values, |b| vec![AttributeValue::Binary(b)]));
+}
+
 /// Refuses a file whose header says it is older than version 7 (`version` its `FBXVersion` node).
 fn refuse_before_7(version: NodeHandle) -> Result<(), IoError> {
     if version.attributes().first().and_then(super::number).is_some_and(|v| v < 7000.0) {
@@ -198,6 +237,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Tree, IoError> {
                 if in_header && name == "FBXVersion" {
                     refuse_before_7(node.to_handle(&tree))?;
                 }
+                if name == "Content" {
+                    embedded(&mut tree, node);
+                }
                 if has_children {
                     open.push(node);
                 }
@@ -213,4 +255,34 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Tree, IoError> {
         return Err(lex.error("a '{' is not closed"));
     }
     Ok(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_decodes_whole_in_pieces_padded_or_not() {
+        assert_eq!(base64("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64("TWFu"), Some(b"Man".to_vec()));
+        // no padding, a line break and spaces between
+        assert_eq!(base64("aGVs\n bG8"), Some(b"hello".to_vec()));
+        // pieces each padded
+        assert_eq!(base64("aA==aQ=="), Some(b"hi".to_vec()));
+        assert_eq!(base64(""), Some(Vec::new()));
+        assert_eq!(base64("aGVs*G8="), None);
+    }
+
+    #[test]
+    fn a_content_nodes_base64_strings_become_its_bytes() {
+        let tree = parse(b"Objects:  {\n\tVideo: 1, \"V\", \"Clip\" {\n\t\tContent: , \"aGVs\",\n\"bG8=\"\n\t}\n}\n").unwrap();
+        let content = |tree: &Tree| {
+            let video = tree.root().first_child_by_name("Objects").unwrap().first_child_by_name("Video").unwrap();
+            video.first_child_by_name("Content").unwrap().attributes().to_vec()
+        };
+        assert_eq!(content(&tree), [AttributeValue::Binary(b"hello".to_vec())]);
+        // what is not base64 is left as it is
+        let tree = parse(b"Objects:  {\n\tVideo: 1, \"V\", \"Clip\" {\n\t\tContent: \"not base64!\"\n\t}\n}\n").unwrap();
+        assert_eq!(content(&tree), [AttributeValue::String("not base64!".into())]);
+    }
 }

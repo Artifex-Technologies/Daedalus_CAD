@@ -106,10 +106,12 @@ pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
         // its texture images are looked for beside it
         return finite_mesh(dae::read(&std::fs::read(path)?, path.parent())?.mesh);
     }
-    #[cfg_attr(not(feature = "fbx"), allow(unused_mut))]
-    let mut importers: Vec<&dyn MeshImporter> = vec![&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &step::Step, &ply::Ply];
     #[cfg(feature = "fbx")]
-    importers.push(&fbx::Fbx);
+    if ext == "fbx" {
+        // the texture images it does not hold itself are looked for beside it
+        return finite_mesh(fbx::read(&std::fs::read(path)?, path.parent())?.mesh);
+    }
+    let importers: [&dyn MeshImporter; 6] = [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &step::Step, &ply::Ply];
     let importer =
         importers.iter().find(|i| i.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
     finite_mesh(importer.import(&std::fs::read(path)?)?)
@@ -229,7 +231,8 @@ fn open_any(path: &Path, up: UpAxis) -> Result<Opened, IoError> {
         }
         #[cfg(feature = "fbx")]
         Some("fbx") => {
-            let r = fbx::read(&std::fs::read(path)?)?;
+            // the texture images it does not hold itself are looked for beside it
+            let r = fbx::read(&std::fs::read(path)?, path.parent())?;
             let mut mesh = r.mesh;
             match (up, r.basis) {
                 (UpAxis::File, Some(b)) => mesh = fbx::turned(&mesh, &b),

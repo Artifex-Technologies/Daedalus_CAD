@@ -68,8 +68,8 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   every run is the same; tested on synthetic scans of a cylinder)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
-  invisible "Soft edges" layer; STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down); 3MF in `threemf.rs`, write only, with its own ZIP writer (parts stored
-  uncompressed, its own CRC-32: no compression crate); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree; run its tests with `--features fbx`); PLY in
+  invisible "Soft edges" layer; STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down; `image_io` holds that, for FBX too); 3MF in `threemf.rs`, write only, with its own ZIP writer (parts stored
+  uncompressed, its own CRC-32: no compression crate); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree (`fbx::read`: a model's `InheritType` computed from its parent's place kept taken apart into its turn and the shear and scale after it; images embedded in the file or beside it averaged, each image once (by its video or its path), for the materials a model shows only); run its tests with `--features fbx`); PLY in
   `ply.rs`, a file with faces as a mesh, a file of points refused there), `read_point_cloud` (scans as a `PointCloud`: PLY's
   vertices, `xyz.rs` for XYZ and PTS), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
