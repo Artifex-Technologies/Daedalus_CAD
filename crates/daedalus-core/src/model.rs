@@ -101,16 +101,30 @@ fn dynamic_xf(
     let m = &inst.xf.0;
     let col = |c: usize| [m[0][c], m[1][c], m[2][c]];
     let len = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    // its axes: turned to RotZ when that is set, else as they are
-    let axes: [[f64; 3]; 3] = if sets("rotz") {
-        let t = num("rotz").to_radians();
-        [[t.cos(), t.sin(), 0.0], [-t.sin(), t.cos(), 0.0], [0.0, 0.0, 1.0]]
+    // its axes as they are, turned about the blue axis until the red one points to RotZ when that is set: a flip (a mirrored
+    // copy) or a tilt stays as it was
+    let own: [[f64; 3]; 3] = std::array::from_fn(|c| {
+        let a = col(c);
+        let l = len(a).max(1e-12);
+        a.map(|x| x / l)
+    });
+    // which way it faces now: its red axis's heading, or when red points straight up or down, its green axis's a quarter
+    // turn back (forward for a flip). A turn about blue keeps which of the two it is, so a recompute turns it no further.
+    let flat = |a: [f64; 3]| a[0].hypot(a[1]);
+    let heading = if flat(own[0]) > 1e-6 {
+        Some(own[0][1].atan2(own[0][0]))
+    } else if flat(own[1]) > 1e-6 {
+        let quarter = if inst.xf.det() < 0.0 { -std::f64::consts::FRAC_PI_2 } else { std::f64::consts::FRAC_PI_2 };
+        Some(own[1][1].atan2(own[1][0]) - quarter)
     } else {
-        std::array::from_fn(|c| {
-            let a = col(c);
-            let l = len(a).max(1e-12);
-            a.map(|x| x / l)
-        })
+        None
+    };
+    let axes = match heading {
+        Some(now) if sets("rotz") => {
+            let (s, c) = (num("rotz").to_radians() - now).sin_cos();
+            own.map(|a| [a[0] * c - a[1] * s, a[0] * s + a[1] * c, a[2]])
+        }
+        _ => own,
     };
     // its scale along each axis: from LenX/LenY/LenZ when set (a size of nothing stays at 1), else as it is
     let scale: [f64; 3] = std::array::from_fn(|c| {
@@ -390,9 +404,18 @@ impl Model {
     }
 
     /// [`Model::parts`] piece by piece ([`Scene::part_pieces`] of the [`Model::document`]), handed to `f`, without copying
-    /// the scene: while `f` runs, the open context's geometry stands in its definition as a save would write it.
+    /// the scene.
     pub fn with_part_pieces<R>(&mut self, f: impl for<'s> FnOnce(Vec<(usize, Vec<Piece<'s>>)>, Vec<Piece<'s>>) -> R) -> R {
-        // at the top level no part is made of the loose geometry being edited
+        self.with_live_scene(|s, open| {
+            let (inside, outside) = s.part_pieces(open);
+            f(inside, outside)
+        })
+    }
+
+    /// Runs `f` on the scene and the open path without copying the scene: while `f` runs, the open context's geometry stands
+    /// in its definition as a save would write it (copies of an open component elsewhere show what is being edited).
+    fn with_live_scene<R>(&mut self, f: impl FnOnce(&Scene, &[usize]) -> R) -> R {
+        // at the top level nothing `f` reads is made of the loose geometry being edited
         let live = if self.open.is_empty() {
             None
         } else {
@@ -400,8 +423,7 @@ impl Model {
             let local = self.mesh.to_mesh().transformed(&back);
             self.scene.ctx_mut(&self.open).map(|c| std::mem::replace(&mut c.mesh, local))
         };
-        let (inside, outside) = self.scene.part_pieces(&self.open);
-        let r = f(inside, outside);
+        let r = f(&self.scene, &self.open);
         if let (Some(stale), Some(c)) = (live, self.scene.ctx_mut(&self.open)) {
             c.mesh = stale;
         }
@@ -761,7 +783,9 @@ impl Model {
     }
 
     /// The closed solids that instances `members` of the open context make, in the world frame; every member that is no
-    /// solid is named in the error (none is dropped silently).
+    /// solid is named in the error (none is dropped silently). A face hidden inside a member, or on a layer that is off, is
+    /// still part of its solid, as in SketchUp, and keeps its Hide flag and layer through the Solid Tools
+    /// ([`Scene::flatten_instance_whole`]).
     fn solid_meshes(&self, members: &[usize]) -> Result<Vec<Mesh>, String> {
         let w = self.scene.world(&self.open);
         let mut meshes = Vec::new();
@@ -773,7 +797,7 @@ impl Model {
                 return Err(format!("{name} is hidden (unhide it first)"));
             }
             let mut m = Mesh::new();
-            self.scene.flatten_instance(&inst, &w, &mut m);
+            self.scene.flatten_instance_whole(&inst, &w, &mut m);
             let closed = HalfEdgeMesh::from_mesh(&m).map(|h| h.is_closed()).unwrap_or(false);
             if !closed || m.faces.is_empty() {
                 bad.push(name);
@@ -1127,13 +1151,15 @@ impl Model {
         })
     }
 
-    /// The middle of the box round `faces` and `instances` of the open context, in the model (where Flip Along puts its plane).
-    pub fn selection_centre(&self, faces: &[usize], instances: &[usize]) -> Option<[f64; 3]> {
+    /// The middle of the box round `faces`, `edges` (vertex pairs) and `instances` of the open context, in the model (where
+    /// Flip Along puts its plane).
+    pub fn selection_centre(&self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Option<[f64; 3]> {
         let mut pts: Vec<[f64; 3]> = faces
             .iter()
             .filter(|&&f| f < self.mesh.face_count())
             .flat_map(|&f| self.mesh.face_vertices(f))
-            .map(|v| self.mesh.positions[v as usize])
+            .chain(edges.iter().flatten().copied())
+            .filter_map(|v| self.mesh.positions.get(v as usize).copied())
             .collect();
         let w = self.scene.world(&self.open);
         for &i in instances {
@@ -1148,31 +1174,52 @@ impl Model {
         Some(std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0))
     }
 
-    /// Mirror: the faces of the open context (`faces`) and its groups and components (`instances`) flipped across the plane
-    /// through `point` with the given `normal`, as one undo step. The faces' winding is reversed with the flip, so a mirrored
-    /// solid is still a closed solid facing outward. A group or component is flipped by its transform (it stays one piece, and
-    /// a component's copies elsewhere do not change). With `copy` the originals stay and the flipped ones are added (a group's
-    /// copy gets its own definition; a component's shares it), as Move's Ctrl copy does; what of the copy touches the originals is welded to them
-    /// when that stays a valid surface. Returns the number of things flipped.
+    /// Mirror: the faces of the open context (`faces`), the loose lines among `edges` (vertex pairs; a face's edge goes with
+    /// its face, and alone is not flipped) and its groups and components (`instances`) flipped across the plane through
+    /// `point` with the given `normal`, as one undo step. The faces' winding is reversed with the flip, so a mirrored solid is
+    /// still a closed solid facing outward. A group or component is flipped by its transform (it stays one piece, and a
+    /// component's copies elsewhere do not change). With `copy` the originals stay and the flipped ones are added (a group's
+    /// copy gets its own definition; a component's shares it), as Move's Ctrl copy does; what of the copy touches the
+    /// originals is welded to them when that stays a valid surface. Returns the number of things flipped; with nothing that
+    /// can be flipped, or an edge that is not there, nothing changes.
     pub fn mirror(
         &mut self,
         faces: &[usize],
+        edges: &[[u32; 2]],
         instances: &[usize],
         point: [f64; 3],
         normal: [f64; 3],
         copy: bool,
     ) -> Result<usize, TopologyError> {
         let t = Xform::reflection(point, normal).ok_or(TopologyError::DegenerateNormal)?;
-        if faces.is_empty() && instances.is_empty() {
+        // only instances: the geometry being edited is not needed
+        let mesh = if faces.is_empty() && edges.is_empty() { Mesh::new() } else { self.mesh.to_mesh() };
+        let there: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
+        if let Some(&[a, b]) = edges.iter().find(|&&[a, b]| !there.contains(&(a.min(b), a.max(b)))) {
+            return Err(TopologyError::NonManifoldEdge { from: a, to: b });
+        }
+        let picked: std::collections::HashSet<(u32, u32)> = edges.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
+        let taken = |&[a, b]: &[u32; 2]| picked.contains(&(a.min(b), a.max(b)));
+        let lines: Vec<[u32; 2]> = mesh.lines.iter().copied().filter(taken).collect();
+        if faces.is_empty() && lines.is_empty() && instances.is_empty() {
             return Err(nothing());
         }
         self.edit_scene(|m, s, open| {
-            if !faces.is_empty() {
-                let mesh = m.to_mesh();
+            if !faces.is_empty() || !lines.is_empty() {
                 if let Some(&bad) = faces.iter().find(|&&f| f >= mesh.faces.len()) {
                     return Err(TopologyError::FaceOutOfRange(bad));
                 }
-                let (rest, part) = mesh.extract(faces);
+                // the lines taken go with the faces, keeping their Hide flag and layer
+                let mut kept = mesh.clone();
+                kept.lines.retain(|l| !taken(l));
+                let (rest, mut part) = kept.extract(faces);
+                let on_line: std::collections::HashSet<(u32, u32)> = lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
+                let is_line = |&[a, b]: &[u32; 2]| on_line.contains(&(a.min(b), a.max(b)));
+                let mut loose = Mesh { positions: mesh.positions.clone(), lines: lines.clone(), ..Mesh::default() };
+                loose.hidden_edges = mesh.hidden_edges.iter().copied().filter(is_line).collect();
+                loose.edge_layers = mesh.edge_layers.iter().copied().filter(|(e, _)| is_line(e)).collect();
+                loose.compact();
+                part.append(&loose);
                 let flipped = part.transformed(&t);
                 let base = if copy { mesh.clone() } else { rest };
                 let mut joined = base.clone();
@@ -1210,7 +1257,7 @@ impl Model {
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
                 ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden, layer: inst.layer });
             }
-            Ok(faces.len() + instances.len())
+            Ok(faces.len() + lines.len() + instances.len())
         })
     }
 
@@ -1397,8 +1444,9 @@ impl Model {
     }
 
     /// Hide on a selection of the open context: `faces`, `edges` (vertex pairs) and `instances` (groups and components) are
-    /// hidden, as one undo step. Hidden things are not drawn, picked, snapped to, exported or counted by the solid tools; they
-    /// are saved. Returns how many things were hidden.
+    /// hidden, as one undo step. Hidden things are not drawn, picked, snapped to or exported; they are saved, and the Solid
+    /// Tools still count a hidden face or edge as part of the solid it is in, as SketchUp's do (the Stress Test works on what
+    /// is shown). Returns how many things were hidden.
     pub fn hide(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Result<usize, TopologyError> {
         self.set_hidden(faces, edges, instances, true)
     }
@@ -1512,7 +1560,7 @@ impl Model {
     }
 
     /// Switches layer `i` on or off, as one undo step: what is on a layer that is off is hidden the way Hide hides it (not
-    /// drawn, picked, snapped to, exported or counted by the solid tools; saved).
+    /// drawn, picked, snapped to or exported; saved; still part of a solid for the Solid Tools).
     pub fn set_layer_visible(&mut self, i: usize, visible: bool) -> Result<(), String> {
         if i >= self.scene.layers.len() {
             return Err("there is no such layer".into());
@@ -1654,7 +1702,8 @@ impl Model {
     }
 
     /// Edit > Unhide > All: everything hidden in the open context (its faces, edges, groups and components) is shown again, as
-    /// one undo step. What is hidden inside its groups stays hidden (open the group). Returns whether anything was hidden;
+    /// one undo step. As SketchUp's, it works in the context being edited: what is hidden inside a closed group stays hidden
+    /// (View > Hidden Geometry shows it faded; open the group and Unhide All there). Returns whether anything was hidden;
     /// nothing is recorded when nothing was.
     pub fn unhide_all(&mut self) -> bool {
         if !self.has_hidden() {
@@ -1677,21 +1726,12 @@ impl Model {
             || self.scene.ctx(&self.open).is_some_and(|c| c.instances.iter().any(|i| i.hidden))
     }
 
-    /// The hidden groups and components of the open context, placed in the model as one mesh (View > Hidden Geometry draws
-    /// them faded).
-    pub fn hidden_parts(&self) -> Mesh {
-        let w = self.scene.world(&self.open);
-        let mut out = Mesh::new();
-        for i in self.hidden_instances() {
-            let shown = Instance { hidden: false, ..self.instances()[i] };
-            self.scene.flatten_instance(&shown, &w, &mut out);
-        }
-        out
-    }
-
-    /// The hidden groups and components of the open context (their numbers), for showing them with View > Hidden Geometry.
-    pub fn hidden_instances(&self) -> Vec<usize> {
-        self.scene.ctx(&self.open).map(|c| (0..c.instances.len()).filter(|&i| c.instances[i].hidden).collect()).unwrap_or_default()
+    /// What is hidden outside the geometry being edited, placed in the model with nothing hidden in it, for View > Hidden
+    /// Geometry to draw faded: what is hidden inside each shown group or component of the open context (closed ones too), by
+    /// its number, and the rest (the hidden groups and components whole, and the levels around the open one), as
+    /// [`Scene::hidden_geometry`] has them.
+    pub fn hidden_parts(&mut self) -> (Vec<(usize, Mesh)>, Mesh) {
+        self.with_live_scene(|s, open| s.hidden_geometry(open))
     }
 
     /// Replaces the open context's geometry (Repair Solid), as one undo step.
@@ -3312,22 +3352,54 @@ mod tests {
         assert!(err.contains("hidden"), "{err}");
         assert!(m.outer_shell(&[ids[0], ids[1]]).is_err());
         assert_eq!(m.instances().len(), 2, "nothing changed");
-        assert_eq!(m.hidden_instances(), vec![ids[1]]);
+        let (inside, rest) = m.hidden_parts();
+        assert!(inside.is_empty() && rest.faces.len() == 6, "shown faded with Hidden Geometry, not as a group a click picks");
         // shown again, the tools take it
         assert!(m.unhide_all());
         assert!(m.solid_tool(ids[0], ids[1], SolidTool::Union).is_ok());
     }
 
     #[test]
-    fn hidden_faces_inside_a_group_are_left_out_and_break_the_solid() {
-        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0, 1.0, 1.0]), ([3.0, 0.0, 0.0], [1.0, 1.0, 1.0])]);
+    fn a_hidden_face_inside_a_group_is_still_part_of_its_solid_and_stays_hidden_through_the_solid_tools() {
+        // two 2 m cubes overlapping by 1 m along x, the first with its side at x = 0 hidden (and an upright edge of it), the
+        // second with its side at x = 3 on a layer that is off: hiding changes what is drawn, not what the solid is (as in
+        // SketchUp)
+        let (mut m, ids) = box_groups(&[([0.0; 3], [2.0, 2.0, 2.0]), ([1.0, 0.0, 0.0], [2.0, 2.0, 2.0])]);
         m.open(ids[0]).unwrap();
-        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
-        m.hide(&[top], &[], &[]).unwrap();
+        let side = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[0] < -0.9).unwrap();
+        let ring = m.mesh().face_vertices(side);
+        let at = |v: u32| m.mesh().positions[v as usize];
+        let upright = (0..ring.len()).map(|k| [ring[k], ring[(k + 1) % ring.len()]]).find(|&[a, b]| at(a)[2] != at(b)[2]).unwrap();
+        m.hide(&[side], &[upright], &[]).unwrap();
         m.close_all();
-        assert_eq!(m.flatten().faces.len(), 11, "five and six faces");
-        let err = m.solid_tool(ids[0], ids[1], SolidTool::Union).unwrap_err();
-        assert!(err.contains("not a solid"), "an open box is no solid: {err}");
+        let off = m.add_layer("Off").unwrap();
+        m.open(ids[1]).unwrap();
+        let side = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[0] > 0.9).unwrap();
+        m.assign_layer(&[side], &[], &[], off).unwrap();
+        m.close_all();
+        m.set_layer_visible(off, false).unwrap();
+        assert_eq!(m.flatten().faces.len(), 10, "five and five faces exported");
+        // the result: one closed 3 x 2 x 2 solid with what is hidden in it, still hidden the way it was
+        let check = |m: &Model, g: usize| {
+            let mut whole = Mesh::new();
+            m.scene.flatten_instance_whole(&m.instances()[g], &Xform::IDENTITY, &mut whole);
+            assert_solid(&whole, 12.0);
+            let on = |f: usize, x: f64| whole.faces[f].iter().all(|&v| (whole.positions[v as usize][0] - x).abs() < 1e-9);
+            let hidden: Vec<usize> = (0..whole.faces.len()).filter(|&f| whole.hide_flag(f)).collect();
+            assert!(hidden.len() == 1 && on(hidden[0], 0.0), "the side at x = 0 is still hidden");
+            let layered: Vec<usize> = (0..whole.faces.len()).filter(|&f| whole.layer_of(f) == off as u16).collect();
+            assert!(layered.len() == 1 && on(layered[0], 3.0), "the side at x = 3 is still on its layer");
+            let [a, b] = whole.hidden_edges[0];
+            assert!(whole.hidden_edges.len() == 1 && whole.positions[a as usize][0] == 0.0 && whole.positions[b as usize][0] == 0.0);
+            assert_eq!(m.flatten().faces.len(), 4, "neither side is drawn or exported");
+        };
+        let made = m.solid_tool(ids[0], ids[1], SolidTool::Union).unwrap();
+        assert_eq!(made.len(), 1);
+        check(&m, made[0]);
+        // Outer Shell too
+        assert!(m.undo());
+        let shell = m.outer_shell(&[ids[0], ids[1]]).unwrap();
+        check(&m, shell);
     }
 
     #[test]
@@ -3352,6 +3424,80 @@ mod tests {
         assert!(m.mesh().to_mesh().edge_hidden(a, b));
     }
 
+    /// The faces of `m` that are hidden, with what is hidden inside each group (the groups' own geometry, by instance).
+    fn hidden_counts(m: &Model) -> (usize, Vec<usize>) {
+        let doc = m.document();
+        let own = |c: &Context| (0..c.mesh.faces.len()).filter(|&f| c.mesh.hide_flag(f)).count();
+        (own(&doc.root), doc.root.instances.iter().map(|i| own(&doc.defs[i.def].ctx)).collect())
+    }
+
+    #[test]
+    fn unhide_all_shows_what_is_hidden_in_the_open_group_or_model_and_not_inside_closed_groups() {
+        // as SketchUp's Edit > Unhide > All: it works in the context being edited; what is hidden inside a group is shown again
+        // by opening the group and unhiding there
+        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0, 1.0, 1.0]), ([3.0, 0.0, 0.0], [1.0, 1.0, 1.0])]);
+        m.open(ids[0]).unwrap();
+        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        m.hide(&[top], &[], &[]).unwrap();
+        m.close_all();
+        // a hidden face at the top level, a group with a hidden face inside it, and a hidden group
+        let f = m.add_rectangle([0.0, 3.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.hide(&[f], &[], &[]).unwrap();
+        m.hide(&[], &[], &[ids[1]]).unwrap();
+        assert_eq!(hidden_counts(&m), (1, vec![1, 0]));
+        let steps = m.undo.len();
+        assert!(m.unhide_all());
+        assert_eq!(m.undo.len(), steps + 1, "one undo step");
+        assert_eq!(hidden_counts(&m), (0, vec![1, 0]), "the face inside the closed group stays hidden");
+        assert!(!m.instances()[ids[1]].hidden);
+        assert!(!m.has_hidden(), "nothing more to unhide here");
+        // opened, the group's own Unhide All shows it
+        m.open(ids[0]).unwrap();
+        assert!(m.has_hidden());
+        assert!(m.unhide_all());
+        m.close_all();
+        assert_eq!(hidden_counts(&m), (0, vec![0, 0]));
+        assert!(m.undo() && m.undo());
+        assert_eq!(hidden_counts(&m), (1, vec![1, 0]), "each was one step");
+        assert!(m.document().root.instances[ids[1]].hidden);
+    }
+
+    #[test]
+    fn hidden_geometry_shows_what_is_hidden_inside_a_closed_group_where_it_is() {
+        // a 2 x 1 x 1 box group moved to x = 10, its top hidden inside it
+        let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 1.0, 1.0])]);
+        m.open(ids[0]).unwrap();
+        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let (a, b) =
+            mesh.visible_edges().into_iter().find(|&(a, b)| mesh.positions[a as usize][2] != mesh.positions[b as usize][2]).unwrap();
+        m.hide(&[top], &[[a, b]], &[]).unwrap();
+        m.close_all();
+        let (inside, rest) = m.hidden_parts();
+        assert!(rest.positions.is_empty());
+        assert_eq!(inside.len(), 1);
+        let (g, shown) = &inside[0];
+        assert_eq!(*g, ids[0], "a click on it is a click on the group");
+        assert_eq!(shown.faces.len(), 1, "the hidden top");
+        assert!(shown.faces[0].iter().all(|&v| shown.positions[v as usize][2] == 1.0));
+        let (lo, hi) = shown.bounds().unwrap();
+        assert!(lo[0] >= 10.0 && hi[0] <= 12.0, "where the group is: {lo:?} {hi:?}");
+        assert_eq!(shown.face_triangles()[0].len(), 2, "drawn");
+        // the top's edges are drawn by the group's sides; the hidden upright edge is drawn here, faded
+        let drawn = shown.visible_edges();
+        assert_eq!(drawn.len(), 1);
+        let (p, q) = (shown.positions[drawn[0].0 as usize], shown.positions[drawn[0].1 as usize]);
+        assert!(p[2] != q[2], "the upright edge");
+        // a hidden group is shown whole, with what is hidden inside it
+        m.hide(&[], &[], &[ids[0]]).unwrap();
+        let (inside, rest) = m.hidden_parts();
+        assert!(inside.is_empty() && rest.faces.len() == 6);
+        // nothing hidden, nothing shown
+        let (mut m, _) = box_groups(&[([0.0; 3], [1.0, 1.0, 1.0])]);
+        let (inside, rest) = m.hidden_parts();
+        assert!(inside.is_empty() && rest.positions.is_empty());
+    }
+
     /// `mesh` is one valid, closed solid facing outward, of volume `v`.
     fn assert_solid(mesh: &Mesh, v: f64) {
         let report = crate::inspect::inspect(mesh, mesh.tolerance());
@@ -3374,20 +3520,20 @@ mod tests {
         let faces = box_at(&mut m, 0.0); // 2 x 1 x 1, volume 2
         let steps = m.undo.len();
         // across the plane x = 0: the box lands at x from -2 to 0
-        assert_eq!(m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap(), 6);
+        assert_eq!(m.mirror(&faces, &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap(), 6);
         assert_eq!(m.undo.len(), steps + 1, "one undo step");
         assert_eq!(m.mesh().face_count(), 6);
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]));
         assert_solid(&m.flatten(), 2.0);
         // across a slanted plane (x = y, any length of normal): 2 x 1 becomes 1 x 2
         let faces: Vec<usize> = (0..6).collect();
-        m.mirror(&faces, &[], [0.0; 3], [3.0, -3.0, 0.0], false).unwrap();
+        m.mirror(&faces, &[], &[], [0.0; 3], [3.0, -3.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&m), ([0.0, -2.0, 0.0], [1.0, 0.0, 1.0]));
         assert_solid(&m.flatten(), 2.0);
         // a mirror image of a mirror image is the original
         let faces: Vec<usize> = (0..6).collect();
-        m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
-        m.mirror(&(0..6).collect::<Vec<_>>(), &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&faces, &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&(0..6).collect::<Vec<_>>(), &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&m), ([0.0, -2.0, 0.0], [1.0, 0.0, 1.0]));
         assert!(m.undo() && m.undo() && m.undo());
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]), "undone to the first mirror");
@@ -3402,11 +3548,11 @@ mod tests {
         model.push_pull(0, 1.0).unwrap();
         assert_solid(&model.flatten(), 3.0);
         let n = model.mesh().face_count();
-        model.mirror(&(0..n).collect::<Vec<_>>(), &[], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], false).unwrap();
+        model.mirror(&(0..n).collect::<Vec<_>>(), &[], &[], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], false).unwrap();
         // across z = 0.5 it is still where it was (1 m thick), now mirrored in itself; across x = 3 it goes right of the origin
         assert_solid(&model.flatten(), 3.0);
         let n = model.mesh().face_count();
-        model.mirror(&(0..n).collect::<Vec<_>>(), &[], [3.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        model.mirror(&(0..n).collect::<Vec<_>>(), &[], &[], [3.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&model), ([4.0, 0.0, 0.0], [6.0, 2.0, 1.0]));
         assert_solid(&model.flatten(), 3.0);
         // the L's long arm was along y at x from 0 to 1, now at x from 5 to 6
@@ -3419,7 +3565,7 @@ mod tests {
         let mut m = Model::new();
         let faces = box_at(&mut m, 0.0);
         // across x = -1 the copy lands at x from -4 to -2, apart from the box
-        m.mirror(&faces, &[], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
+        m.mirror(&faces, &[], &[], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
         assert_eq!(m.mesh().face_count(), 12);
         assert_eq!(bounds_of(&m), ([-4.0, 0.0, 0.0], [2.0, 1.0, 1.0]));
         let flat = m.flatten();
@@ -3428,7 +3574,7 @@ mod tests {
         // across the box's own face the copy shares that whole face: kept beside it, both still closed solids
         let mut m = Model::new();
         let faces = box_at(&mut m, 0.0);
-        m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
+        m.mirror(&faces, &[], &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
         assert_eq!(m.mesh().face_count(), 12);
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [2.0, 1.0, 1.0]));
         assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
@@ -3439,12 +3585,12 @@ mod tests {
     fn mirroring_a_group_or_component_flips_its_transform_and_not_its_faces() {
         let (mut m, ids) = box_groups(&[([0.0; 3], [2.0, 1.0, 1.0])]);
         let g = ids[0];
-        m.mirror(&[], &[g], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&[], &[], &[g], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
         assert!(m.instances()[g].xf.det() < 0.0, "a flip");
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]));
         assert_solid(&m.flatten(), 2.0);
         // a group copy has a definition of its own, and is flipped on its own
-        m.mirror(&[], &[g], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
+        m.mirror(&[], &[], &[g], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
         assert_eq!((m.instances().len(), m.scene.defs.len()), (2, 2));
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [4.0, 1.0, 1.0]));
         assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
@@ -3452,7 +3598,7 @@ mod tests {
         let (mut m, _) = box_groups(&[([0.0; 3], [2.0, 1.0, 1.0])]);
         let c = m.make_group(&[], &[0], true).unwrap();
         let defs = m.scene.defs.len();
-        m.mirror(&[], &[c], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true).unwrap();
+        m.mirror(&[], &[], &[c], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true).unwrap();
         assert_eq!((m.instances().len(), m.scene.defs.len()), (2, defs));
         assert_eq!(bounds_of(&m), ([0.0, -1.0, 0.0], [2.0, 1.0, 1.0]));
         assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
@@ -3462,14 +3608,74 @@ mod tests {
     }
 
     #[test]
+    fn a_flipped_dynamic_component_keeps_its_flip_when_its_attributes_recompute() {
+        use crate::dynamic::Attribute;
+        let a = |n: &str, f: &str| Attribute { name: n.into(), formula: f.into(), label: None };
+        let (mut m, i, def) = cube_component();
+        let col = |m: &Model, i: usize, c: usize| {
+            let x = m.instances()[i].xf.0;
+            [x[0][c], x[1][c], x[2][c]].map(|v| (v * 1e9).round() / 1e9 + 0.0)
+        };
+        // flipped across x = 0: its red axis points the other way
+        m.mirror(&[], &[], &[i], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(col(&m, i, 0), [-1.0, 0.0, 0.0]);
+        // turned to RotZ = 90 and 2 m long: its red axis along green, still a mirror image
+        m.set_attributes(def, vec![a("RotZ", "90"), a("LenX", "2")]).unwrap();
+        assert!(m.instances()[i].xf.det() < 0.0, "still flipped");
+        assert_eq!(col(&m, i, 0), [0.0, 2.0, 0.0]);
+        assert_eq!(col(&m, i, 1), [1.0, 0.0, 0.0]);
+        assert_eq!(col(&m, i, 2), [0.0, 0.0, 1.0]);
+        // and its Copies come out flipped too, facing outward (LenX left alone: each stays 2 m long)
+        m.set_attributes(def, vec![a("RotZ", "90"), a("Copies", "1"), a("X", "=COPY*3")]).unwrap();
+        let mut mesh = Mesh::new();
+        m.scene.flatten_instance(&m.instances()[i], &Xform::IDENTITY, &mut mesh);
+        assert!((crate::inspect::signed_volume(&mesh) - 4.0).abs() < 1e-9, "two boxes of 2 m3 facing outward");
+        let mut copy = mesh.clone();
+        copy.faces.drain(..6);
+        assert!(crate::inspect::signed_volume(&copy) > 0.0);
+        // a component that is not flipped turns as before
+        let (mut m, i, def) = cube_component();
+        m.set_attributes(def, vec![a("RotZ", "90")]).unwrap();
+        assert!(m.instances()[i].xf.det() > 0.0);
+        assert_eq!(col(&m, i, 0), [0.0, 1.0, 0.0]);
+        assert_eq!(col(&m, i, 1), [-1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_component_standing_on_end_turns_to_rotz_once_however_often_it_recomputes() {
+        use crate::dynamic::Attribute;
+        let rotz = vec![Attribute { name: "RotZ".into(), formula: "90".into(), label: None }];
+        let col = |m: &Model, i: usize, c: usize| {
+            let x = m.instances()[i].xf.0;
+            [x[0][c], x[1][c], x[2][c]].map(|v| (v * 1e9).round() / 1e9 + 0.0)
+        };
+        // a quarter turn about green: its red axis points straight down, so it has no heading of its own; then the same
+        // flipped across y = 0. Green is turned instead, to where it lies when red points to RotZ.
+        let quarter = Xform([[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]]);
+        for (flip, green) in [(false, [-1.0, 0.0, 0.0]), (true, [1.0, 0.0, 0.0])] {
+            let (mut m, i, def) = cube_component();
+            m.transform_instances(&[i], &quarter).unwrap();
+            if flip {
+                m.mirror(&[], &[], &[i], [0.0; 3], [0.0, 1.0, 0.0], false).unwrap();
+            }
+            for _ in 0..4 {
+                m.set_attributes(def, rotz.clone()).unwrap();
+                let axes = [0, 1, 2].map(|c| col(&m, i, c));
+                assert_eq!(axes, [[0.0, 0.0, -1.0], green, [0.0, 1.0, 0.0]], "red still straight down, turned no further");
+                assert_eq!(m.instances()[i].xf.det() < 0.0, flip);
+            }
+        }
+    }
+
+    #[test]
     fn a_mirror_inside_an_open_group_works_in_model_directions() {
         let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 1.0, 1.0])]);
         m.open(ids[0]).unwrap();
         let all: Vec<usize> = (0..m.mesh().face_count()).collect();
         // the plane is given in the model: x = 11 is the group's middle
-        m.mirror(&all, &[], [11.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&all, &[], &[], [11.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&m), ([10.0, 0.0, 0.0], [12.0, 1.0, 1.0]));
-        m.mirror(&(0..6).collect::<Vec<_>>(), &[], [12.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&(0..6).collect::<Vec<_>>(), &[], &[], [12.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&m), ([12.0, 0.0, 0.0], [14.0, 1.0, 1.0]));
         m.close_all();
         assert_solid(&m.flatten(), 2.0);
@@ -3478,12 +3684,105 @@ mod tests {
     #[test]
     fn the_selection_centre_is_the_middle_of_its_box() {
         let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 4.0, 6.0])]);
-        assert_eq!(m.selection_centre(&[], &[ids[0]]), Some([11.0, 2.0, 3.0]));
-        assert_eq!(m.selection_centre(&[], &[]), None);
-        assert_eq!(m.selection_centre(&[], &[7]), None, "no such group");
+        assert_eq!(m.selection_centre(&[], &[], &[ids[0]]), Some([11.0, 2.0, 3.0]));
+        assert_eq!(m.selection_centre(&[], &[], &[]), None);
+        assert_eq!(m.selection_centre(&[], &[], &[7]), None, "no such group");
         let f = m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        assert_eq!(m.selection_centre(&[f], &[]), Some([1.0, 0.5, 0.0]));
-        assert_eq!(m.selection_centre(&[f], &[ids[0]]), Some([6.0, 2.0, 3.0]), "the box round both: x 0 to 12");
+        assert_eq!(m.selection_centre(&[f], &[], &[]), Some([1.0, 0.5, 0.0]));
+        assert_eq!(m.selection_centre(&[f], &[], &[ids[0]]), Some([6.0, 2.0, 3.0]), "the box round both: x 0 to 12");
+        // loose lines count with their ends
+        m.add_line([0.0, 10.0, 0.0], [4.0, 10.0, 2.0]).unwrap();
+        let line = m.mesh().lines[0];
+        assert_eq!(m.selection_centre(&[], &[line], &[]), Some([2.0, 10.0, 1.0]));
+    }
+
+    /// The loose lines of `m`, each as its two ends (lower first), sorted.
+    fn line_ends(m: &Model) -> Vec<[[f64; 3]; 2]> {
+        let mesh = m.mesh().to_mesh();
+        let mut out: Vec<[[f64; 3]; 2]> = mesh
+            .lines
+            .iter()
+            .map(|&[a, b]| {
+                let mut e = [a, b].map(|v| mesh.positions[v as usize].map(|c| c + 0.0));
+                e.sort_by(|p, q| p.partial_cmp(q).unwrap());
+                e
+            })
+            .collect();
+        out.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        out
+    }
+
+    #[test]
+    fn mirroring_loose_lines_flips_them_and_a_copy_keeps_the_originals() {
+        // an L of two lines from the origin, flipped across x = 0; with a face selected too, both go
+        let mut m = Model::new();
+        m.add_line([0.0; 3], [2.0, 0.0, 0.0]).unwrap();
+        m.add_line([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+        let f = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let lines = m.mesh().lines.clone();
+        let steps = m.undo.len();
+        assert_eq!(m.mirror(&[f], &lines, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap(), 3);
+        assert_eq!(m.undo.len(), steps + 1, "one undo step");
+        assert_eq!(line_ends(&m), vec![[[-2.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]);
+        assert_eq!(m.mesh().face_count(), 1);
+        assert_eq!(bounds_of(&m), ([-6.0, 0.0, 0.0], [0.0, 1.0, 0.0]), "the square at x from -6 to -5");
+        // a copy of the line along x, across x = 0, keeps it and adds its mirror image, joined at the origin
+        assert!(m.undo());
+        let mesh = m.mesh().to_mesh();
+        let along_x = *mesh.lines.iter().find(|l| l.iter().any(|&v| mesh.positions[v as usize][0] == 2.0)).unwrap();
+        m.mirror(&[], &[along_x], &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
+        assert_eq!(
+            line_ends(&m),
+            vec![[[-2.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]]
+        );
+        let mesh = m.mesh().to_mesh();
+        let at_origin = mesh.positions.iter().filter(|p| **p == [0.0; 3]).count();
+        assert_eq!(at_origin, 1, "the copy shares the corner it touches");
+        // a line lying in the plane is its own mirror image: a copy adds no second line on top of it (half a profile copied
+        // across its centre line)
+        let mut m = Model::new();
+        m.add_line([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+        m.add_line([0.0, 1.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        let lines = m.mesh().lines.clone();
+        m.mirror(&[], &lines, &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
+        assert_eq!(
+            line_ends(&m),
+            vec![[[-1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]]
+        );
+        let mesh = m.mesh().to_mesh();
+        assert_eq!(crate::inspect::repair(&mesh, mesh.tolerance()).1.removed_lines, 0, "nothing for Repair to take out");
+        // a hidden line keeps its Hide flag and its layer through the flip
+        let mut m = Model::new();
+        m.add_line([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).unwrap();
+        let l = m.add_layer("A").unwrap();
+        let line = m.mesh().lines[0];
+        m.assign_layer(&[], &[line], &[], l).unwrap();
+        m.hide(&[], &[line], &[]).unwrap();
+        m.mirror(&[], &[line], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let [a, b] = mesh.lines[0];
+        assert_eq!(mesh.positions[a as usize][0] + mesh.positions[b as usize][0], -3.0);
+        assert!(mesh.edge_hide_flag(a, b));
+        assert_eq!(mesh.edge_layer(a, b), l as u16);
+    }
+
+    #[test]
+    fn a_face_edge_mirrors_with_its_face_and_not_alone() {
+        // the square's edges picked with it go with it; picked without it, nothing moves and the square stays as it is
+        let mut m = Model::new();
+        let f = m.add_rectangle([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let edges: Vec<[u32; 2]> = m.mesh().to_mesh().edges().into_iter().map(|(a, b)| [a, b]).collect();
+        m.mirror(&[f], &edges, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [-1.0, 1.0, 0.0]));
+        assert_eq!(m.mesh().to_mesh().lines.len(), 0, "no loose line left behind");
+        let edges: Vec<[u32; 2]> = m.mesh().to_mesh().edges().into_iter().map(|(a, b)| [a, b]).collect();
+        let steps = m.undo.len();
+        assert!(m.mirror(&[], &edges, &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "nothing that can be flipped alone");
+        assert_eq!(m.undo.len(), steps);
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [-1.0, 1.0, 0.0]));
+        // an edge that is not there is refused
+        assert!(m.mirror(&[0], &[[0, 0]], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err());
+        assert_eq!(m.undo.len(), steps);
     }
 
     #[test]
@@ -3491,10 +3790,10 @@ mod tests {
         let mut m = Model::new();
         let faces = box_at(&mut m, 0.0);
         let steps = m.undo.len();
-        assert!(m.mirror(&faces, &[], [0.0; 3], [0.0; 3], false).is_err(), "no plane");
-        assert!(m.mirror(&[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "nothing selected");
-        assert!(m.mirror(&[99], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such face");
-        assert!(m.mirror(&[], &[3], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such group");
+        assert!(m.mirror(&faces, &[], &[], [0.0; 3], [0.0; 3], false).is_err(), "no plane");
+        assert!(m.mirror(&[], &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "nothing selected");
+        assert!(m.mirror(&[99], &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such face");
+        assert!(m.mirror(&[], &[], &[3], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such group");
         assert_eq!(m.undo.len(), steps);
         assert_eq!(bounds_of(&m), ([0.0; 3], [2.0, 1.0, 1.0]));
     }
@@ -3588,7 +3887,8 @@ mod tests {
         assert_eq!(m.flatten().faces.len(), 0);
         assert!(m.parts().0.iter().all(|(_, mesh)| mesh.faces.is_empty()), "not drawn or picked");
         assert!(m.document().without_hidden().root.instances.is_empty());
-        assert!(m.hidden_parts().faces.is_empty(), "and not shown faded either");
+        let (inside, rest) = m.hidden_parts();
+        assert!(inside.is_empty() && rest.faces.is_empty(), "and not shown faded either");
         m.set_layer_visible(l, true).unwrap();
         assert_eq!(m.flatten().faces.len(), 6);
         assert!(m.assign_layer(&[], &[], &[7], l).is_err() && m.assign_layer(&[], &[], &[i], 9).is_err());

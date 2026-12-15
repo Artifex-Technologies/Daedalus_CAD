@@ -98,8 +98,12 @@ pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
     if ext == "dskp" {
         return finite_mesh(skp::read(&std::fs::read(path)?)?.flatten());
     }
+    if ext == "dae" {
+        // its texture images are looked for beside it
+        return finite_mesh(dae::read(&std::fs::read(path)?, path.parent())?.mesh);
+    }
     #[cfg_attr(not(feature = "fbx"), allow(unused_mut))]
-    let mut importers: Vec<&dyn MeshImporter> = vec![&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &step::Step];
+    let mut importers: Vec<&dyn MeshImporter> = vec![&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &step::Step];
     #[cfg(feature = "fbx")]
     importers.push(&fbx::Fbx);
     let importer =
@@ -162,49 +166,69 @@ impl UpAxis {
 
 /// [`open_scene_units`] for a file whose ending says nothing of its up axis (see [`UpAxis::applies_to`]) drawn with `up` up.
 pub fn open_scene_units_up(path: &Path, up: UpAxis) -> Result<(daedalus_core::scene::Scene, Option<daedalus_core::units::Units>), IoError> {
-    let (scene, units) = open_any(path, up)?;
-    finite_read(&scene)?;
-    Ok((scene, units))
+    open_scene_read(path, up).map(|o| (o.scene, o.units))
 }
 
-fn open_any(path: &Path, up: UpAxis) -> Result<(daedalus_core::scene::Scene, Option<daedalus_core::units::Units>), IoError> {
-    if let Some("ddls" | "daedalus") = extension(path).as_deref() {
-        return native::read_scene_units(&std::fs::read(path)?);
-    }
-    if let Some("dxf") = extension(path).as_deref() {
-        let r = dxf::read(&std::fs::read(path)?)?;
-        return Ok((r.scene, r.units));
-    }
-    if UpAxis::applies_to(path) {
-        #[cfg(feature = "fbx")]
-        if extension(path).as_deref() == Some("fbx") && up == UpAxis::File {
-            let (mut mesh, basis) = fbx::read(&std::fs::read(path)?)?;
-            if let Some(b) = basis {
-                for p in &mut mesh.positions {
-                    *p = b.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
-                }
-            }
-            return Ok((daedalus_core::scene::Scene::from_mesh(mesh), None));
-        }
-        if matches!(up, UpAxis::Y) {
-            let mut mesh = import_mesh(path)?;
-            up.to_z_up(&mut mesh);
-            return Ok((daedalus_core::scene::Scene::from_mesh(mesh), None));
-        }
-    }
-    Ok((open_scene_only(path)?, None))
+/// A model [`open_scene_read`] opened, and what of its file is not in it.
+pub struct Opened {
+    pub scene: daedalus_core::scene::Scene,
+    /// The units the file says its lengths are shown in (see [`open_scene_units`]).
+    pub units: Option<daedalus_core::units::Units>,
+    /// What is in the file but not in the model, with how many (DAE, FBX and DXF files say); empty when all was read.
+    pub skipped: Vec<String>,
+    /// What was passed over or put right on the way.
+    pub notes: Vec<String>,
 }
 
-fn open_scene_only(path: &Path) -> Result<daedalus_core::scene::Scene, IoError> {
+impl Opened {
+    fn whole(scene: daedalus_core::scene::Scene, units: Option<daedalus_core::units::Units>) -> Opened {
+        Opened { scene, units, skipped: Vec::new(), notes: Vec::new() }
+    }
+}
+
+/// [`open_scene_units_up`], and what the file holds that Daedalus does not read, for the person to be told.
+pub fn open_scene_read(path: &Path, up: UpAxis) -> Result<Opened, IoError> {
+    let opened = open_any(path, up)?;
+    finite_read(&opened.scene)?;
+    Ok(opened)
+}
+
+fn open_any(path: &Path, up: UpAxis) -> Result<Opened, IoError> {
+    use daedalus_core::scene::Scene;
     match extension(path).as_deref() {
-        Some("ddls" | "daedalus") => return native::read_scene(&std::fs::read(path)?),
+        Some("ddls" | "daedalus") => {
+            let (scene, units) = native::read_scene_units(&std::fs::read(path)?)?;
+            return Ok(Opened::whole(scene, units));
+        }
         // a SketchUp model, as skp-convert describes it (skp.rs)
-        Some("dskp") => return skp::read(&std::fs::read(path)?),
-        Some("step" | "stp") => return step::read_scene(&std::fs::read(path)?),
-        Some("dxf") => return Ok(dxf::read(&std::fs::read(path)?)?.scene),
+        Some("dskp") => return Ok(Opened::whole(skp::read(&std::fs::read(path)?)?, None)),
+        Some("step" | "stp") => return Ok(Opened::whole(step::read_scene(&std::fs::read(path)?)?, None)),
+        Some("dxf") => {
+            let r = dxf::read(&std::fs::read(path)?)?;
+            return Ok(Opened { scene: r.scene, units: r.units, skipped: r.skipped, notes: r.notes });
+        }
+        Some("dae") => {
+            // its texture images are looked for beside it
+            let r = dae::read(&std::fs::read(path)?, path.parent())?;
+            return Ok(Opened { scene: Scene::from_mesh(r.mesh), units: None, skipped: r.skipped, notes: r.notes });
+        }
+        #[cfg(feature = "fbx")]
+        Some("fbx") => {
+            let r = fbx::read(&std::fs::read(path)?)?;
+            let mut mesh = r.mesh;
+            match (up, r.basis) {
+                (UpAxis::File, Some(b)) => mesh = fbx::turned(&mesh, &b),
+                _ => up.to_z_up(&mut mesh),
+            }
+            return Ok(Opened { scene: Scene::from_mesh(mesh), units: None, skipped: r.skipped, notes: r.notes });
+        }
         _ => {}
     }
-    Ok(daedalus_core::scene::Scene::from_mesh(import_mesh(path)?))
+    let mut mesh = import_mesh(path)?;
+    if UpAxis::applies_to(path) {
+        up.to_z_up(&mut mesh);
+    }
+    Ok(Opened::whole(Scene::from_mesh(mesh), None))
 }
 
 /// Saves a model: whole to a `.ddls` (or `.daedalus`) file; to STEP as an assembly, in millimetres; to DXF with groups and
