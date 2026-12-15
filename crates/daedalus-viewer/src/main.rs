@@ -379,7 +379,7 @@ impl State {
 
     /// What tells a saved document from a changed one: the document, the model's state and the Stress Test study kept with it.
     fn state_key(&self) -> (u64, u64, u64) {
-        let study = if self.readonly.is_none() { self.stress.as_ref().and_then(|s| s.saved_key()).unwrap_or(0) } else { 0 };
+        let study = if self.readonly.is_none() { self.stress.as_ref().map_or(0, |s| s.saved_key()) } else { 0 };
         (self.doc, self.model.state(), study)
     }
 
@@ -403,7 +403,7 @@ impl State {
     fn document_with_stress(&self) -> Scene {
         let mut scene = self.document();
         if self.readonly.is_none() {
-            scene.notes.stress = self.stress.as_ref().and_then(|s| s.to_text());
+            scene.notes.stress = self.stress.as_ref().map(|s| s.to_text());
         }
         scene
     }
@@ -859,11 +859,11 @@ impl State {
             let moving = self.tools.preview_instances();
             let (_, parts) = self.parts.as_ref().expect("built above");
             let (tris, edges) = (&mut self.tris, &mut self.edges);
-            let state = self.model.state();
+            let (state, open) = (self.model.state(), self.model.open_path());
             let mut stress = self.stress.as_mut();
             for (i, placed) in &parts.inside {
                 // the part under a stress test: painted with its supports and loads, or drawn as the result
-                if let Some((sm, st)) = stress.as_mut().filter(|s| s.instance == *i && moving.is_none()).and_then(|s| s.display(state)) {
+                if let Some((sm, st)) = stress.as_mut().filter(|s| s.is_part(open, *i) && moving.is_none()).and_then(|s| s.display(state)) {
                     let base = self.display.positions.len() as u32;
                     tris.extend(st.iter().map(|ts| ts.iter().map(|tri| tri.map(|v| v + base)).collect::<Vec<_>>()));
                     edges.extend(sm.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
@@ -1518,13 +1518,14 @@ impl State {
             self.message = Some("Stress Test: wait for the run to finish.".into());
             return;
         }
-        let same = self.stress.as_ref().is_some_and(|s| s.instance == i && s.state == state);
+        let open = self.model.open_path();
+        let same = self.stress.as_ref().is_some_and(|s| s.is_part(open, i) && s.state == state);
         if !same {
             match stressui::Stress::new(&self.model, i) {
                 Ok(mut s) => {
                     // a part read again after an edit keeps its settings (its face picks may not fit any more)
                     if let Some(old) = &self.stress {
-                        if old.instance == i {
+                        if old.is_part(open, i) {
                             s.keep_settings(old);
                         }
                     }
@@ -3238,7 +3239,7 @@ impl State {
             table_rows: self.bend_table.len(),
             table_note: self.bend_table_note.clone(),
             stress_open: self.stress_open,
-            stress: self.stress.as_ref().map(|s| s.view(self.model.state())),
+            stress: self.stress.as_ref().map(|s| s.view(&self.model)),
             converting: self.convert.as_ref().and_then(|(i, fixed, bends)| {
                 let def = self.model.instances().get(*i)?.def;
                 Some((self.model.definition(def)?.name.clone(), fixed.is_some(), bends.len()))

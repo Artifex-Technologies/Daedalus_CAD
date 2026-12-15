@@ -381,14 +381,6 @@ impl Model {
         self.document().parts(&self.open)
     }
 
-    /// The identities of the faces of instance `i` of the open context, in the order [`Model::parts`] has them (see
-    /// [`Scene::part_face_ids`]): a face can be found again after an edit by its identity.
-    pub fn part_face_ids(&self, i: usize) -> Vec<crate::FaceId> {
-        let doc = self.document();
-        let (inside, _) = doc.part_pieces(&self.open);
-        inside.iter().find(|(k, _)| *k == i).map(|(_, pieces)| Scene::part_face_ids(pieces)).unwrap_or_default()
-    }
-
     /// [`Model::parts`] piece by piece ([`Scene::part_pieces`] of the [`Model::document`]), handed to `f`, without copying
     /// the scene: while `f` runs, the open context's geometry stands in its definition as a save would write it.
     pub fn with_part_pieces<R>(&mut self, f: impl for<'s> FnOnce(Vec<(usize, Vec<Piece<'s>>)>, Vec<Piece<'s>>) -> R) -> R {

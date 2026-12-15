@@ -99,6 +99,11 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); a file
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag.
+- The Stress Test study in a `.ddls` (its `stress` lines) is the viewer's own text with its own version
+  (`daedalus-viewer/src/stressui/save.rs`): a change there leaves the `.ddls` version alone, and an older Daedalus opens the
+  model without a study it cannot read. Version 2 finds a part inside groups by its path of instance numbers and writes a
+  result's surface as shared corners, squares and each case's values at the corners (four significant digits); a study
+  version 1 holds (a part in the top level, no result) is still written as version 1.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
   AP214 reader and writer (writes flat faces).
 
