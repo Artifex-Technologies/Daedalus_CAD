@@ -24,16 +24,19 @@
 //! What STEP has no place for (notes, textures, Dynamic Component formulas, sheet-metal steps) is listed in
 //! [`Written::left_out`], for the caller to tell the person.
 //!
-//! Reading takes what this writer writes and flat-faced STEP from other programs: ADVANCED_FACE or FACE_SURFACE on a PLANE
-//! bounded by lines, polylines, circles or ellipses (curved edges in segments, as Daedalus draws circles), faceted B-reps,
+//! Reading takes what this writer writes and STEP from other programs: ADVANCED_FACE or FACE_SURFACE on a PLANE bounded by
+//! lines, polylines, circles, ellipses or B-splines (curved edges in segments, as Daedalus draws circles), faceted B-reps,
 //! assemblies with their placements (MAPPED_ITEM copies too), colours, units, wireframe curves as loose lines, and edges in
-//! the "Soft edges" layer or any layer made invisible as soft edges. Faces on cylinders, cones, spheres and tori are read as
-//! triangles with corners on the true surface (see `curved`), the edges between them soft so they shade smooth and the
-//! circles on their edges still circles of 24 segments; faces on B-spline surfaces are made from their outline only, and say
-//! so in [`Read::notes`]. Other surfaces are not read: [`read`] names them in [`Read::skipped`] and reads the rest, and
-//! [`read_scene`] refuses such a file, naming them, rather than open it with faces missing.
+//! the "Soft edges" layer or any layer made invisible as soft edges. Faces on curved surfaces (cylinders, cones, spheres and
+//! tori; surfaces of revolution and of linear extrusion; B-spline surfaces, rational ones too; and surfaces offset from any of
+//! these) are read as triangles with corners on the true surface (see `curved`), the edges between them soft so they shade
+//! smooth, the circles on their edges still circles of 24 segments. A face on a B-spline surface that cannot be made on it is
+//! made from its outline only, and says so in [`Read::notes`]. Other surfaces, and other curved faces that cannot be made,
+//! are not read: [`read`] names them in [`Read::skipped`] and reads the rest, and [`read_scene`] refuses such a file, naming
+//! them, rather than open it with faces missing.
 
 mod curved;
+mod nurbs;
 
 use crate::{IoError, MeshExporter, MeshImporter};
 use daedalus_core::scene::{Context, Definition, Instance, Scene, Xform};
@@ -1676,6 +1679,33 @@ fn text(p: &[P], i: usize) -> &str {
     }
 }
 
+/// A count (a degree, a multiplicity): a whole number not below 0.
+fn whole(p: Option<&P>) -> Option<usize> {
+    num(p).filter(|v| *v >= 0.0 && v.fract() == 0.0 && *v < 1e9).map(|v| v as usize)
+}
+
+fn wholes(p: &[P]) -> Option<Vec<usize>> {
+    p.iter().map(|x| whole(Some(x))).collect()
+}
+
+fn reals(p: &[P]) -> Option<Vec<f64>> {
+    p.iter().map(|x| num(Some(x))).collect()
+}
+
+/// A list of lists, as a B-spline surface's control points and weights are written.
+fn rows(p: &[P]) -> Option<Vec<&[P]>> {
+    p.iter().map(|r| if let P::List(r) = r { Some(r.as_slice()) } else { None }).collect()
+}
+
+/// The records a B-spline curve or surface is read from (see `Reader::spline`).
+struct Spline<'f> {
+    /// Its degree (two for a surface), control points and the flags after them.
+    own: &'f [P],
+    /// Its multiplicities and knots, or the form that implies them.
+    knots: Result<&'f [P], nurbs::Implied>,
+    weights: Option<&'f [P]>,
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Reading: products, shapes and colours
 
@@ -1691,13 +1721,16 @@ pub struct Read {
     pub notes: Vec<String>,
 }
 
+/// The surfaces faces are read on, for a message.
+const SURFACES_READ: &str = "planes, cylinders, cones, spheres, tori, surfaces of revolution and extrusion, B-spline and offset surfaces";
+
 /// Reads a STEP file whole, as Daedalus opens it: refuses one with anything it cannot read (a curved face, say), naming what,
 /// rather than open the model with parts of it missing. [`read`] takes what it can and lists the rest.
 pub fn read_scene(bytes: &[u8]) -> Result<Scene, IoError> {
     let r = read(bytes)?;
     if !r.skipped.is_empty() {
         return Err(IoError::Unsupported(format!(
-            "this STEP file has what Daedalus cannot read yet: {} (flat faces and cylinders, cones, spheres and tori so far)",
+            "this STEP file has what Daedalus cannot read yet: {} (faces on {SURFACES_READ} so far)",
             r.skipped.join(", ")
         )));
     }
@@ -1705,8 +1738,8 @@ pub fn read_scene(bytes: &[u8]) -> Result<Scene, IoError> {
 }
 
 /// Reads a STEP file: products as groups and components (the top one as the model itself), their faces, placements, colours
-/// and units. Faces on surfaces other than planes, cylinders, cones, spheres and tori, and what else is not read, are listed
-/// in [`Read::skipped`].
+/// and units. Faces on surfaces not read (and curved faces that could not be made), and what else is not read, are listed in
+/// [`Read::skipped`].
 pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     let r = read_any(bytes)?;
     crate::finite_read(&r.scene)?;
@@ -2480,17 +2513,25 @@ impl<'f> Reader<'f> {
                     Some(s) => match self.plane_normal(s, 0) {
                         Ok(n) => n,
                         Err(t) => {
-                            if let Some(surface) = self.surface(s, scale) {
-                                return self.curved_face(list(p, 1), &surface, same, flip, scale, b, colour);
-                            }
+                            let surface = self.surface(s, scale, 0);
+                            let why = match &surface {
+                                Some(surface) => match self.curved_face(list(p, 1), surface, same, flip, scale, b, colour) {
+                                    Ok(()) => return,
+                                    Err(why) => why,
+                                },
+                                None => "a surface that could not be read".to_string(),
+                            };
                             if t.contains("B_SPLINE") {
-                                // outline only: its corners as one face, the surface between them not followed
-                                self.note("faces on B-spline surfaces tessellated coarsely, from their outline only");
-                                // its loops already run round the face's own normal (same_sense included): only a
-                                // face used turned is turned
+                                // outline only: its corners as one face, the surface between them not followed; its loops
+                                // already run round the face's own normal (same_sense included), so only a face used
+                                // turned is turned
+                                self.note(&format!("faces on B-spline surfaces made from their outline only ({why})"));
                                 return self.add_face(list(p, 1), None, flip, scale, b, colour);
                             }
-                            return self.skip(format!("faces on {t}"));
+                            return match surface {
+                                Some(surface) => self.skip(format!("faces on {} that could not be made ({why})", surface.name())),
+                                None => self.skip(format!("faces on {t}{}", self.unread(s, scale, 0))),
+                            };
                         }
                     },
                     None => return self.skip("faces with no surface".into()),
@@ -2507,11 +2548,15 @@ impl<'f> Reader<'f> {
         }
     }
 
-    /// A cylinder, cone, sphere or torus, as its axes and sizes in metres.
-    fn surface(&self, s: u64, scale: Scale) -> Option<curved::Surface> {
+    /// A curved surface in metres: a cylinder, cone, sphere or torus; a curve turned round an axis or moved along a vector; a
+    /// B-spline surface (rational too); or one of these offset. None for a plane, or one that cannot be read.
+    fn surface(&self, s: u64, scale: Scale, depth: usize) -> Option<curved::Surface> {
         use curved::{Kind, Surface};
-        let (name, p) = self.f.simple(s)?;
-        let ax = self.axes(at(p, 1)?, scale);
+        let f = self.f;
+        if depth > 8 {
+            return None;
+        }
+        let Some((name, p)) = f.simple(s) else { return Surface::spline(self.spline_surface(s, scale)?) };
         let len = |i: usize| num(p.get(i)).map(|v| scale.metres(v)).filter(|v| *v > 0.0);
         let kind = match name {
             "CYLINDRICAL_SURFACE" => Kind::Cylinder { r: len(2)? },
@@ -2533,13 +2578,183 @@ impl<'f> Reader<'f> {
                 }
                 Kind::Torus { major, minor }
             }
-            _ => return None,
+            // (name, swept_curve, AXIS1_PLACEMENT(name, location, axis))
+            "SURFACE_OF_REVOLUTION" => {
+                let a = f.rec(at(p, 2)?, "AXIS1_PLACEMENT")?;
+                let o = self.point(at(a, 1)?)?.map(|v| scale.metres(v));
+                let z = at(a, 2).and_then(|d| self.direction(d)).unwrap_or(Z);
+                return Surface::revolution(o, z, self.curve(at(p, 1)?, scale, depth + 1)?);
+            }
+            // (name, swept_curve, extrusion_axis: a VECTOR)
+            "SURFACE_OF_LINEAR_EXTRUSION" => {
+                return Surface::extrusion(self.curve(at(p, 1)?, scale, depth + 1)?, self.vector(at(p, 2)?, scale)?)
+            }
+            // (name, basis_surface, distance, self_intersect)
+            "OFFSET_SURFACE" => return self.surface(at(p, 1)?, scale, depth + 1)?.offset(scale.metres(num(p.get(2))?)),
+            _ => return Surface::spline(self.spline_surface(s, scale)?),
         };
-        Some(Surface { o: ax.origin(), x: column(&ax, 0), y: column(&ax, 1), z: column(&ax, 2), kind })
+        let ax = self.axes(at(p, 1)?, scale);
+        Some(Surface::elementary(ax.origin(), column(&ax, 0), column(&ax, 1), column(&ax, 2), kind))
     }
 
-    /// A face on a curved surface as triangles on it, every edge between two of them soft so it shades smooth; when the face
-    /// cannot be made, it is named.
+    /// What a face's skip adds to the kind of surface it is on when that surface could not be read: on a kind that is read,
+    /// that this one could not be (with the curve it sweeps when that is the part not read); for a surface trimmed, what
+    /// trims it; nothing for a kind not read at all.
+    fn unread(&self, s: u64, scale: Scale, depth: usize) -> String {
+        let f = self.f;
+        let Some((name, p)) = f.simple(s) else { return String::new() };
+        let not_read = " that could not be read".to_string();
+        match name {
+            "SURFACE_OF_REVOLUTION" | "SURFACE_OF_LINEAR_EXTRUSION" => match at(p, 1) {
+                Some(c) if self.curve(c, scale, 1).is_none() => format!("{not_read} (a swept curve of type {})", f.type_name(c)),
+                _ => not_read,
+            },
+            // offset from a surface not read: what that one was not read for
+            "OFFSET_SURFACE" if depth < 8 => match at(p, 1) {
+                Some(basis) if self.surface(basis, scale, 1).is_none() => self.unread(basis, scale, depth + 1),
+                _ => not_read,
+            },
+            "CYLINDRICAL_SURFACE" | "CONICAL_SURFACE" | "SPHERICAL_SURFACE" | "TOROIDAL_SURFACE" => not_read,
+            "RECTANGULAR_TRIMMED_SURFACE" | "CURVE_BOUNDED_SURFACE" => format!(" in a {name}"),
+            _ => String::new(),
+        }
+    }
+
+    /// A curve a surface is swept along, in metres: a line, circle or ellipse, a polyline, a B-spline, a part of one of these
+    /// trimmed, or the curve in space of a curve on a surface.
+    fn curve(&self, c: u64, scale: Scale, depth: usize) -> Option<curved::Curve> {
+        use curved::Curve;
+        let f = self.f;
+        if depth > 8 {
+            return None;
+        }
+        let Some((name, p)) = f.simple(c) else { return Some(Curve::spline(self.spline_curve(c, scale)?)) };
+        let conic = |r1: f64, r2: f64| {
+            let ax = self.axes(at(p, 1)?, scale);
+            Curve::conic(ax.origin(), column(&ax, 0), column(&ax, 1), scale.metres(r1), scale.metres(r2))
+        };
+        match name {
+            // (name, pnt, dir: a VECTOR)
+            "LINE" => Curve::line(self.point(at(p, 1)?)?.map(|v| scale.metres(v)), self.vector(at(p, 2)?, scale)?),
+            "CIRCLE" => conic(num(p.get(2))?, num(p.get(2))?),
+            "ELLIPSE" => conic(num(p.get(2))?, num(p.get(3))?),
+            // a polyline is a B-spline of degree 1 with a knot at each corner, one apart
+            "POLYLINE" => {
+                let pts = self.points(list(p, 1), scale)?;
+                let n = pts.len();
+                let mults: Vec<usize> = (0..n).map(|i| if i == 0 || i + 1 == n { 2 } else { 1 }).collect();
+                let knots: Vec<f64> = (0..n).map(|i| i as f64).collect();
+                Some(Curve::spline(nurbs::Curve::new(nurbs::Knots::new(1, &mults, &knots, n)?, &pts, None)?))
+            }
+            // (name, basis_curve, trim_1, trim_2, sense_agreement, master_representation): a trim is a point on the curve, a
+            // parameter of it (an angle on a circle or ellipse), or both, the master saying which comes first
+            "TRIMMED_CURVE" => {
+                let basis = self.curve(at(p, 1)?, scale, depth + 1)?;
+                let angle = matches!(at(p, 1).and_then(|id| f.simple(id)), Some(("CIRCLE" | "ELLIPSE", _)));
+                let by_parameter = enumeration(p, 5) == Some("PARAMETER");
+                let trim = |t: &[P]| {
+                    let point = t.iter().find_map(|x| if let P::Ref(id) = x { self.point(*id) } else { None });
+                    let point = point.map(|q| basis.param_of(q.map(|v| scale.metres(v))));
+                    let value = t.iter().find_map(|x| match x {
+                        P::Typed(n, v) if n == "PARAMETER_VALUE" => num(Some(v)),
+                        _ => None,
+                    });
+                    let value = value.map(|v| if angle { v * scale.angle } else { v });
+                    if by_parameter {
+                        value.or(point)
+                    } else {
+                        point.or(value)
+                    }
+                };
+                let (a, z) = (trim(list(p, 2))?, trim(list(p, 3))?);
+                basis.trimmed(a, z, flag(p, 4).unwrap_or(true))
+            }
+            "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" => self.curve(at(p, 1)?, scale, depth + 1),
+            _ => Some(Curve::spline(self.spline_curve(c, scale)?)),
+        }
+    }
+
+    /// A VECTOR in metres: its direction times its length.
+    fn vector(&self, id: u64, scale: Scale) -> Option<V3> {
+        let p = self.f.rec(id, "VECTOR")?;
+        Some(times(self.direction(at(p, 1)?)?, scale.metres(num(p.get(2))?)))
+    }
+
+    /// The points a list names, in metres; None when one is not a point.
+    fn points(&self, p: &[P], scale: Scale) -> Option<Vec<V3>> {
+        p.iter().map(|x| if let P::Ref(id) = x { self.point(*id).map(|q| q.map(|v| scale.metres(v))) } else { None }).collect()
+    }
+
+    /// What a B-spline curve or surface is read from: its own record (`what`: CURVE or SURFACE) or, of a complex entity, its
+    /// B_SPLINE_ part; its knots, or the form that implies them (Bezier, uniform, quasi-uniform); and its weights if it is
+    /// rational. `head` is how many parameters come before the knots in a simple *_WITH_KNOTS record, after its name.
+    fn spline(&self, id: u64, what: &str, head: usize) -> Option<Spline<'f>> {
+        use nurbs::Implied;
+        let f = self.f;
+        let forms = [("BEZIER_", Implied::Bezier), ("UNIFORM_", Implied::Uniform), ("QUASI_UNIFORM_", Implied::QuasiUniform)];
+        match f.simple(id) {
+            Some((name, p)) => {
+                let own = p.get(1..)?;
+                let knots = if name == format!("B_SPLINE_{what}_WITH_KNOTS") {
+                    Ok(own.get(head..)?)
+                } else {
+                    Err(forms.iter().find(|(form, _)| name == format!("{form}{what}"))?.1)
+                };
+                Some(Spline { own, knots, weights: None })
+            }
+            None => {
+                let own = f.rec(id, &format!("B_SPLINE_{what}"))?;
+                let knots = match f.rec(id, &format!("B_SPLINE_{what}_WITH_KNOTS")) {
+                    Some(k) => Ok(k),
+                    None => Err(forms.iter().find(|(form, _)| f.rec(id, &format!("{form}{what}")).is_some())?.1),
+                };
+                let weights = f.rec(id, &format!("RATIONAL_B_SPLINE_{what}")).map(|w| list(w, 0));
+                Some(Spline { own, knots, weights })
+            }
+        }
+    }
+
+    /// A B-spline curve, its control points in metres; None when it is not one or its parts do not fit together.
+    fn spline_curve(&self, c: u64, scale: Scale) -> Option<nurbs::Curve> {
+        // (degree, control_points_list, curve_form, closed_curve, self_intersect), then (knot_multiplicities, knots, spec)
+        let s = self.spline(c, "CURVE", 5)?;
+        let degree = whole(s.own.first())?;
+        let pts = self.points(list(s.own, 1), scale)?;
+        let knots = match s.knots {
+            Ok(k) => nurbs::Knots::new(degree, &wholes(list(k, 0))?, &reals(list(k, 1))?, pts.len())?,
+            Err(form) => nurbs::Knots::implied(form, degree, pts.len())?,
+        };
+        let weights = match s.weights {
+            Some(w) => Some(reals(w)?),
+            None => None,
+        };
+        nurbs::Curve::new(knots, &pts, weights.as_deref())
+    }
+
+    /// A B-spline surface, likewise.
+    fn spline_surface(&self, s: u64, scale: Scale) -> Option<nurbs::Surface> {
+        // (u_degree, v_degree, control_points_list, surface_form, u_closed, v_closed, self_intersect), then
+        // (u_multiplicities, v_multiplicities, u_knots, v_knots, spec)
+        let sp = self.spline(s, "SURFACE", 7)?;
+        let (du, dv) = (whole(sp.own.first())?, whole(sp.own.get(1))?);
+        let net: Vec<Vec<V3>> = rows(list(sp.own, 2))?.into_iter().map(|r| self.points(r, scale)).collect::<Option<_>>()?;
+        let (nu, nv) = (net.len(), net.first()?.len());
+        let (ku, kv) = match sp.knots {
+            Ok(k) => (
+                nurbs::Knots::new(du, &wholes(list(k, 0))?, &reals(list(k, 2))?, nu)?,
+                nurbs::Knots::new(dv, &wholes(list(k, 1))?, &reals(list(k, 3))?, nv)?,
+            ),
+            Err(form) => (nurbs::Knots::implied(form, du, nu)?, nurbs::Knots::implied(form, dv, nv)?),
+        };
+        let weights = match sp.weights {
+            Some(w) => Some(rows(w)?.into_iter().map(reals).collect::<Option<Vec<Vec<f64>>>>()?),
+            None => None,
+        };
+        nurbs::Surface::new(ku, kv, &net, weights.as_deref())
+    }
+
+    /// A face on a curved surface as triangles on it, every edge between two of them soft so it shades smooth. A face with a
+    /// bound that cannot be read is named here; the reason comes back when the surface cannot be filled between its bounds.
     #[allow(clippy::too_many_arguments)]
     fn curved_face(
         &mut self,
@@ -2550,16 +2765,21 @@ impl<'f> Reader<'f> {
         scale: Scale,
         b: &mut Builder,
         colour: Option<[u8; 3]>,
-    ) {
+    ) -> Result<(), String> {
         let f = self.f;
         let mut rings: Vec<Vec<u32>> = Vec::new();
+        // which of them is marked as the face's outer bound
+        let mut outer = None;
         let mut used = Vec::new();
         for bound in bounds.iter().filter_map(|x| if let P::Ref(id) = x { Some(*id) } else { None }) {
-            let Some((_, p)) = f.simple(bound) else { continue };
+            let Some((kind, p)) = f.simple(bound) else { continue };
             let Some(lp) = at(p, 1) else { continue };
             let mut ring = match self.ring(lp, scale, b, &mut used) {
                 Ok(r) => r,
-                Err(Some(what)) => return self.skip(format!("faces bounded by {what}")),
+                Err(Some(what)) => {
+                    self.skip(format!("faces bounded by {what}"));
+                    return Ok(());
+                }
                 Err(None) => continue,
             };
             if flag(p, 2) == Some(false) {
@@ -2571,19 +2791,16 @@ impl<'f> Reader<'f> {
                 ring.pop();
             }
             if ring.len() >= 3 {
+                if kind == "FACE_OUTER_BOUND" && outer.is_none() {
+                    outer = Some(rings.len());
+                }
                 rings.push(ring);
             }
         }
-        let name = match surface.kind {
-            curved::Kind::Cylinder { .. } => "cylinders",
-            curved::Kind::Cone { .. } => "cones",
-            curved::Kind::Sphere { .. } => "spheres",
-            curved::Kind::Torus { .. } => "tori",
-        };
-        let tris = match curved::tessellate(surface, &mut b.mesh, &rings, same) {
-            Ok(t) => t,
-            Err(why) => return self.skip(format!("faces on {name} that could not be made ({why})")),
-        };
+        let (tris, turned) = curved::tessellate(surface, &mut b.mesh, &rings, outer, same)?;
+        if turned {
+            self.note(&format!("faces on {} whose outer bound ran against the face (the face kept inside it)", surface.name()));
+        }
         // facing the face's own way: the surface's normal, turned when the face says so, and again when it is used turned
         let out = same != flip;
         let mut shared: HashMap<(u32, u32), usize> = HashMap::new();
@@ -2594,13 +2811,8 @@ impl<'f> Reader<'f> {
             }
         }
         for t in tris {
-            let pos = &b.mesh.positions;
-            let (p0, p1, p2) = (pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]);
-            let centre = times(plus(plus(p0, p1), p2), 1.0 / 3.0);
-            let want = if out { surface.normal(centre) } else { times(surface.normal(centre), -1.0) };
-            let ring = if dot(cross(sub(p1, p0), sub(p2, p0)), want) >= 0.0 { vec![t[0], t[1], t[2]] } else { vec![t[0], t[2], t[1]] };
             let face = b.mesh.faces.len();
-            b.mesh.add_face(ring);
+            b.mesh.add_face(if out { vec![t[0], t[1], t[2]] } else { vec![t[0], t[2], t[1]] });
             if let Some(c) = colour {
                 b.mesh.set_color(face, Some(Paint::from(c)));
             }
@@ -2616,6 +2828,7 @@ impl<'f> Reader<'f> {
                 }
             }
         }
+        Ok(())
     }
 
     /// The normal of a flat surface (a PLANE, maybe trimmed or offset), or the kind of surface it is if it is not flat.
@@ -2805,7 +3018,7 @@ impl<'f> Reader<'f> {
     }
 
     /// The vertices along an edge's curve between its ends, from `start` to `end` (`same`: the edge runs the curve's way):
-    /// none for a line, a polyline's corners, a circle or ellipse in segments.
+    /// none for a line, a polyline's corners, a circle, ellipse or B-spline in segments.
     #[allow(clippy::too_many_arguments)]
     fn curve_points(
         &mut self,
@@ -2843,7 +3056,8 @@ impl<'f> Reader<'f> {
             None => f.rec(c, "B_SPLINE_CURVE").map(|p| (num(p.first()), ids(p, 1).collect())),
         };
         match f.simple(c) {
-            Some(("LINE", _)) => return Ok(Vec::new()),
+            // a line has no corners between its ends, and a pole's edge (where a surface closes to a point) no length
+            Some(("LINE" | "DEGENERATE_PCURVE" | "EVALUATED_DEGENERATE_PCURVE", _)) => return Ok(Vec::new()),
             Some(("POLYLINE", p)) => {
                 let corners: Vec<u64> = ids(p, 1).collect();
                 return self.polyline(&corners, same, ps, pe, closed, scale, b);
@@ -2863,6 +3077,11 @@ impl<'f> Reader<'f> {
             if degree == 1.0 {
                 return self.polyline(&corners, same, ps, pe, closed, scale, b);
             }
+        }
+        // one of a higher degree in segments that turn at most 1/24 of a turn each, as circles are drawn
+        if let Some(curve) = self.spline_curve(c, scale) {
+            let along = curved::Curve::spline(curve).edge_points(ps, pe, same, closed);
+            return Ok(along.into_iter().map(|p| b.mesh.add_vertex(p)).collect());
         }
         Err(Some(format!("{} edges", f.type_name(c))))
     }
@@ -3877,7 +4096,7 @@ END-ISO-10303-21;
 #2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));
 #3=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#4),#2);
 #4=SHELL_BASED_SURFACE_MODEL('',(#5));
-#5=OPEN_SHELL('',(#10,#20,#30,#40));
+#5=OPEN_SHELL('',(#10,#20,#30,#40,#42,#44));
 #10=ADVANCED_FACE('',(#11),#12,.T.);
 #11=FACE_OUTER_BOUND('',#13,.T.);
 #12=PLANE('',#14);
@@ -3890,6 +4109,11 @@ END-ISO-10303-21;
 #31=(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,1,((#50,#51),(#53,#52)),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.)))REPRESENTATION_ITEM('')SURFACE());
 #40=ADVANCED_FACE('',(#21),#41,.T.);
 #41=SURFACE_OF_REVOLUTION('',#13,#14);
+#42=ADVANCED_FACE('',(#21),#43,.T.);
+#43=OFFSET_SURFACE('',#41,1.,.F.);
+#44=ADVANCED_FACE('',(#21),#45,.T.);
+#45=RECTANGULAR_TRIMMED_SURFACE('',#46,0.,1.,0.,1.,.T.,.T.);
+#46=CYLINDRICAL_SURFACE('',#14,5.);
 #50=CARTESIAN_POINT('',(0.,0.,0.));
 #51=CARTESIAN_POINT('',(10.,0.,0.));
 #52=CARTESIAN_POINT('',(10.,10.,0.));
@@ -3897,16 +4121,20 @@ END-ISO-10303-21;
 {TAIL}"
         );
         let r = read(text.as_bytes()).unwrap();
-        assert_eq!(r.scene.root.mesh.faces.len(), 2, "the flat face is read, and the B-spline face by its outline");
-        assert_eq!(r.skipped, vec!["2 faces on SURFACE_OF_REVOLUTION".to_string()]);
-        assert_eq!(r.notes, vec!["1 face on B-spline surfaces tessellated coarsely, from their outline only".to_string()]);
+        // the flat face is read, and the B-spline face as two triangles on it; a surface of revolution of a loop is no
+        // surface, and named for what in it is not read, a surface offset from one as that one is; a trimmed cylinder is
+        // not read yet
+        assert_eq!(r.scene.root.mesh.faces.len(), 3);
+        let unread = "3 faces on SURFACE_OF_REVOLUTION that could not be read (a swept curve of type POLY_LOOP)";
+        assert_eq!(r.skipped, vec!["1 face on CYLINDRICAL_SURFACE in a RECTANGULAR_TRIMMED_SURFACE".to_string(), unread.to_string()]);
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
         let e = read_scene(text.as_bytes()).unwrap_err().to_string();
-        assert!(e.contains("2 faces on SURFACE_OF_REVOLUTION"), "{e}");
+        assert!(e.contains(unread), "{e}");
     }
 
     #[test]
-    fn a_b_spline_face_against_its_surface_faces_the_way_its_loop_runs() {
-        // the loop runs round +z; the surface's own normal is -z, so same_sense is .F.: the face faces +z
+    fn a_b_spline_face_faces_the_way_its_sense_on_the_surface_says() {
+        // the loop runs round +z; the surface's own normal is -z (S_u x S_v: +y x +x), so same_sense is .F.: the face faces +z
         let face = |same: &str, oriented: bool| {
             let shell = if oriented { "#5=OPEN_SHELL('',(#9));\n#9=ORIENTED_FACE('',*,#10,.F.);" } else { "#5=OPEN_SHELL('',(#10));" };
             let text = format!(
@@ -3918,7 +4146,7 @@ END-ISO-10303-21;
 #10=ADVANCED_FACE('',(#11),#31,{same});
 #11=FACE_OUTER_BOUND('',#13,.T.);
 #13=POLY_LOOP('',(#50,#51,#52,#53));
-#31=(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,1,((#50,#53),(#51,#52)),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.)))REPRESENTATION_ITEM('')SURFACE());
+#31=(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,1,((#50,#51),(#53,#52)),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.)))REPRESENTATION_ITEM('')SURFACE());
 #50=CARTESIAN_POINT('',(0.,0.,0.));
 #51=CARTESIAN_POINT('',(10.,0.,0.));
 #52=CARTESIAN_POINT('',(10.,10.,0.));
@@ -3926,12 +4154,14 @@ END-ISO-10303-21;
 {TAIL}"
             );
             let m = read(text.as_bytes()).unwrap().scene.root.mesh;
-            assert_eq!(m.faces.len(), 1);
-            area_normal(&m.positions, &m.faces[0])[2]
+            // a flat patch: two triangles on it
+            assert_eq!(m.faces.len(), 2);
+            m.faces.iter().map(|f| area_normal(&m.positions, f)[2]).sum::<f64>()
         };
-        assert!(face(".F.", false) > 0.0, "against its surface: the loop says which way");
-        assert!(face(".T.", false) > 0.0, "along its surface: the loop says the same");
+        assert!(face(".F.", false) > 0.0, "against its surface, as its loop runs: facing +z");
         assert!(face(".F.", true) < 0.0, "used turned: turned");
+        // a file whose loop and sense disagree: the sense wins, as on every curved surface
+        assert!(face(".T.", false) < 0.0, "along its surface: facing -z");
     }
 
     #[test]
@@ -4401,5 +4631,784 @@ END-ISO-10303-21;
         let m = &r.scene.root.mesh;
         let want = gon(5.0) * 10.0 * 1e-9;
         assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+    }
+
+    // ---- whole surfaces, holes across u = 0, and the surfaces of revolution, extrusion, B-splines and offsets ----
+
+    /// Whether the mesh is closed, and its Euler characteristic (2 for a solid with no tunnel through it).
+    fn shape(m: &Mesh) -> (bool, i64) {
+        let h = daedalus_core::HalfEdgeMesh::from_mesh(m).expect("one surface, its faces turned alike");
+        (h.is_closed(), h.euler_characteristic())
+    }
+
+    /// The volume in mm3 of the solid a profile (distance from the axis, height; in mm) makes turned round the axis in 24 flat
+    /// steps, as curved faces are drawn: for each of the profile's segments a frustum of 24-gons, h/3 (A1 + A2 + sqrt(A1 A2)).
+    fn turned(profile: &[(f64, f64)]) -> f64 {
+        profile.windows(2).map(|w| (w[1].1 - w[0].1) / 3.0 * gon(1.0) * (w[0].0 * w[0].0 + w[0].0 * w[1].0 + w[1].0 * w[1].0)).sum()
+    }
+
+    /// The profile of a sphere of radius `r` as Daedalus draws one: corners every 15 degrees of latitude, `from` to `to`.
+    fn meridian(r: f64, from: i32, to: i32) -> Vec<(f64, f64)> {
+        (from..=to).map(|k| (k as f64 * 15.0).to_radians()).map(|a| (r * a.cos(), r * a.sin())).collect()
+    }
+
+    /// A whole sphere of radius 5 mm round the origin, the face `face` on `surface`, its two poles #50 and #51.
+    fn sphere(face: &str, surface: &str, extra: &str) -> String {
+        let body = format!(
+            "{AXES}{face}
+#13={surface};
+#14=VERTEX_LOOP('',#30);
+#15=VERTEX_LOOP('',#31);
+#30=VERTEX_POINT('',#50);
+#31=VERTEX_POINT('',#51);
+#50=CARTESIAN_POINT('',(0.,0.,-5.));
+#51=CARTESIAN_POINT('',(0.,0.,5.));
+{extra}"
+        );
+        model("#10", &body)
+    }
+
+    /// A face bounded by a vertex at each pole, as some programs write a whole sphere.
+    const POLES: &str = "#10=ADVANCED_FACE('',(#11,#12),#13,.T.);\n#11=FACE_BOUND('',#14,.T.);\n#12=FACE_BOUND('',#15,.T.);";
+
+    fn assert_on_sphere(m: &Mesh, r: f64) {
+        for p in &m.positions {
+            assert!((length(*p) - r).abs() < 1e-12, "{p:?} is off the sphere");
+        }
+    }
+
+    #[test]
+    fn a_whole_sphere_bounded_by_its_poles_opens_closed() {
+        let r = read(sphere(POLES, "SPHERICAL_SURFACE('',#110,5.)", "").as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        assert_on_sphere(m, 0.005);
+        // drawn as Daedalus draws a sphere, 15 degrees between corners each way: 508.819 of the true 523.599 mm3
+        let want = turned(&meridian(5.0, -6, 6)) * 1e-9;
+        assert!((want * 1e9 - 508.8190451025207).abs() < 1e-9);
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+        let (lo, hi) = m.bounds().unwrap();
+        assert!(length(sub(hi, [0.005; 3])) < 1e-12 && length(sub(lo, [-0.005; 3])) < 1e-12, "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn a_whole_sphere_bounded_by_its_seam_opens_closed() {
+        // the seam: a half circle from pole to pole in the plane y = 0 (on axes whose y is +z), used up and back down, alone
+        // or, as some programs write it, with an edge of no length at each pole on a DEGENERATE_PCURVE or an
+        // EVALUATED_DEGENERATE_PCURVE (which also names the pole's point)
+        let seam = |pole: Option<&str>| {
+            let edges = if pole.is_some() { "#17,#19,#18,#20" } else { "#17,#18" };
+            let (north, south) = match pole {
+                Some("EVALUATED_DEGENERATE_PCURVE") => {
+                    ("EVALUATED_DEGENERATE_PCURVE('',#13,#47,#51)", "EVALUATED_DEGENERATE_PCURVE('',#13,#47,#50)")
+                }
+                _ => ("DEGENERATE_PCURVE('',#13,#47)", "DEGENERATE_PCURVE('',#13,#47)"),
+            };
+            let extra = format!(
+                "#16=EDGE_LOOP('',({edges}));
+#17=ORIENTED_EDGE('',*,*,#21,.T.);
+#18=ORIENTED_EDGE('',*,*,#21,.F.);
+#19=ORIENTED_EDGE('',*,*,#22,.T.);
+#20=ORIENTED_EDGE('',*,*,#23,.T.);
+#21=EDGE_CURVE('',#30,#31,#41,.T.);
+#22=EDGE_CURVE('',#31,#31,#45,.T.);
+#23=EDGE_CURVE('',#30,#30,#46,.T.);
+#41=SEAM_CURVE('',#42,(),.CURVE_3D.);
+#42=CIRCLE('',#120,5.);
+#45={north};
+#46={south};
+#47=DEFINITIONAL_REPRESENTATION('',(#57),#58);
+#57=LINE('',#59,#60);
+#58=(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('',''));
+#59=CARTESIAN_POINT('',(0.,1.5707963267948966));
+#60=VECTOR('',#61,1.);
+#61=DIRECTION('',(1.,0.));
+#120=AXIS2_PLACEMENT_3D('',#100,#121,#103);
+#121=DIRECTION('',(0.,-1.,0.));
+"
+            );
+            let face = "#10=ADVANCED_FACE('',(#11),#13,.T.);\n#11=FACE_OUTER_BOUND('',#16,.T.);";
+            read(sphere(face, "SPHERICAL_SURFACE('',#110,5.)", &extra).as_bytes()).unwrap()
+        };
+        for pole in [None, Some("DEGENERATE_PCURVE"), Some("EVALUATED_DEGENERATE_PCURVE")] {
+            let r = seam(pole);
+            assert!(r.skipped.is_empty() && r.notes.is_empty(), "{pole:?}: {:?} {:?}", r.skipped, r.notes);
+            let m = &r.scene.root.mesh;
+            assert_eq!(shape(m), (true, 2), "edges at the poles: {pole:?}");
+            assert_on_sphere(m, 0.005);
+            let want = turned(&meridian(5.0, -6, 6)) * 1e-9;
+            assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+        }
+    }
+
+    #[test]
+    fn a_hole_across_a_sphere_s_u_0_stays_one_hole() {
+        // a sphere bounded by its poles, less the cap beyond x = 4: a circle of radius 3 round the x axis, which crosses the
+        // line where the sphere's angle starts again; a flat disc closes it
+        let extra = "#16=FACE_BOUND('',#17,.T.);
+#17=EDGE_LOOP('',(#18));
+#18=ORIENTED_EDGE('',*,*,#24,.T.);
+#24=EDGE_CURVE('',#32,#32,#44,.T.);
+#32=VERTEX_POINT('',#52);
+#52=CARTESIAN_POINT('',(4.,0.,3.));
+#44=CIRCLE('',#122,3.);
+#122=AXIS2_PLACEMENT_3D('',#123,#124,#102);
+#123=CARTESIAN_POINT('',(4.,0.,0.));
+#124=DIRECTION('',(-1.,0.,0.));
+#125=AXIS2_PLACEMENT_3D('',#123,#126,#102);
+#126=DIRECTION('',(1.,0.,0.));
+#60=ADVANCED_FACE('',(#61),#62,.T.);
+#61=FACE_OUTER_BOUND('',#63,.T.);
+#62=PLANE('',#125);
+#63=EDGE_LOOP('',(#64));
+#64=ORIENTED_EDGE('',*,*,#24,.F.);
+";
+        let face = "#10=ADVANCED_FACE('',(#11,#12,#16),#13,.T.);\n#11=FACE_BOUND('',#14,.T.);\n#12=FACE_BOUND('',#15,.T.);";
+        let text = sphere(face, "SPHERICAL_SURFACE('',#110,5.)", extra).replace("OPEN_SHELL('',(#10))", "OPEN_SHELL('',(#10,#60))");
+        let r = read(text.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        // every corner on the sphere, or on the disc at x = 4; the far side, the poles and the sides as a whole sphere's
+        assert!(m.positions.iter().all(|p| (length(*p) - 0.005).abs() < 1e-12 || (p[0] - 0.004).abs() < 1e-12));
+        let (lo, hi) = m.bounds().unwrap();
+        assert!(length(sub(hi, [0.004, 0.005, 0.005])) < 1e-12 && length(sub(lo, [-0.005; 3])) < 1e-12, "{lo:?} {hi:?}");
+        // inscribed in the true solid (the sphere's 523.599 mm3 less the cap's pi h^2 (3r - h) / 3 = 14.661 mm3), holding
+        // nearly all of it
+        let truth = (4.0 / 3.0 * std::f64::consts::PI * 125.0 - std::f64::consts::PI * 14.0 / 3.0) * 1e-9;
+        assert!((truth * 1e9 - 508.93800988154646).abs() < 1e-9);
+        let v = volume(m);
+        assert!(v < truth && v > 0.97 * truth, "{v} of {truth}");
+    }
+
+    /// The note a face on `surface` whose outer bound ran against it leaves, if `against`.
+    fn ran_against(surface: &str, against: bool) -> Vec<String> {
+        let note = format!("1 face on {surface} whose outer bound ran against the face (the face kept inside it)");
+        if against {
+            vec![note]
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_face_lies_inside_the_loop_marked_as_its_outer_bound_whichever_way_the_loop_runs() {
+        // A loop on a sphere parts it in two, and its way round with the face's sense says which piece is the face. A face
+        // whose outer bound runs against its sense is still the piece inside that bound, as on a plane, and is noted.
+        // First the cap of the sphere of radius 5 beyond x = 4, in a circle of radius 3 that runs round -x, used either way;
+        // a disc facing the cap's way closes it
+        let cap = |sense: &str, edge: &str| {
+            let body = format!(
+                "{AXES}#10=ADVANCED_FACE('',(#11),#12,{sense});
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#12=SPHERICAL_SURFACE('',#110,5.);
+#13=EDGE_LOOP('',(#14));
+#14=ORIENTED_EDGE('',*,*,#20,{edge});
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#30=VERTEX_POINT('',#50);
+#40=CIRCLE('',#120,3.);
+#50=CARTESIAN_POINT('',(4.,0.,3.));
+#120=AXIS2_PLACEMENT_3D('',#121,#122,#102);
+#121=CARTESIAN_POINT('',(4.,0.,0.));
+#122=DIRECTION('',(-1.,0.,0.));
+#60=ADVANCED_FACE('',(#61),#62,{sense});
+#61=FACE_OUTER_BOUND('',#63,.T.);
+#62=PLANE('',#120);
+#63=EDGE_LOOP('',(#64));
+#64=ORIENTED_EDGE('',*,*,#20,{sense});
+"
+            );
+            read(model("#10,#60", &body).as_bytes()).unwrap()
+        };
+        // inscribed in the true cap, pi h^2 (3r - h) / 3 = 14.661 mm3, holding most of it (12.779 mm3: the cap is 1 mm deep,
+        // and its rim of triangles from the circle to the first points inside spans 15 to 20 degrees of the sphere); the
+        // rest of the sphere would hold 509 mm3
+        let out = volume(&cap(".T.", ".F.").scene.root.mesh);
+        let truth = std::f64::consts::PI * 14.0 / 3.0 * 1e-9;
+        assert!(out < truth && out > 0.85 * truth, "{out} of {truth}");
+        // the circle run round +x agrees with the sense .T. (the face on its left seen from outside), round -x with .F.
+        for (sense, edge) in [(".T.", ".F."), (".F.", ".T."), (".T.", ".T."), (".F.", ".F.")] {
+            let r = cap(sense, edge);
+            assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+            assert_eq!(r.notes, ran_against("spheres", sense == edge), "{sense} {edge}");
+            let m = &r.scene.root.mesh;
+            assert_eq!(shape(m), (true, 2), "{sense} {edge}");
+            let (lo, hi) = m.bounds().unwrap();
+            assert!(length(sub(lo, [0.004, -0.003, -0.003])) < 1e-12 && length(sub(hi, [0.005, 0.003, 0.003])) < 1e-12, "{lo:?} {hi:?}");
+            // facing out with the sense .T., in with .F.
+            let want = if sense == ".T." { out } else { -out };
+            assert!((volume(m) - want).abs() < out * 1e-9, "{sense} {edge}: {} {want}", volume(m));
+        }
+        // the eighth of the sphere between the axes, its loop along the equator, up to the pole and back down: through the
+        // pole it goes round the eighth, or round the axis once and closes through the other pole
+        let corner = |sense: &str, bound: &str| {
+            let body = format!(
+                "{AXES}#10=ADVANCED_FACE('',(#11),#12,{sense});
+#11=FACE_OUTER_BOUND('',#13,{bound});
+#12=SPHERICAL_SURFACE('',#110,5.);
+#13=EDGE_LOOP('',(#14,#15,#16));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#15=ORIENTED_EDGE('',*,*,#21,.T.);
+#16=ORIENTED_EDGE('',*,*,#22,.F.);
+#20=EDGE_CURVE('',#30,#31,#40,.T.);
+#21=EDGE_CURVE('',#31,#32,#41,.T.);
+#22=EDGE_CURVE('',#30,#32,#42,.T.);
+#30=VERTEX_POINT('',#50);
+#31=VERTEX_POINT('',#51);
+#32=VERTEX_POINT('',#52);
+#40=CIRCLE('',#110,5.);
+#41=CIRCLE('',#120,5.);
+#42=CIRCLE('',#122,5.);
+#50=CARTESIAN_POINT('',(5.,0.,0.));
+#51=CARTESIAN_POINT('',(0.,5.,0.));
+#52=CARTESIAN_POINT('',(0.,0.,5.));
+#120=AXIS2_PLACEMENT_3D('',#100,#103,#121);
+#121=DIRECTION('',(0.,1.,0.));
+#122=AXIS2_PLACEMENT_3D('',#100,#123,#103);
+#123=DIRECTION('',(0.,-1.,0.));
+"
+            );
+            read(model("#10", &body).as_bytes()).unwrap()
+        };
+        // a sphere's area over 8, 39.270 mm2, nearly all held by the triangles inscribed in it
+        let eighth = std::f64::consts::PI * 25.0 / 2.0 * 1e-6;
+        for (sense, bound) in [(".T.", ".T."), (".F.", ".F."), (".T.", ".F."), (".F.", ".T.")] {
+            let r = corner(sense, bound);
+            assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+            assert_eq!(r.notes, ran_against("spheres", sense != bound), "{sense} {bound}");
+            let m = &r.scene.root.mesh;
+            assert_on_sphere(m, 0.005);
+            let (lo, hi) = m.bounds().unwrap();
+            assert!(length(lo) < 1e-12 && length(sub(hi, [0.005; 3])) < 1e-12, "{sense} {bound}: {lo:?} {hi:?}");
+            let got = tri_area(m);
+            assert!(got < eighth && got > 0.97 * eighth, "{sense} {bound}: {got} of {eighth}");
+            let out = if sense == ".T." { 1.0 } else { -1.0 };
+            assert!(m.faces.iter().all(|f| {
+                let c = corners(m, f).iter().fold([0.0; 3], |a, p| plus(a, *p));
+                dot(area_normal(&m.positions, f), c) * out > 0.0
+            }));
+        }
+    }
+
+    #[test]
+    fn a_window_across_a_cylinder_s_u_0_stays_one_hole() {
+        // the wall bounded by its two circles alone, with a window from -15 to 15 degrees and z = 3 to 7: arcs along the
+        // circles at those heights, lines up the sides; the window a face of its own on the same cylinder
+        let (c, s) = (5.0 * 15f64.to_radians().cos(), 5.0 * 15f64.to_radians().sin());
+        let window = format!(
+            "#80=FACE_BOUND('',#81,.T.);
+#81=EDGE_LOOP('',(#82,#83,#84,#85));
+#82=ORIENTED_EDGE('',*,*,#142,.T.);
+#83=ORIENTED_EDGE('',*,*,#141,.F.);
+#84=ORIENTED_EDGE('',*,*,#140,.F.);
+#85=ORIENTED_EDGE('',*,*,#143,.T.);
+#86=ADVANCED_FACE('',(#87),#12,.T.);
+#87=FACE_OUTER_BOUND('',#88,.T.);
+#88=EDGE_LOOP('',(#89,#130,#131,#132));
+#89=ORIENTED_EDGE('',*,*,#140,.T.);
+#130=ORIENTED_EDGE('',*,*,#141,.T.);
+#131=ORIENTED_EDGE('',*,*,#142,.F.);
+#132=ORIENTED_EDGE('',*,*,#143,.F.);
+#140=EDGE_CURVE('',#150,#151,#160,.T.);
+#141=EDGE_CURVE('',#151,#152,#161,.T.);
+#142=EDGE_CURVE('',#153,#152,#162,.T.);
+#143=EDGE_CURVE('',#150,#153,#163,.T.);
+#150=VERTEX_POINT('',#170);
+#151=VERTEX_POINT('',#171);
+#152=VERTEX_POINT('',#172);
+#153=VERTEX_POINT('',#173);
+#160=CIRCLE('',#164,5.);
+#161=LINE('',#171,#167);
+#162=CIRCLE('',#166,5.);
+#163=LINE('',#170,#167);
+#164=AXIS2_PLACEMENT_3D('',#165,#102,#103);
+#165=CARTESIAN_POINT('',(0.,0.,3.));
+#166=AXIS2_PLACEMENT_3D('',#168,#102,#103);
+#167=VECTOR('',#102,4.);
+#168=CARTESIAN_POINT('',(0.,0.,7.));
+#170=CARTESIAN_POINT('',({c:?},{:?},3.));
+#171=CARTESIAN_POINT('',({c:?},{s:?},3.));
+#172=CARTESIAN_POINT('',({c:?},{s:?},7.));
+#173=CARTESIAN_POINT('',({c:?},{:?},7.));
+",
+            -s, -s
+        );
+        let text = cylinder("CYLINDRICAL_SURFACE('',#110,5.)", ".T.")
+            .replace("#10=ADVANCED_FACE('',(#11),#12,.T.);", &format!("{window}#10=ADVANCED_FACE('',(#11,#18,#80),#12,.T.);"))
+            .replace(
+                "#13=EDGE_LOOP('',(#14,#15,#16,#17));",
+                "#13=EDGE_LOOP('',(#14));\n#18=FACE_BOUND('',#19,.T.);\n#19=EDGE_LOOP('',(#16));",
+            )
+            .replace("#16=ORIENTED_EDGE('',*,*,#22,.F.);\n#17=ORIENTED_EDGE('',*,*,#21,.F.);", "#16=ORIENTED_EDGE('',*,*,#22,.F.);")
+            .replace("OPEN_SHELL('',(#10,#60,#70))", "OPEN_SHELL('',(#10,#86,#60,#70))");
+        let r = read(text.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        // the wall and the window together are the wall of the 24-gon prism
+        let want = gon(5.0) * 10.0 * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+    }
+
+    #[test]
+    fn a_band_round_a_sphere_opens_between_its_two_circles() {
+        // the sphere of radius 5 between latitudes 15 and 45 degrees, closed by a disc in each circle
+        let (lo, hi) = (15f64.to_radians(), 45f64.to_radians());
+        let (r1, z1, r2, z2) = (5.0 * lo.cos(), 5.0 * lo.sin(), 5.0 * hi.cos(), 5.0 * hi.sin());
+        let body = format!(
+            "{AXES}#10=ADVANCED_FACE('',(#11,#12),#13,.T.);
+#11=FACE_BOUND('',#14,.T.);
+#12=FACE_BOUND('',#15,.T.);
+#13=SPHERICAL_SURFACE('',#110,5.);
+#14=EDGE_LOOP('',(#16));
+#15=EDGE_LOOP('',(#17));
+#16=ORIENTED_EDGE('',*,*,#20,.T.);
+#17=ORIENTED_EDGE('',*,*,#21,.F.);
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#21=EDGE_CURVE('',#31,#31,#41,.T.);
+#30=VERTEX_POINT('',#50);
+#31=VERTEX_POINT('',#51);
+#40=CIRCLE('',#130,{r1:?});
+#41=CIRCLE('',#133,{r2:?});
+#50=CARTESIAN_POINT('',({r1:?},0.,{z1:?}));
+#51=CARTESIAN_POINT('',({r2:?},0.,{z2:?}));
+#130=AXIS2_PLACEMENT_3D('',#131,#102,#103);
+#131=CARTESIAN_POINT('',(0.,0.,{z1:?}));
+#132=AXIS2_PLACEMENT_3D('',#131,#104,#103);
+#133=AXIS2_PLACEMENT_3D('',#134,#102,#103);
+#134=CARTESIAN_POINT('',(0.,0.,{z2:?}));
+#60=ADVANCED_FACE('',(#61),#62,.T.);
+#61=FACE_OUTER_BOUND('',#63,.T.);
+#62=PLANE('',#132);
+#63=EDGE_LOOP('',(#64));
+#64=ORIENTED_EDGE('',*,*,#20,.F.);
+#70=ADVANCED_FACE('',(#71),#72,.T.);
+#71=FACE_OUTER_BOUND('',#73,.T.);
+#72=PLANE('',#133);
+#73=EDGE_LOOP('',(#74));
+#74=ORIENTED_EDGE('',*,*,#21,.T.);
+"
+        );
+        let r = read(model("#10,#60,#70", &body).as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        assert!(m.positions.iter().all(|p| (length(*p) - 0.005).abs() < 1e-12));
+        // a row of points at 30 degrees between the circles, as a sphere is drawn
+        assert!(m.positions.iter().any(|p| (p[2] - 0.0025).abs() < 1e-12));
+        let want = turned(&meridian(5.0, 1, 3)) * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+    }
+
+    #[test]
+    fn a_line_turned_round_an_axis_is_a_cylinder_or_a_cone() {
+        // the cylinder's seam line turned round the z axis: the same prism
+        let axis = "#120=AXIS1_PLACEMENT('',#100,#102);\n#40=CIRCLE";
+        let text = cylinder("SURFACE_OF_REVOLUTION('',#41,#120)", ".T.").replace("#40=CIRCLE", axis);
+        let r = read(text.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        let want = gon(5.0) * 10.0 * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+        // a line leaning out, from radius 5 at z = 0 to 10 at z = 10: the frustum of the cone test above
+        let leaning = "#120=AXIS1_PLACEMENT('',#100,#102);
+#121=LINE('',#50,#122);
+#122=VECTOR('',#123,1.);
+#123=DIRECTION('',(1.,0.,2.));
+#40=CIRCLE";
+        let text = cylinder("SURFACE_OF_REVOLUTION('',#121,#120)", ".T.")
+            .replace("#40=CIRCLE", leaning)
+            .replace("#42=CIRCLE('',#111,5.)", "#42=CIRCLE('',#111,10.)")
+            .replace("#51=CARTESIAN_POINT('',(5.,0.,10.))", "#51=CARTESIAN_POINT('',(10.,0.,10.))");
+        let r = read(text.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        let (a1, a2) = (gon(5.0), gon(10.0));
+        let want = 10.0 / 3.0 * (a1 + a2 + (a1 * a2).sqrt()) * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+    }
+
+    #[test]
+    fn a_half_circle_turned_round_its_diameter_is_a_whole_sphere() {
+        // the half circle in the plane y = 0 on the side x > 0, trimmed at its ends' points or at the angles -90 and 90
+        // degrees (in radians: the file names no angle unit)
+        let trims =
+            ["(#50),(#51),.T.,.CARTESIAN.", "(PARAMETER_VALUE(-1.5707963267948966)),(PARAMETER_VALUE(1.5707963267948966)),.T.,.PARAMETER."];
+        for trim in trims {
+            let extra = format!(
+                "#16=TRIMMED_CURVE('',#18,{trim});
+#17=AXIS1_PLACEMENT('',#100,#102);
+#18=CIRCLE('',#120,5.);
+#120=AXIS2_PLACEMENT_3D('',#100,#121,#103);
+#121=DIRECTION('',(0.,-1.,0.));
+"
+            );
+            let r = read(sphere(POLES, "SURFACE_OF_REVOLUTION('',#16,#17)", &extra).as_bytes()).unwrap();
+            assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+            let m = &r.scene.root.mesh;
+            assert_eq!(shape(m), (true, 2), "{trim}");
+            assert_on_sphere(m, 0.005);
+            let want = turned(&meridian(5.0, -6, 6)) * 1e-9;
+            assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+        }
+    }
+
+    #[test]
+    fn a_whole_torus_opens_closed_with_its_hole_through() {
+        // a face with no bounds on a torus (major radius 10, minor 3), and on a circle of radius 3 at x = 10 turned round
+        // the z axis
+        let circle = "#16=AXIS1_PLACEMENT('',#100,#102);
+#18=CIRCLE('',#120,3.);
+#120=AXIS2_PLACEMENT_3D('',#122,#121,#103);
+#121=DIRECTION('',(0.,-1.,0.));
+#122=CARTESIAN_POINT('',(10.,0.,0.));
+";
+        for surface in ["TOROIDAL_SURFACE('',#110,10.,3.)", "SURFACE_OF_REVOLUTION('',#18,#16)"] {
+            let body = format!("{AXES}#10=ADVANCED_FACE('',(),#13,.T.);\n#13={surface};\n{circle}");
+            let r = read(model("#10", &body).as_bytes()).unwrap();
+            assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+            let m = &r.scene.root.mesh;
+            assert_eq!(shape(m), (true, 0), "{surface}: a closed surface with one hole through it");
+            for p in &m.positions {
+                let d = (p[0].hypot(p[1]) - 0.01).powi(2) + p[2] * p[2];
+                assert!((d - 9e-6).abs() < 1e-14, "{p:?} is off the torus");
+            }
+            // the 24-gon of radius 3 turned in 24 steps: 2 R gon(1) gon(3) = 1736.311 mm3 (the true torus 1776.529 mm3)
+            let profile: Vec<(f64, f64)> =
+                (0..=24).map(|k| (k as f64 * 15.0).to_radians()).map(|a| (10.0 + 3.0 * a.cos(), 3.0 * a.sin())).collect();
+            let want = turned(&profile) * 1e-9;
+            assert!((want - 2.0 * 10.0 * gon(1.0) * gon(3.0) * 1e-9).abs() < want * 1e-12);
+            assert!((volume(m) - want).abs() < want * 1e-9, "{surface}: {} {want}", volume(m));
+        }
+    }
+
+    #[test]
+    fn a_whole_torus_bounded_by_its_seams_is_whole_whichever_way_they_run() {
+        // one loop (the torus of the test above): once round the axis on the outer equator, once round the tube at x > 0,
+        // and back along both; run the way u then v grow it agrees with the sense .T., the other way with .F.
+        let torus = |sense: &str, bound: &str| {
+            let body = format!(
+                "{AXES}#10=ADVANCED_FACE('',(#11),#12,{sense});
+#11=FACE_OUTER_BOUND('',#13,{bound});
+#12=TOROIDAL_SURFACE('',#110,10.,3.);
+#13=EDGE_LOOP('',(#14,#15,#16,#17));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#15=ORIENTED_EDGE('',*,*,#21,.T.);
+#16=ORIENTED_EDGE('',*,*,#20,.F.);
+#17=ORIENTED_EDGE('',*,*,#21,.F.);
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#21=EDGE_CURVE('',#30,#30,#41,.T.);
+#30=VERTEX_POINT('',#50);
+#40=CIRCLE('',#110,13.);
+#41=CIRCLE('',#120,3.);
+#50=CARTESIAN_POINT('',(13.,0.,0.));
+#120=AXIS2_PLACEMENT_3D('',#122,#121,#103);
+#121=DIRECTION('',(0.,-1.,0.));
+#122=CARTESIAN_POINT('',(10.,0.,0.));
+"
+            );
+            read(model("#10", &body).as_bytes()).unwrap()
+        };
+        let whole = 2.0 * 10.0 * gon(1.0) * gon(3.0) * 1e-9;
+        for (sense, bound) in [(".T.", ".T."), (".F.", ".F."), (".T.", ".F."), (".F.", ".T.")] {
+            let r = torus(sense, bound);
+            assert!(r.skipped.is_empty(), "{sense} {bound}: {:?}", r.skipped);
+            assert_eq!(r.notes, ran_against("tori", sense != bound), "{sense} {bound}");
+            let m = &r.scene.root.mesh;
+            assert_eq!(shape(m), (true, 0), "{sense} {bound}");
+            // facing out with the sense .T., in with .F.
+            let want = if sense == ".T." { whole } else { -whole };
+            assert!((volume(m) - want).abs() < whole * 1e-9, "{sense} {bound}: {} {want}", volume(m));
+        }
+    }
+
+    #[test]
+    fn a_circle_moved_along_a_vector_is_a_cylinder() {
+        // the bottom circle moved 10 mm up: the cylinder's prism
+        let r = read(cylinder("SURFACE_OF_LINEAR_EXTRUSION('',#40,#52)", ".T.").as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        let want = gon(5.0) * 10.0 * 1e-9;
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+    }
+
+    #[test]
+    fn a_surface_offset_from_a_sphere_is_the_bigger_sphere() {
+        // the hemisphere of radius 5 on a sphere of radius 3 offset 2 out: drawn as a sphere is, 254.410 mm3
+        let body = format!(
+            "{AXES}#10=ADVANCED_FACE('',(#11),#12,.T.);
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#12=OFFSET_SURFACE('',#15,2.,.F.);
+#15=SPHERICAL_SURFACE('',#110,3.);
+#13=EDGE_LOOP('',(#14));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#30=VERTEX_POINT('',#50);
+#40=CIRCLE('',#110,5.);
+#50=CARTESIAN_POINT('',(5.,0.,0.));
+#60=ADVANCED_FACE('',(#61),#62,.T.);
+#61=FACE_OUTER_BOUND('',#63,.T.);
+#62=PLANE('',#112);
+#63=EDGE_LOOP('',(#64));
+#64=ORIENTED_EDGE('',*,*,#20,.F.);
+"
+        );
+        let r = read(model("#10,#60", &body).as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        assert_on_sphere(m, 0.005);
+        let want = turned(&meridian(5.0, 0, 6)) * 1e-9;
+        assert!((want * 1e9 - 254.40952255126038).abs() < 1e-9);
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+    }
+
+    /// A prism from z = `low` up to a face on `top` (the text after `#12=`) through its four top corners #54 to #57, given as
+    /// (x, y, z); its bottom and sides flat FACEs.
+    fn prism_under(corners: [(f64, f64, f64); 4], low: f64, top: &str) -> String {
+        let mut body = String::new();
+        for (k, (x, y, z)) in corners.into_iter().enumerate() {
+            body += &format!("#{}=CARTESIAN_POINT('',({x:?},{y:?},{low:?}));\n", 50 + k);
+            body += &format!("#{}=CARTESIAN_POINT('',({x:?},{y:?},{z:?}));\n", 54 + k);
+        }
+        body += &format!("#10=ADVANCED_FACE('',(#11),#12,.T.);\n#11=FACE_OUTER_BOUND('',#13,.T.);\n#12={top};\n");
+        body += "#13=POLY_LOOP('',(#54,#55,#56,#57));\n#20=FACE('',(#21));\n#21=FACE_OUTER_BOUND('',#22,.T.);\n";
+        body += "#22=POLY_LOOP('',(#50,#53,#52,#51));\n";
+        for k in 0..4 {
+            let (f, a, b) = (30 + 3 * k, 50 + k, 50 + (k + 1) % 4);
+            body += &format!(
+                "#{f}=FACE('',(#{}));\n#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=POLY_LOOP('',(#{a},#{b},#{},#{}));\n",
+                f + 1,
+                f + 1,
+                f + 2,
+                f + 2,
+                b + 4,
+                a + 4
+            );
+        }
+        model("#10,#20,#30,#33,#36,#39", &body)
+    }
+
+    /// A B-spline surface of degree 1 each way on a net of two rows (the text of its points' ids).
+    fn bilinear(net: &str) -> String {
+        format!("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)")
+    }
+
+    /// A four-sided prism 5 mm high on the quadrilateral (0, 0), (10, 0), (8, 6), (2, 8): 56 mm2, 280 mm3.
+    const QUAD: [(f64, f64, f64); 4] = [(0.0, 0.0, 5.0), (10.0, 0.0, 5.0), (8.0, 6.0, 5.0), (2.0, 8.0, 5.0)];
+
+    #[test]
+    fn a_flat_b_spline_face_opens_flat_and_so_does_one_offset() {
+        // the top on a patch through its corners (with its knots, and as a Bezier patch, its knots implied), and on a patch
+        // 1 mm below them offset 1 mm along its normal (+z)
+        let below = format!(
+            "OFFSET_SURFACE('',#14,1.,.F.);\n#14={};\n#60=CARTESIAN_POINT('',(0.,0.,4.));\n#61=CARTESIAN_POINT('',(10.,0.,4.));
+#62=CARTESIAN_POINT('',(8.,6.,4.));\n#63=CARTESIAN_POINT('',(2.,8.,4.))",
+            bilinear("(#60,#63),(#61,#62)")
+        );
+        let bezier = "BEZIER_SURFACE('',1,1,((#54,#57),(#55,#56)),.UNSPECIFIED.,.F.,.F.,.F.)".to_string();
+        for top in [bilinear("(#54,#57),(#55,#56)"), bezier, below] {
+            let r = read(prism_under(QUAD, 0.0, &top).as_bytes()).unwrap();
+            assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+            let m = &r.scene.root.mesh;
+            assert_eq!(shape(m), (true, 2));
+            assert_eq!(m.faces.iter().filter(|f| f.len() == 3).count(), 2, "a flat top: two triangles");
+            assert!((volume(m) - 280e-9).abs() < 280e-9 * 1e-9, "{}", volume(m));
+        }
+    }
+
+    #[test]
+    fn a_saddle_opens_on_the_saddle_with_the_volume_its_triangles_hold() {
+        // z = x y / 10 over the square 10 mm a side, on a block down to z = -10: under the true saddle 1000 + 250 mm3
+        let corners = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 10.0), (0.0, 10.0, 0.0)];
+        let r = read(prism_under(corners, -10.0, &bilinear("(#54,#57),(#55,#56)")).as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(shape(m), (true, 2));
+        let top: Vec<&Vec<u32>> = m.faces.iter().filter(|f| f.len() == 3).collect();
+        assert!(top.len() > 8, "points inside, where the saddle bends: {} triangles", top.len());
+        // in metres z = k x y with k = 100; a flat triangle T under it differs from it by the integral of the plane through
+        // its corners less k x y: |T| / 12 * k * (the sum over its edges of dx dy), as for any quadratic
+        let k = 100.0;
+        let mut want = 1250e-9;
+        for t in top {
+            let p: Vec<V3> = t.iter().map(|&v| m.positions[v as usize]).collect();
+            assert!(p.iter().all(|q| (q[2] - k * q[0] * q[1]).abs() < 1e-15), "{p:?} is off the saddle");
+            let area = ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])).abs() / 2.0;
+            let edges: f64 = (0..3).map(|i| (p[(i + 1) % 3][0] - p[i][0]) * (p[(i + 1) % 3][1] - p[i][1])).sum();
+            want += area / 12.0 * k * edges;
+        }
+        assert!((volume(m) - want).abs() < want * 1e-9, "{} {want}", volume(m));
+    }
+
+    /// A quarter of a cylinder of radius 5 mm and height 10 mm (x, y > 0): its wall on a rational B-spline (a quarter circle
+    /// of degree 2, weights 1, 1/sqrt 2, 1, moved up), `bottom` and `top` its arcs' curves; its sides and ends flat FACEs.
+    fn quarter_cylinder(bottom: &str, top: &str) -> String {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let body = format!(
+            "{AXES}#10=ADVANCED_FACE('',(#11),#12,.T.);
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#12=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,((#60,#61),(#62,#63),(#64,#65)),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.),({w:?},{w:?}),(1.,1.)))REPRESENTATION_ITEM('')SURFACE());
+#13=EDGE_LOOP('',(#14,#15,#16,#17));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#15=ORIENTED_EDGE('',*,*,#21,.T.);
+#16=ORIENTED_EDGE('',*,*,#22,.F.);
+#17=ORIENTED_EDGE('',*,*,#23,.F.);
+#20=EDGE_CURVE('',#30,#31,#40,.T.);
+#21=EDGE_CURVE('',#31,#33,#41,.T.);
+#22=EDGE_CURVE('',#32,#33,#42,.T.);
+#23=EDGE_CURVE('',#30,#32,#43,.T.);
+#24=EDGE_CURVE('',#30,#34,#44,.T.);
+#25=EDGE_CURVE('',#34,#31,#45,.T.);
+#26=EDGE_CURVE('',#33,#35,#46,.T.);
+#27=EDGE_CURVE('',#35,#32,#47,.T.);
+#28=EDGE_CURVE('',#34,#35,#48,.T.);
+#30=VERTEX_POINT('',#60);
+#31=VERTEX_POINT('',#64);
+#32=VERTEX_POINT('',#61);
+#33=VERTEX_POINT('',#65);
+#34=VERTEX_POINT('',#100);
+#35=VERTEX_POINT('',#101);
+#40={bottom};
+#41=LINE('',#64,#52);
+#42={top};
+#43=LINE('',#60,#52);
+#44=LINE('',#60,#53);
+#45=LINE('',#100,#56);
+#46=LINE('',#65,#57);
+#47=LINE('',#101,#58);
+#48=LINE('',#100,#52);
+#52=VECTOR('',#102,10.);
+#53=VECTOR('',#105,5.);
+#56=VECTOR('',#106,5.);
+#57=VECTOR('',#107,5.);
+#58=VECTOR('',#103,5.);
+#105=DIRECTION('',(-1.,0.,0.));
+#106=DIRECTION('',(0.,1.,0.));
+#107=DIRECTION('',(0.,-1.,0.));
+#60=CARTESIAN_POINT('',(5.,0.,0.));
+#61=CARTESIAN_POINT('',(5.,0.,10.));
+#62=CARTESIAN_POINT('',(5.,5.,0.));
+#63=CARTESIAN_POINT('',(5.,5.,10.));
+#64=CARTESIAN_POINT('',(0.,5.,0.));
+#65=CARTESIAN_POINT('',(0.,5.,10.));
+#70=FACE('',(#71));
+#71=FACE_OUTER_BOUND('',#72,.T.);
+#72=EDGE_LOOP('',(#73,#74,#75,#76));
+#73=ORIENTED_EDGE('',*,*,#28,.T.);
+#74=ORIENTED_EDGE('',*,*,#26,.F.);
+#75=ORIENTED_EDGE('',*,*,#21,.F.);
+#76=ORIENTED_EDGE('',*,*,#25,.F.);
+#80=FACE('',(#81));
+#81=FACE_OUTER_BOUND('',#82,.T.);
+#82=EDGE_LOOP('',(#83,#84,#85,#86));
+#83=ORIENTED_EDGE('',*,*,#24,.F.);
+#84=ORIENTED_EDGE('',*,*,#23,.T.);
+#85=ORIENTED_EDGE('',*,*,#27,.F.);
+#86=ORIENTED_EDGE('',*,*,#28,.F.);
+#90=FACE('',(#91));
+#91=FACE_OUTER_BOUND('',#92,.T.);
+#92=EDGE_LOOP('',(#93,#94,#95));
+#93=ORIENTED_EDGE('',*,*,#20,.F.);
+#94=ORIENTED_EDGE('',*,*,#24,.T.);
+#95=ORIENTED_EDGE('',*,*,#25,.T.);
+#120=FACE('',(#121));
+#121=FACE_OUTER_BOUND('',#122,.T.);
+#122=EDGE_LOOP('',(#123,#124,#125));
+#123=ORIENTED_EDGE('',*,*,#22,.T.);
+#124=ORIENTED_EDGE('',*,*,#26,.T.);
+#125=ORIENTED_EDGE('',*,*,#27,.T.);
+"
+        );
+        model("#10,#70,#80,#90,#120", &body)
+    }
+
+    /// A rational B-spline of degree 2 through `points` (ids), with knots `mults` at `knots`, every second weight 1/sqrt 2.
+    fn conic_spline(points: &str, mults: &str, knots: &str, n: usize) -> String {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let weights: Vec<String> = (0..n).map(|i| if i % 2 == 1 { format!("{w:?}") } else { "1.".into() }).collect();
+        format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({points}),.CIRCULAR_ARC.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({mults}),({knots}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+            weights.join(",")
+        )
+    }
+
+    #[test]
+    fn a_rational_b_spline_wall_opens_as_the_prism_of_its_circle_segments() {
+        // its arcs as circles, and as the same quarter circles written as rational B-splines: in segments of 15 degrees
+        let arcs = [
+            ("CIRCLE('',#110,5.)".to_string(), "CIRCLE('',#111,5.)".to_string()),
+            (conic_spline("#60,#62,#64", "3,3", "0.,1.", 3), conic_spline("#61,#63,#65", "3,3", "0.,1.", 3)),
+        ];
+        for (bottom, top) in arcs {
+            let r = read(quarter_cylinder(&bottom, &top).as_bytes()).unwrap();
+            assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+            let m = &r.scene.root.mesh;
+            assert_eq!(shape(m), (true, 2), "{bottom}");
+            // six segments to each arc, every corner of the wall on the cylinder
+            assert_eq!(m.positions.len(), 2 * 7 + 2);
+            assert!(m.positions.iter().all(|p| (p[0].hypot(p[1]) - 0.005).abs() < 1e-12 || p[0].hypot(p[1]) == 0.0));
+            // a quarter of the 24-gon prism: 10 * 75 sin 15 degrees mm3
+            let want = gon(5.0) / 4.0 * 10.0 * 1e-9;
+            assert!((volume(m) - want).abs() < want * 1e-9, "{bottom}: {} {want}", volume(m));
+        }
+    }
+
+    #[test]
+    fn a_disc_bounded_by_a_rational_b_spline_circle_has_24_corners_on_it() {
+        // the circle of radius 5 as nine control points round a square, knots every quarter
+        let body = format!(
+            "{AXES}#10=ADVANCED_FACE('',(#11),#110,.T.);
+#11=FACE_OUTER_BOUND('',#13,.T.);
+#13=EDGE_LOOP('',(#14));
+#14=ORIENTED_EDGE('',*,*,#20,.T.);
+#20=EDGE_CURVE('',#30,#30,#40,.T.);
+#30=VERTEX_POINT('',#60);
+#40={};
+#60=CARTESIAN_POINT('',(5.,0.,0.));
+#61=CARTESIAN_POINT('',(5.,5.,0.));
+#62=CARTESIAN_POINT('',(0.,5.,0.));
+#63=CARTESIAN_POINT('',(-5.,5.,0.));
+#64=CARTESIAN_POINT('',(-5.,0.,0.));
+#65=CARTESIAN_POINT('',(-5.,-5.,0.));
+#66=CARTESIAN_POINT('',(0.,-5.,0.));
+#67=CARTESIAN_POINT('',(5.,-5.,0.));
+",
+            conic_spline("#60,#61,#62,#63,#64,#65,#66,#67,#60", "3,2,2,2,3", "0.,0.25,0.5,0.75,1.", 9)
+        )
+        .replace("ADVANCED_FACE('',(#11),#110,.T.)", "ADVANCED_FACE('',(#11),#12,.T.)")
+        .replace("#13=EDGE_LOOP", "#12=PLANE('',#110);\n#13=EDGE_LOOP");
+        let r = read(model("#10", &body).as_bytes()).unwrap();
+        assert!(r.skipped.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.skipped, r.notes);
+        let m = &r.scene.root.mesh;
+        assert_eq!(m.faces.len(), 1);
+        assert_eq!(m.faces[0].len(), 24);
+        assert!(corners(m, &m.faces[0]).iter().all(|p| (length(*p) - 0.005).abs() < 1e-12));
+        // the corners 15 degrees apart, as near as a regular 24-gon's area shows
+        let area = area_normal(&m.positions, &m.faces[0])[2] / 2.0;
+        assert!((area - gon(5.0) * 1e-6).abs() < gon(5.0) * 1e-6 * 1e-9, "{area}");
+    }
+
+    #[test]
+    fn a_b_spline_face_that_cannot_be_made_on_its_surface_is_made_from_its_outline() {
+        // the quad's top on a patch 1 mm below its corners, and on a net of three rows whose knots are for two
+        let below = format!(
+            "{};\n#60=CARTESIAN_POINT('',(0.,0.,4.));\n#61=CARTESIAN_POINT('',(10.,0.,4.));\n#62=CARTESIAN_POINT('',(8.,6.,4.));
+#63=CARTESIAN_POINT('',(2.,8.,4.))",
+            bilinear("(#60,#63),(#61,#62)")
+        );
+        let cases = [(below, "a corner off its surface"), (bilinear("(#54,#57),(#55,#56),(#55,#56)"), "a surface that could not be read")];
+        for (top, why) in cases {
+            let r = read(prism_under(QUAD, 0.0, &top).as_bytes()).unwrap();
+            assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+            assert_eq!(r.notes, vec![format!("1 face on B-spline surfaces made from their outline only ({why})")]);
+            let m = &r.scene.root.mesh;
+            assert_eq!(m.faces.len(), 6, "the top one face through its corners");
+            assert!((volume(m) - 280e-9).abs() < 280e-9 * 1e-9, "{}", volume(m));
+        }
     }
 }
