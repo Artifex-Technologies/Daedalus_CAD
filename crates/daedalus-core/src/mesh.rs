@@ -47,7 +47,7 @@ pub struct Mesh {
     /// Paint Bucket colours, one per face (None: the default material). May be shorter than `faces`: the rest are unpainted.
     pub colors: Vec<Option<Paint>>,
     /// Hide: the faces that are hidden, one flag per face. May be shorter than `faces`: the rest are shown. A hidden face is not
-    /// drawn, picked, exported or counted by the solid tools (see [`Mesh::without_hidden`]).
+    /// drawn, picked or exported (see [`Mesh::without_hidden`]); the Solid Tools still count it as part of a solid it closes.
     pub hidden: Vec<bool>,
     /// Hide: the edges (face edges and loose lines) that are hidden, as vertex pairs. Only edges that are still there count.
     pub hidden_edges: Vec<[u32; 2]>,
@@ -117,8 +117,8 @@ impl Mesh {
         self.colors[f] = c;
     }
 
-    /// Whether face `f` is not shown: hidden (Hide), or on a layer that is switched off. Not drawn, picked, snapped to,
-    /// exported or counted by the solid tools.
+    /// Whether face `f` is not shown: hidden (Hide), or on a layer that is switched off. Not drawn, picked, snapped to or
+    /// exported; the Solid Tools still count it as part of a solid it closes.
     pub fn is_hidden(&self, f: usize) -> bool {
         self.hide_flag(f) || self.face_off(f)
     }
@@ -240,6 +240,37 @@ impl Mesh {
         m.hidden_edges.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
         let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
         m.edge_layers.retain(|&([a, b], _)| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
+        m.compact();
+        m
+    }
+
+    /// Only what Hide hid here, as geometry to draw (View > Hidden Geometry shows it faded where [`Mesh::without_hidden`]
+    /// left it out): the hidden faces, and the hidden edges and loose lines as lines, with nothing hidden in it any more. An
+    /// edge of a hidden face that a shown face has too is left to that face (not drawn twice). What is on a layer that is off
+    /// stays out.
+    pub fn hidden_only(&self) -> Mesh {
+        if !self.has_hide_flags() {
+            return Mesh::new();
+        }
+        let mut m = Mesh { positions: self.positions.clone(), ..Mesh::default() };
+        for f in (0..self.faces.len()).filter(|&f| self.hide_flag(f) && !self.face_off(f)) {
+            m.faces.push(self.faces[f].clone());
+            let n = m.faces.len() - 1;
+            m.set_color(n, self.color_of(f));
+            m.set_holes(n, self.holes_of(f).to_vec());
+        }
+        let pair = |[a, b]: [u32; 2]| (a.min(b), a.max(b));
+        let there: std::collections::HashSet<(u32, u32)> = self.all_edges().into_iter().collect();
+        m.lines = self.hidden_edges.iter().copied().filter(|&e| there.contains(&pair(e)) && !self.edge_off(e[0], e[1])).collect();
+        // the edges drawn already: a shown face's, and the seams, which are never drawn
+        let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&e| pair(e)).collect();
+        let shown: std::collections::HashSet<(u32, u32)> = self
+            .face_edges()
+            .filter(|&(f, _, _)| !self.is_hidden(f))
+            .map(|(_, a, b)| pair([a, b]))
+            .chain(self.seams.iter().map(|&e| pair(e)))
+            .collect();
+        m.seams = m.edges().into_iter().filter(|e| shown.contains(e) && !lines.contains(e)).map(|(a, b)| [a, b]).collect();
         m.compact();
         m
     }
@@ -485,7 +516,7 @@ impl Mesh {
     }
 
     /// Like [`Mesh::append`], but a vertex of `other` within `tol` of one already here becomes that vertex, so the two
-    /// share their touching corners and edges.
+    /// share their touching corners and edges. A line of `other` that lands on an edge already here is not added again.
     pub fn append_welded(&mut self, other: &Mesh, tol: f64) {
         let key = |p: [f64; 3]| p.map(|c| (c / tol).round() as i64);
         let mut at: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
@@ -506,10 +537,24 @@ impl Mesh {
             .collect();
         let faces_before = self.faces.len();
         self.faces.extend(other.faces.iter().map(|f| f.iter().map(|&v| map[v as usize]).collect()));
-        self.lines.extend(other.lines.iter().map(|l| l.map(|v| map[v as usize])));
+        // a line welded onto an edge already here (a line, or a face's edge) or onto one point is left out, with its Hide
+        // flag and layer: the edge here keeps its own
+        let pair = |[a, b]: [u32; 2]| (a.min(b), a.max(b));
+        let mut there: std::collections::HashSet<(u32, u32)> =
+            if other.lines.is_empty() { Default::default() } else { self.all_edges().into_iter().collect() };
+        let mut dropped = std::collections::HashSet::new();
+        for l in &other.lines {
+            let l = l.map(|v| map[v as usize]);
+            if l[0] != l[1] && there.insert(pair(l)) {
+                self.lines.push(l);
+            } else {
+                dropped.insert(pair(l));
+            }
+        }
+        let kept = |l: &[u32; 2]| !dropped.contains(&pair(*l));
         self.seams.extend(other.seams.iter().map(|l| l.map(|v| map[v as usize])));
-        self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| map[v as usize])));
-        self.edge_layers.extend(other.edge_layers.iter().map(|&(l, n)| (l.map(|v| map[v as usize]), n)));
+        self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| map[v as usize])).filter(kept));
+        self.edge_layers.extend(other.edge_layers.iter().map(|&(l, n)| (l.map(|v| map[v as usize]), n)).filter(|(l, _)| kept(l)));
         for (i, &l) in other.face_layers.iter().enumerate() {
             self.set_layer(faces_before + i, l);
         }
@@ -822,6 +867,79 @@ mod tests {
         assert_eq!(m.triangles().len(), 2);
         assert_eq!(m.edges(), vec![(0, 1), (0, 3), (1, 2), (2, 3)]);
         assert_eq!(m.bounds(), Some(([0.0; 3], [1.0, 1.0, 0.0])));
+    }
+
+    #[test]
+    fn a_welded_line_that_lands_on_an_edge_already_there_is_not_added_twice() {
+        // a square with a loose line beside it, hidden and on layer 2
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 3.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2, 3]);
+        m.lines.push([3, 4]);
+        m.set_edge_hidden(3, 4, true);
+        m.set_edge_layer(3, 4, 2);
+        // lines landing on that line (the other way round), on the square's edge and on one point; and one that is new,
+        // shown and on layer 1
+        let mut other = Mesh::new();
+        for p in [[0.0, 3.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1e-9], [5.0, 5.0, 0.0]] {
+            other.add_vertex(p);
+        }
+        other.lines = vec![[0, 1], [2, 3], [3, 4], [3, 5], [1, 0]];
+        other.set_edge_layer(0, 1, 1);
+        other.set_edge_layer(3, 5, 1);
+        m.append_welded(&other, 1e-6);
+        assert_eq!(m.lines.len(), 2, "{:?}", m.lines);
+        assert_eq!(m.lines[1], [2, 5], "only the new line");
+        assert!(m.edge_hide_flag(3, 4) && m.edge_layer(3, 4) == 2, "the line there keeps its own Hide flag and layer");
+        assert_eq!(m.edge_layer(2, 5), 1);
+        assert!(!m.edge_hide_flag(2, 5));
+    }
+
+    #[test]
+    fn hidden_only_is_what_without_hidden_leaves_out_ready_to_draw() {
+        // three squares in a row and a loose line: the middle square hidden, the right one on a layer that is off, the line
+        // and the left square's far edge hidden
+        let mut m = Mesh::new();
+        for i in 0..4 {
+            m.add_vertex([i as f64, 0.0, 0.0]);
+            m.add_vertex([i as f64, 1.0, 0.0]);
+        }
+        for i in 0..3u32 {
+            m.add_face(vec![2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1]);
+        }
+        let far = m.add_vertex([0.0, 5.0, 0.0]);
+        m.lines.push([1, far]);
+        m.set_hidden(1, true);
+        m.set_layer(2, 1);
+        m.layers_off = vec![1];
+        m.set_edge_hidden(0, 1, true);
+        m.set_edge_hidden(1, far, true);
+        let h = m.hidden_only();
+        assert_eq!(h.faces.len(), 1, "the middle square; the one on a layer that is off stays out");
+        assert!(h.faces[0].iter().all(|&v| (1.0..=2.0).contains(&h.positions[v as usize][0])));
+        assert!(!h.has_hidden(), "nothing in it is hidden any more");
+        assert_eq!(h.face_triangles()[0].len(), 2);
+        // drawn: the hidden edge and line, and the middle square's outline where no shown face draws it (its top, its bottom,
+        // and its right side, beside the square that is off); not its left side, which the shown left square draws
+        let ends = |e: (u32, u32)| [h.positions[e.0 as usize], h.positions[e.1 as usize]];
+        let mut drawn: Vec<[[f64; 3]; 2]> = h.visible_edges().into_iter().map(ends).collect();
+        drawn.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            drawn,
+            vec![
+                [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                [[0.0, 1.0, 0.0], [0.0, 5.0, 0.0]],
+                [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                [[1.0, 1.0, 0.0], [2.0, 1.0, 0.0]],
+                [[2.0, 0.0, 0.0], [2.0, 1.0, 0.0]],
+            ]
+        );
+        // nothing hidden, nothing to draw
+        let mut plain = m.clone();
+        plain.show_all();
+        assert!(plain.hidden_only().faces.is_empty() && plain.hidden_only().positions.is_empty());
     }
 
     #[test]

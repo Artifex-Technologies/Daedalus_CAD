@@ -171,6 +171,10 @@ fn read_part(model: &Model, i: usize) -> Result<(String, Mesh, Part, Option<f64>
     mesh.face_ids = model.part_face_ids(i);
     let closed = HalfEdgeMesh::from_mesh(&mesh).map(|h| h.is_closed()).unwrap_or(false);
     if !closed || mesh.faces.is_empty() {
+        // the test works on what is drawn: a face hidden, or on a layer that is off, leaves a gap
+        if (0..def.ctx.mesh.faces.len()).any(|f| def.ctx.mesh.is_hidden(f)) {
+            return Err(format!("{} has hidden faces: unhide them (open it, then Edit > Unhide > All) to test it", def.name));
+        }
         return Err(format!(
             "{} is not a solid (it must be closed all round, every edge between two faces); Tools > Solid Inspector finds the gaps",
             def.name
@@ -847,6 +851,24 @@ mod tests {
         assert!((parse_force("20lb").unwrap() - 88.96444).abs() < 1e-4);
         assert_eq!(parse_force("ten"), None);
         assert_eq!(parse_force("5 parsecs"), None);
+    }
+
+    #[test]
+    fn a_part_with_a_hidden_face_is_named_as_such() {
+        // a 2 x 1 x 1 box group with its top hidden: the Stress Test works on what is shown, and says why it stops
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(0, 1.0).unwrap();
+        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        m.hide(&[top], &[], &[]).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        let err = read_part(&m, g).err().unwrap();
+        assert!(err.contains("hidden faces"), "{err}");
+        m.open(g).unwrap();
+        assert!(m.unhide_all());
+        m.close_all();
+        assert!(read_part(&m, g).is_ok());
     }
 
     #[test]

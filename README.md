@@ -50,20 +50,27 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 - Groups and components: select faces (a triple-click takes a whole object) and use Edit > Make Group, or Make Component
   (`G`). Double-click one to edit inside it (the rest fades); click outside it or press Esc to close it. Copies of a
   component change together; Edit > Make Unique separates one. Edit > Explode turns it back into loose geometry.
-- Hide: right-click a selection, Hide (or Edit > Hide). Hidden faces, edges, groups and components are not drawn, picked,
-  snapped to, exported (a `.ddls` keeps them) or counted by the Solid Tools. View > Hidden Geometry shows them faded and lets
-  you pick them (right-click, Unhide); Edit > Unhide > All shows everything hidden in what is open again.
+- Hide: select, then Shift+H, the toolbar's struck-through eye, right-click > Hide or Edit > Hide. Hidden faces, edges, groups
+  and components are not drawn, picked, snapped to or exported (a `.ddls` keeps them). As in SketchUp, the Solid Tools still
+  count a hidden face as part of its solid, and what they make keeps it hidden; a hidden group cannot be used by them. The
+  Stress Test works on what is shown, so unhide a part's hidden faces first. View > Hidden Geometry shows everything hidden
+  faded, inside closed groups too (a click there picks the group), and lets you pick what is hidden in what is open
+  (right-click, Unhide). Edit > Unhide > All shows everything hidden in what is open again, as one undo step; as in
+  SketchUp, what is hidden inside a closed group stays hidden until you open the group and unhide it there.
 - Layers (View > Layers): add, rename and delete layers (what is on a deleted one moves to Layer0, which cannot be renamed or
   deleted), switch each on or off, and pick the current layer, which new faces, lines, groups and components go on. Pick a
   row and "Move selection here" puts the selected faces, edges, groups and components on it. What is on a layer that is off is
-  hidden as Hide hides it (not drawn, picked, snapped to, exported or counted by the Solid Tools, and a `.ddls` keeps it) but
-  View > Hidden Geometry does not show it. Scenes (View > Scenes) save the camera, the layers that are on and the display style
-  under a name: click one to go to it, Update saves the present view over it, Rename and Delete. Every one of these is an
-  undo step.
-- Mirror: select faces, groups or components, then Edit > Mirror: Flip, or Copy, across the red, green or blue plane through
-  the middle of the selection, or across a face you click next (Ctrl on the click copies too). The faces' winding is turned
-  round with the flip, so a mirrored solid is still a closed solid facing outward; a group or component is flipped by its
-  transform, so its copies elsewhere do not change.
+  hidden as Hide hides it (not drawn, picked, snapped to or exported, still part of its solid for the Solid Tools, and a
+  `.ddls` keeps it) but View > Hidden Geometry does not show it. Scenes (View > Scenes) save the camera, the layers that are
+  on and the display style under a name: click one to go to it, Update saves the present view over it, Rename and Delete.
+  Every one of these is an undo step.
+- Mirror (SketchUp's Flip; the Mirror tool in the toolbar and the Tools menu, or Edit > Mirror): select faces, loose lines,
+  groups or components, then click any face to flip them across its plane (a face of what is being edited, of a closed group,
+  or outside the open group), or press the Right, Left or Up arrow key, or pick Edit > Mirror > Flip or Copy, for the red,
+  green or blue plane through the middle of the selection. Ctrl copies; with nothing selected the tool's first click selects.
+  The faces' winding is turned round with the flip, so a mirrored solid is still a closed solid facing outward; a group or
+  component is flipped by its transform, so its copies elsewhere do not change, and a flipped Dynamic Component stays flipped
+  when its attributes place it again (RotZ turns it, the mirror image kept).
 - Chamfer and Fillet (Tools menu and toolbar): click the edges of a closed solid (flat faces; Select picks edges too; a click
   on a picked edge lets it go), then type the distance across the faces, or the radius, and press Enter: one undo step. A
   chamfer is one flat cut; a fillet is a rounded strip of equal segments (the Measurements box takes `12s` for the
@@ -174,7 +181,8 @@ highest stress is at the foot of the upright, and the bend is drawn larger so it
 
 ## Coplanar faces
 As in SketchUp, neighbouring faces that lie in one plane are one face: pushing a face of a solid again leaves no seam, and
-Repair (Tools > Repair Solid) turns an imported mesh's triangle pairs back into the faces they were drawn as. Tools > Merge Coplanar Faces does
+Repair (Tools > Repair Solid) turns an imported mesh's triangle pairs back into the faces they were drawn as; a face that was
+hidden, painted or on a layer stays so. Tools > Merge Coplanar Faces does
 it by hand. A group whose outline would have a hole is left as it is until faces with holes are supported.
 
 ## Toolbar

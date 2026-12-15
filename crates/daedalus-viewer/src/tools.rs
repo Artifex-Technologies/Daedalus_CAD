@@ -31,6 +31,9 @@ pub enum Tool {
     Move,
     Rotate,
     Scale,
+    /// Mirror (SketchUp's Flip): click a face to flip the selection across its plane, or press an arrow key for the red,
+    /// green or blue plane through the selection's middle; Ctrl copies.
+    Mirror,
     Eraser,
     TapeMeasure,
     Protractor,
@@ -85,7 +88,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 54] = [
+    pub const ALL: [Tool; 55] = [
         Tool::Select,
         Tool::Line,
         Tool::Rectangle,
@@ -106,6 +109,7 @@ impl Tool {
         Tool::Move,
         Tool::Rotate,
         Tool::Scale,
+        Tool::Mirror,
         Tool::Eraser,
         Tool::TapeMeasure,
         Tool::Protractor,
@@ -164,6 +168,7 @@ impl Tool {
             Tool::Move => "Move",
             Tool::Rotate => "Rotate",
             Tool::Scale => "Scale",
+            Tool::Mirror => "Mirror",
             Tool::Eraser => "Eraser",
             Tool::TapeMeasure => "Tape Measure",
             Tool::Protractor => "Protractor",
@@ -221,6 +226,7 @@ impl Tool {
             Tool::Pan => Some("H"),
             Tool::Zoom => Some("Z"),
             Tool::Polygon
+            | Tool::Mirror
             | Tool::RotatedRectangle
             | Tool::Pie
             | Tool::Arc
@@ -815,6 +821,24 @@ impl Tools {
         self.instances = (0..model.instances().len())
             .filter(|&i| !model.layer_off(model.instances()[i].layer) && (show_hidden || !model.instances()[i].hidden))
             .collect();
+    }
+
+    /// Mirror on the selection across the face under the mouse (the Mirror tool's click, and Edit > Mirror > across a face):
+    /// the plane of the face `hit` is on, a face of the geometry being edited, of a group or component (as it is placed in
+    /// the model) or of what lies outside the open group; copied with `copy`. One undo step; the selection is let go, as
+    /// its faces are numbered anew. Returns the number of things flipped, or why nothing was.
+    pub fn mirror_across(&mut self, model: &mut Model, hit: Option<&Hit>, copy: bool) -> Result<usize, String> {
+        if !self.has_selection() {
+            return Err("Mirror: select what to flip first.".into());
+        }
+        let Some(h) = hit.filter(|h| h.face.is_some() || h.instance.is_some() || h.snap == Snap::OnFace) else {
+            return Err("Mirror: click a face to flip across; nothing was changed.".into());
+        };
+        let n = model
+            .mirror(&self.selected, &self.edges, &self.instances, h.point, h.plane.normal, copy)
+            .map_err(|e| format!("Not mirrored: {e}."))?;
+        self.model_changed();
+        Ok(n)
     }
 
     /// What Move, Rotate and Scale work on: the selection, else the face or group under the mouse.
@@ -1932,6 +1956,10 @@ impl Tools {
             (Tool::Rotate, _) => "Turn to the angle and click, or type degrees. It snaps every 15 degrees.",
             (Tool::Scale, Op::Idle) => "Pick a grip: a corner or edge point. It scales from the opposite corner.",
             (Tool::Scale, _) => "Move to scale and click, or type a factor (2 doubles it) or a length.",
+            (Tool::Mirror, _) if !self.has_selection() => "Click what to mirror (or select it first).",
+            (Tool::Mirror, _) => {
+                "Click a face to flip the selection across its plane, or press the Right, Left or Up arrow key for the red, green or blue plane through its middle. Ctrl copies."
+            }
             (Tool::TapeMeasure, Op::Idle) => "Pick a point to measure from.",
             (Tool::TapeMeasure, _) => "Pick the point to measure to, or type a length. Leaves a guide line and a guide point.",
             (Tool::Protractor, Op::Idle) => "Pick the protractor's center.",
@@ -2514,6 +2542,55 @@ mod tests {
         assert_eq!(Tool::from_key("S"), Some(Tool::Scale));
         assert_eq!(Tool::from_key("t"), Some(Tool::TapeMeasure));
         assert_eq!(Tool::from_key("x"), None);
+    }
+
+    #[test]
+    fn the_mirror_tool_flips_the_selection_across_a_face_of_a_group_as_it_is_placed() {
+        // a 2 x 1 x 1 box group made at x 5 and moved 1 m on (x 6 to 8), and a loose 1 m square at the origin
+        let mut m = Model::new();
+        let f = m.add_rectangle([5.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(f, 1.0).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        m.transform_instances(&[g], &Xform::translation([1.0, 0.0, 0.0])).unwrap();
+        let square = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        // the mouse on the group's near side, found as the viewer finds it: on the group as it is drawn, placed in the model
+        let (parts, _) = m.parts();
+        let placed = &parts.iter().find(|(i, _)| *i == g).unwrap().1;
+        let (origin, dir) = ([3.0, 0.5, 0.5], [1.0, 0.0, 0.0]);
+        let (face, d) = placed.pick_face(origin, dir).unwrap();
+        let point = [origin[0] + d, 0.5, 0.5];
+        let normal = HalfEdgeMesh::from_mesh(placed).unwrap().face_normal(face);
+        let on_group = Hit {
+            point,
+            plane: Plane::from_point_normal(point, normal).unwrap(),
+            face: None,
+            line: None,
+            instance: Some(g),
+            snap: Snap::OnFace,
+        };
+        // the geometry being edited, its bounds to a nanometre (the plane is found by a ray, exact only to rounding)
+        let edited = |m: &Model| {
+            let r = |p: [f64; 3]| p.map(|c| (c * 1e9).round() / 1e9 + 0.0);
+            m.mesh().to_mesh().bounds().map(|(lo, hi)| (r(lo), r(hi)))
+        };
+        let (mut t, _) = with(Tool::Mirror);
+        assert!(t.mirror_across(&mut m, Some(&on_group), false).is_err(), "nothing selected");
+        t.select(&m, Some(square), None, false, false, false);
+        // the ground is no face to flip across: nothing changes
+        let ground = at(0.5, 0.5).hit.unwrap();
+        assert!(t.mirror_across(&mut m, Some(&ground), false).is_err());
+        assert!(t.mirror_across(&mut m, None, false).is_err());
+        assert_eq!(edited(&m), Some(([0.0; 3], [1.0, 1.0, 0.0])));
+        // across the group's side at x = 6: the square lands at x 11 to 12
+        assert_eq!(t.mirror_across(&mut m, Some(&on_group), false), Ok(1));
+        assert_eq!(edited(&m), Some(([11.0, 0.0, 0.0], [12.0, 1.0, 0.0])));
+        assert!(!t.has_selection(), "let go: its faces are numbered anew");
+        // with Ctrl a copy: both stay
+        t.select(&m, Some(0), None, false, false, false);
+        t.mirror_across(&mut m, Some(&on_group), true).unwrap();
+        assert_eq!(m.mesh().face_count(), 2);
+        assert_eq!(edited(&m), Some(([0.0; 3], [12.0, 1.0, 0.0])));
     }
 
     /// A 2 x 2 x 2 box standing on the ground at the origin, and the cursor on its top face.
