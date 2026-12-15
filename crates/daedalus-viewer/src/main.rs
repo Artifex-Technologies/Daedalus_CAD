@@ -821,10 +821,24 @@ impl State {
         let name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Texture".into());
         let i = self.model.add_texture(daedalus_core::scene::Texture { name, path: path.display().to_string(), size: [1.0, 1.0] });
         self.sync_textures();
-        self.tools.paint_color =
-            Some(daedalus_core::Paint { rgb: self.texture_colors.get(i).copied().unwrap_or([200, 200, 200]), texture: Some(i as u16) });
+        self.tools.paint_color = Some(self.texture_paint(i));
         self.set_tool(Tool::PaintBucket);
         self.message = Some("Texture ready: click faces to paint them with it (View > Shaded with Textures shows it).".into());
+    }
+
+    /// Paint of texture `i`: its average colour (grey before the textures are read) with the texture over it.
+    fn texture_paint(&self, i: usize) -> daedalus_core::Paint {
+        daedalus_core::Paint { rgb: self.texture_colors.get(i).copied().unwrap_or([200, 200, 200]), texture: Some(i as u16) }
+    }
+
+    /// Entity Info on the one selected group or component: `paint` changes its paint (by its number).
+    fn paint_group(&mut self, paint: impl FnOnce(&mut Model, usize) -> Result<(), daedalus_core::TopologyError>) {
+        if let Some(i) = self.one_instance() {
+            if let Err(e) = paint(&mut self.model, i) {
+                self.message = Some(format!("Not changed: {e}."));
+            }
+            self.after_edit();
+        }
     }
 
     /// The model's textures onto the GPU, when they changed: each image resized to one layer (a missing file shows as a
@@ -1228,15 +1242,7 @@ impl State {
             });
             Some(ui::Info::Face { area: daedalus_core::units::format_area(area, units), holes: mesh.holes_of(f).len(), texture })
         } else if inst.len() == 1 && faces.is_empty() && edges.is_empty() {
-            let instance = self.model.instances().get(inst[0]);
-            let (def, xf) = (instance.map(|i| i.def), instance.map(|i| i.xf));
-            def.and_then(|d| self.model.definition(d)).zip(xf).map(|(d, xf)| ui::Info::Group {
-                name: d.name.clone(),
-                component: d.component,
-                glue: d.glue,
-                cut: d.cut,
-                solid: solid_info(&d.ctx, xf, units),
-            })
+            group_info(&self.model, inst[0], units)
         } else if self.tools.has_selection() {
             Some(ui::Info::Many(faces.len() + edges.len() + inst.len()))
         } else {
@@ -1889,11 +1895,9 @@ impl State {
         let near = (pos.0 - self.cursor.0).abs() < 5.0 && (pos.1 - self.cursor.1).abs() < 5.0;
         let count = if near && now.duration_since(at).as_millis() < 500 { n + 1 } else { 1 };
         self.clicks = (count, now, self.cursor);
-        // Paint Bucket with Alt: pick up the face's colour instead of painting
+        // Paint Bucket with Alt: pick up the paint that shows there (on a face, or inside a group) instead of painting
         if self.tools.tool == Tool::PaintBucket && self.modifiers.alt_key() {
-            if let Some(f) = c.hit.and_then(|h| h.face) {
-                self.tools.paint_color = self.display.color_of(f);
-            }
+            self.tools.pick_up_paint(&mut self.model, &c, self.show_hidden);
             return;
         }
         if self.tools.tool == Tool::PositionCamera {
@@ -2658,12 +2662,7 @@ impl State {
                 settings::save("style", f.key());
             }
             UiAction::PaintColor(c) => self.tools.paint_color = c.map(daedalus_core::Paint::from),
-            UiAction::PaintTexture(i) => {
-                self.tools.paint_color = Some(daedalus_core::Paint {
-                    rgb: self.texture_colors.get(i).copied().unwrap_or([200, 200, 200]),
-                    texture: Some(i as u16),
-                });
-            }
+            UiAction::PaintTexture(i) => self.tools.paint_color = Some(self.texture_paint(i)),
             UiAction::PickTexture => self.choose(Purpose::Texture, ""),
             UiAction::TextureSize(w, h) => {
                 let t = self.tools.selected.first().and_then(|&f| self.model.mesh().to_mesh().color_of(f)).and_then(|p| p.texture);
@@ -2799,6 +2798,12 @@ impl State {
                     }
                     self.after_edit();
                 }
+            }
+            UiAction::GroupColor(rgb) => self.paint_group(|m, i| m.set_instance_color(i, rgb)),
+            UiAction::GroupPaintOff => self.paint_group(|m, i| m.set_instance_paint(i, None)),
+            UiAction::GroupTexture(t) => {
+                let paint = self.texture_paint(t);
+                self.paint_group(|m, i| m.set_instance_paint(i, Some(paint)))
             }
             UiAction::MakeComponent => self.make_group(true),
             UiAction::EditGroup => {
@@ -3805,6 +3810,29 @@ fn edge_info(model: Option<&Model>, mesh: &Mesh, edges: &[[u32; 2]], units: daed
     }
 }
 
+/// What Entity Info shows about group or component `i` of the open context: its name, its component settings, its volume
+/// and surface area when it is a closed solid, and its paint.
+fn group_info(model: &Model, i: usize, units: daedalus_core::units::Units) -> Option<ui::Info> {
+    let instance = model.instances().get(i)?;
+    let d = model.definition(instance.def)?;
+    let paint = instance.paint.map(|p| {
+        let texture = p.texture.map(usize::from).filter(|&t| t < model.textures().len());
+        let name = match texture {
+            Some(t) => model.textures()[t].name.clone(),
+            None => format!("#{:02x}{:02x}{:02x}", p.rgb[0], p.rgb[1], p.rgb[2]),
+        };
+        ui::PaintInfo { rgb: p.rgb, texture, name }
+    });
+    Some(ui::Info::Group {
+        name: d.name.clone(),
+        component: d.component,
+        glue: d.glue,
+        cut: d.cut,
+        solid: solid_info(&d.ctx, instance.xf, units),
+        paint,
+    })
+}
+
 /// Volume and surface area of a group or component placed with `xf`, as Entity Info shows them: only when its own faces are
 /// a closed solid (None otherwise, and when it holds other groups too).
 fn solid_info(
@@ -4098,6 +4126,30 @@ mod tests {
         let side = daedalus_core::units::format(2.0 * (std::f64::consts::PI / 24.0).sin(), units);
         assert_eq!(edge_info(None, &circle, &[[0, 1]], units, 0), Some(ui::Info::Edge { length: side }));
         assert_eq!(edge_info(None, &circle, &[[0, 99]], units, 0), None, "an edge the import does not have shows nothing");
+    }
+
+    /// DAE-103: Entity Info on a group or component shows its paint: none, a colour (named by its hex code) or a texture
+    /// (named by the texture's name), as it changes.
+    #[test]
+    fn entity_info_on_a_group_shows_its_paint() {
+        let mut m = Model::new();
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let g = m.make_group(&[f], &[], true).unwrap();
+        let units = daedalus_core::units::Units::Metres;
+        let paint = |m: &Model| match group_info(m, g, units) {
+            Some(ui::Info::Group { paint, component: true, .. }) => paint,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(paint(&m), None);
+        m.set_instance_paint(g, Some(daedalus_core::Paint::from([255, 128, 0]))).unwrap();
+        assert_eq!(paint(&m), Some(ui::PaintInfo { rgb: [255, 128, 0], texture: None, name: "#ff8000".into() }));
+        let brick = daedalus_core::scene::Texture { name: "Brick".into(), path: "brick.png".into(), size: [1.0, 1.0] };
+        let t = m.add_texture(brick);
+        m.set_instance_paint(g, Some(daedalus_core::Paint { rgb: [150, 60, 40], texture: Some(t as u16) })).unwrap();
+        assert_eq!(paint(&m), Some(ui::PaintInfo { rgb: [150, 60, 40], texture: Some(t), name: "Brick".into() }));
+        m.set_instance_paint(g, None).unwrap();
+        assert_eq!(paint(&m), None, "taken off");
+        assert_eq!(group_info(&m, 9, units), None, "a group that is not there shows nothing");
     }
 }
 

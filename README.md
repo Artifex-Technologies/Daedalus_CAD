@@ -254,11 +254,13 @@ Paint Bucket paints colours or textures (any JPEG, PNG or BMP image, tiled acros
 View > Shaded with Textures shows them. As in SketchUp, it paints a group or component too: its faces and loose lines with
 no colour of their own show that paint (the nearest painted group's round them, when groups sit inside groups), while
 what has a colour keeps it; copies of one component can each be painted their own, Explode puts the paint on what showed
-it, and a file format that has no paint for a group writes it on those faces.
+it, and a file format that has no paint for a group writes it on those faces. Entity Info shows a selected group's or
+component's paint and changes it (a colour, or one of the model's textures) or takes it off, and Alt+click picks up the
+colour that shows under the mouse, inside a group or component too.
 
 ## SketchUp files
-SketchUp models (`.skp`) open with File > Open, groups and components kept, through the `skp-convert` helper (see the
-notices below). Here a house modelled in SketchUp, opened in Daedalus:
+SketchUp models (`.skp`) open with File > Open, groups and components kept (a painted one keeps its paint), through the
+`skp-convert` helper (see the notices below). Here a house modelled in SketchUp, opened in Daedalus:
 
 ![A two-part house modelled in SketchUp, opened in Daedalus with its walls, rooms and roof](docs/images/sketchup-import.png)
 

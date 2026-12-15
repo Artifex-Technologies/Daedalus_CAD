@@ -191,10 +191,15 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   component placed more than once in the part, `Scene::part_face_ids`), so a study saved before an edit finds its faces
   again; versions 1 and 2 wrote numbers, kept only on the shape they were picked on. A study is written in the oldest
   version that holds it (1: a part in the top level, no picks, no result; 2: no picks).
-- A group's or component's paint (`Instance::paint`: Paint Bucket on it, `Model::paint_all`) shows on the faces and loose
-  lines inside it with no colour of their own, the nearest painted instance round them winning and a Dynamic Component's
-  Material before its own paint (`scene::Around::inside`); `Piece::paint` carries it and `Mesh::paint_unpainted` puts it
-  on (the pieces, `Scene::flatten`, and in the viewer the open context's own faces, `Model::open_paint`). Copy, Make
+- A group's or component's paint (`Instance::paint`: Paint Bucket on it, `Model::paint_all`; Entity Info's colour
+  picker, `Model::set_instance_color`, a drag one step as a layer's colour is, `Model::color_step`; its Clear and texture,
+  `Model::set_instance_paint`, always a step of their own) shows on the faces and loose lines inside it with no colour of
+  their own, the nearest painted instance round them winning and a Dynamic Component's Material before its own paint
+  (`scene::Around::inside`); `Piece::paint` carries it and `Mesh::paint_unpainted` puts it on (the pieces,
+  `Scene::flatten`, and in the viewer the open context's own faces, `Model::open_paint`). Paint Bucket's Alt+click picks
+  up what shows (`tools::paint_shown`: on a closed group, the face of its pieces the mouse ray meets first, a hidden one
+  too while View > Hidden Geometry is on). `.dskp` has it as an optional material at the end of an `i` line
+  (`skp-convert` writes OpenSKP's `material_id` of the instance). Copy, Make
   Unique and undo keep it; Explode puts what showed (a Dynamic Component's Material first) on what showed it. A writer
   with no paint for a copy puts it on the faces: STEP a part for each definition, scale and paint, 3MF an object for each
   definition and paint; DXF writes it as the `INSERT`'s colour with what has none in a block BYBLOCK, and reads a block
