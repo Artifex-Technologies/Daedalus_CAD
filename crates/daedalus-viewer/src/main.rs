@@ -126,13 +126,20 @@ struct State {
     /// context's groups and components, then everything outside the open context (faded).
     display: Mesh,
     /// Faces of `display` below this are the geometry being edited; up to `faded_from`, faces of instances (`owners`
-    /// names whose, one per face); from `faded_from` on, outside the open context.
+    /// names whose, one per face); from `faded_from` on, outside the open context, drawn faded. With View > Hidden Geometry
+    /// the faces from `hidden_from` on are what is hidden inside the open context's groups (`hidden_owners` names whose, one
+    /// per face: a click there is on that group), then the rest that is hidden.
     active_faces: usize,
     /// Vertices of the display that belong to the geometry being edited (they come first, numbered as in the model).
     active_vertices: u32,
     owners: Vec<usize>,
     faded_from: usize,
     faded_vertex: u32,
+    hidden_from: usize,
+    hidden_owners: Vec<usize>,
+    /// What View > Hidden Geometry draws ([`Model::hidden_parts`]), as of the document and the model's parts revision it was
+    /// worked out for.
+    hidden_parts: Option<((u64, u64), HiddenParts)>,
     /// The instances and the outside, piece by piece with their triangles and edges, as of the document and the model's
     /// parts revision they were built for (rebuilt when either changes, from `piece_cache`: only the pieces an edit changed
     /// are split again).
@@ -310,6 +317,9 @@ impl State {
             owners: Vec::new(),
             faded_from: 0,
             faded_vertex: 0,
+            hidden_from: 0,
+            hidden_owners: Vec::new(),
+            hidden_parts: None,
             parts: None,
             piece_cache: pieces::PieceCache::default(),
             open_split: daedalus_core::split::SplitCache::default(),
@@ -415,6 +425,7 @@ impl State {
         self.model = model;
         // the old document's pieces are of no more use (keeping them would be harmless, only memory)
         self.parts = None;
+        self.hidden_parts = None;
         self.piece_cache = pieces::PieceCache::default();
         self.open_split = daedalus_core::split::SplitCache::default();
         self.split_key = None;
@@ -846,6 +857,7 @@ impl State {
             (self.open_split.tris().to_vec(), self.open_split.edges().to_vec())
         };
         self.owners.clear();
+        self.hidden_owners.clear();
         let mut highlight = if preview.is_some() { Vec::new() } else { self.tools.highlight() };
         if self.readonly.is_none() {
             // the groups and components, rebuilt when they may have changed: only the pieces an edit changed are split again
@@ -896,13 +908,16 @@ impl State {
             for p in &parts.outside {
                 pieces::append(&mut self.display, &mut self.tris, &mut self.edges, p, None);
             }
-            // View > Hidden Geometry: the hidden groups and components, faded (unhidden with Edit > Unhide > All)
+            // View > Hidden Geometry: what is hidden inside groups (closed ones too; moved with its group), then the hidden
+            // groups and components, faded (the open context's own hidden faces are drawn with it above)
+            self.hidden_from = self.display.faces.len();
             if self.show_hidden {
-                let hidden = self.model.hidden_parts();
-                let base = self.display.positions.len() as u32;
-                self.tris.extend(hidden.face_triangles().iter().map(|ts| ts.iter().map(|t| t.map(|v| v + base)).collect::<Vec<_>>()));
-                self.edges.extend(hidden.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
-                self.display.append(&hidden);
+                let key = (self.doc, self.model.parts_revision());
+                if self.hidden_parts.as_ref().is_none_or(|h| h.0 != key) {
+                    self.hidden_parts = Some((key, self.model.hidden_parts()));
+                }
+                let (_, hidden) = self.hidden_parts.as_ref().expect("worked out above");
+                self.hidden_owners = append_hidden(&mut self.display, &mut self.tris, &mut self.edges, hidden, moving.as_ref());
             }
         } else {
             self.faded_from = self.display.faces.len();
@@ -946,7 +961,7 @@ impl State {
         } else if f < self.faded_from {
             (None, self.owners.get(f - self.active_faces).copied())
         } else {
-            (None, None)
+            (None, f.checked_sub(self.hidden_from).and_then(|k| self.hidden_owners.get(k)).copied())
         }
     }
 
@@ -1828,15 +1843,25 @@ impl State {
             return;
         }
         self.message = None;
-        if let Some(copy) = self.mirror_pick.take() {
-            match c.hit.filter(|h| h.face.is_some()) {
-                Some(h) => self.mirror_selected(h.point, h.plane.normal, copy || self.modifiers.control_key()),
-                None => {
-                    self.message = Some("Mirror: click a face of what is being edited; nothing was changed.".into());
-                    self.mirror_pick = Some(copy);
-                }
+        // Edit > Mirror > across a face, and the Mirror tool: the selection flipped across the face clicked (any face drawn:
+        // in what is being edited, in a group, or outside)
+        let pick = self.mirror_pick.take();
+        match mirror_click(pick, self.tools.tool, self.tools.has_selection(), self.modifiers.control_key()) {
+            Some(MirrorClick::Select) => {
+                self.select_under_cursor();
+                return;
             }
-            return;
+            Some(MirrorClick::Flip { copy }) => {
+                match self.tools.mirror_across(&mut self.model, c.hit.as_ref(), copy) {
+                    Ok(_) => self.after_edit(),
+                    Err(e) => {
+                        self.message = Some(e);
+                        self.mirror_pick = pick;
+                    }
+                }
+                return;
+            }
+            None => {}
         }
         // double- and triple-clicks: within half a second, a few pixels apart
         let now = std::time::Instant::now();
@@ -2280,20 +2305,25 @@ impl State {
         self.refresh();
     }
 
-    /// Mirror on the selection: flipped across the plane through `point` square to `normal`, or copied across it.
-    fn mirror_selected(&mut self, point: [f64; 3], normal: [f64; 3], copy: bool) {
-        if self.readonly.is_some() || !self.tools.has_selection() {
+    /// Edit > Mirror across the red, green or blue plane (`axis` 0, 1, 2) through the middle of the selection, and the Mirror
+    /// tool's arrow keys: the selection flipped, or copied across it.
+    fn mirror_on_axis(&mut self, axis: usize, copy: bool) {
+        if self.readonly.is_some() {
             return;
         }
-        match self.model.mirror(&self.tools.selected, &self.tools.instances, point, normal, copy) {
-            Ok(_) => {}
-            Err(e) => self.message = Some(format!("Not mirrored: {e}.")),
+        let Some(at) = self.model.selection_centre(&self.tools.selected, &self.tools.edges, &self.tools.instances) else {
+            self.message = Some("Mirror: select what to flip first.".into());
+            return;
+        };
+        let mut normal = [0.0; 3];
+        normal[axis] = 1.0;
+        if let Err(e) = self.model.mirror(&self.tools.selected, &self.tools.edges, &self.tools.instances, at, normal, copy) {
+            self.message = Some(format!("Not mirrored: {e}."));
         }
         self.tools.model_changed();
         self.after_edit();
     }
 
-    /// Hide on the selection (right-click, Edit > Hide), or, with `show`, Unhide on it.
     /// The Layers panel's buttons. What is switched off, deleted or moved changes what is shown and what can be picked.
     fn layer_action(&mut self, action: UiAction) {
         if self.readonly.is_some() {
@@ -2361,6 +2391,7 @@ impl State {
         self.after_edit();
     }
 
+    /// Hide on the selection (right-click, Edit > Hide, the toolbar, Shift+H), or, with `show`, Unhide on it.
     fn hide_selected(&mut self, show: bool) {
         if self.readonly.is_some() || !self.tools.has_selection() {
             return;
@@ -2511,10 +2542,7 @@ impl State {
 
     /// Repairs the model. A repaired import that is manifold becomes editable.
     fn repair(&mut self) {
-        let active = self.display_active();
-        let (fixed, summary) = inspect::repair(&active, active.tolerance() * 10.0);
-        // and coplanar faces merged: an import's triangle pairs become the faces they were drawn as
-        let (fixed, _) = daedalus_core::merge::merge_coplanar(&fixed, fixed.tolerance() * 10.0);
+        let (fixed, summary) = inspect::repair_solid(&self.display_active());
         if !summary.changed_anything() {
             self.message = Some("Repair: nothing to fix.".into());
             return;
@@ -2674,14 +2702,7 @@ impl State {
             UiAction::MakeGroup => self.make_group(false),
             UiAction::Erase => self.erase_selected(),
             UiAction::Hide => self.hide_selected(false),
-            UiAction::MirrorAxis(axis, copy) => {
-                let at = self.model.selection_centre(&self.tools.selected, &self.tools.instances);
-                if let (Some(at), true) = (at, self.readonly.is_none()) {
-                    let mut normal = [0.0; 3];
-                    normal[axis] = 1.0;
-                    self.mirror_selected(at, normal, copy);
-                }
-            }
+            UiAction::MirrorAxis(axis, copy) => self.mirror_on_axis(axis, copy),
             UiAction::MirrorPick(copy) => {
                 if self.readonly.is_none() && self.tools.has_selection() {
                     self.mirror_pick = Some(copy);
@@ -3002,6 +3023,14 @@ impl State {
             if *key == Key::Named(NamedKey::Escape) {
                 return;
             }
+        }
+        if let Some(command) = key_command(key, self.tools.tool, self.modifiers.shift_key(), ctrl) {
+            match command {
+                KeyCommand::Hide => self.hide_selected(false),
+                KeyCommand::Mirror { axis, copy } => self.mirror_on_axis(axis, copy),
+            }
+            self.window.request_redraw();
+            return;
         }
         match key {
             Key::Named(NamedKey::Escape) => {
@@ -3711,6 +3740,55 @@ fn saved_notice(path: &Path, left_out: &[String]) -> Option<Notice> {
     })
 }
 
+/// What a key does for Hide and the Mirror tool, before the other keys are looked at.
+#[derive(Debug, PartialEq)]
+enum KeyCommand {
+    /// Hide on the selection.
+    Hide,
+    /// Mirror on the selection across the red, green or blue plane (`axis` 0, 1, 2) through its middle, or a copy.
+    Mirror { axis: usize, copy: bool },
+}
+
+/// The [`KeyCommand`] of `key` with `tool` in hand and Shift and Ctrl as held: Shift+H ([`ui::HIDE_SHORTCUT`]) hides, as H
+/// alone is Pan; with the Mirror tool the Right, Left and Up arrow keys flip across the red, green and blue planes, as
+/// SketchUp's Flip tool does, and Ctrl copies.
+fn key_command(key: &Key, tool: Tool, shift: bool, ctrl: bool) -> Option<KeyCommand> {
+    match key {
+        Key::Character(c) if shift && !ctrl && c.eq_ignore_ascii_case("h") => Some(KeyCommand::Hide),
+        Key::Named(arrow) if tool == Tool::Mirror => {
+            let axis = match arrow {
+                NamedKey::ArrowRight => 0,
+                NamedKey::ArrowLeft => 1,
+                NamedKey::ArrowUp => 2,
+                _ => return None,
+            };
+            Some(KeyCommand::Mirror { axis, copy: ctrl })
+        }
+        _ => None,
+    }
+}
+
+/// What a click does while mirroring.
+#[derive(Debug, PartialEq)]
+enum MirrorClick {
+    /// Selects what is under the mouse.
+    Select,
+    /// Flips the selection across the face clicked, or a copy.
+    Flip { copy: bool },
+}
+
+/// The [`MirrorClick`] of a click, if it is one: `pick` is Edit > Mirror > across a face waiting for its face (copying or
+/// not), else the Mirror tool counts when it is `tool`. The tool's first click with nothing selected selects what is
+/// clicked; after that a click flips the selection, and Ctrl copies.
+fn mirror_click(pick: Option<bool>, tool: Tool, has_selection: bool, ctrl: bool) -> Option<MirrorClick> {
+    match pick {
+        Some(copy) => Some(MirrorClick::Flip { copy: copy || ctrl }),
+        None if tool != Tool::Mirror => None,
+        None if !has_selection => Some(MirrorClick::Select),
+        None => Some(MirrorClick::Flip { copy: ctrl }),
+    }
+}
+
 /// Whether a key typed after a number belongs to the value: the units (mm, cm, m, km, in, ft, ' and "), a fraction's
 /// slash, and the s of a segment count (24s).
 fn continues_a_value(c: &str) -> bool {
@@ -3742,6 +3820,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_is_hidden_inside_a_group_is_drawn_as_that_group_s_and_moves_with_it() {
+        // a square hidden inside group 3, and a hidden group (a triangle), drawn after one face already there
+        let square = |x: f64| {
+            let mut m = Mesh::new();
+            for p in [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x + 1.0, 1.0, 0.0], [x, 1.0, 0.0]] {
+                m.add_vertex(p);
+            }
+            m.add_face(vec![0, 1, 2, 3]);
+            m
+        };
+        let mut rest = square(5.0);
+        rest.faces[0].pop();
+        let hidden: HiddenParts = (vec![(3, square(0.0))], rest);
+        let draw = |moving: Option<&(Vec<usize>, daedalus_core::scene::Xform, bool)>| {
+            let (mut display, mut tris, mut edges) = (square(-5.0), vec![vec![[0, 1, 2], [0, 2, 3]]], Vec::new());
+            let owners = append_hidden(&mut display, &mut tris, &mut edges, &hidden, moving);
+            assert_eq!(tris.len(), display.faces.len(), "every face drawn");
+            (display, owners, edges.len())
+        };
+        let (display, owners, edges) = draw(None);
+        assert_eq!((display.faces.len(), edges), (3, 7), "the square and the triangle, with their outlines");
+        assert_eq!(owners, vec![3], "the square is group 3's; the hidden group's triangle after it is nobody's");
+        // moved with its group, and with a copy both
+        let shift = daedalus_core::scene::Xform::translation([0.0, 0.0, 2.0]);
+        let (display, owners, _) = draw(Some(&(vec![3], shift, false)));
+        assert_eq!(owners, vec![3]);
+        assert!(display.faces[1].iter().all(|&v| display.positions[v as usize][2] == 2.0));
+        let (display, owners, _) = draw(Some(&(vec![3], shift, true)));
+        assert_eq!((display.faces.len(), owners), (4, vec![3, 3]));
+        let (display, _, _) = draw(Some(&(vec![4], shift, false)));
+        assert!(display.faces[1].iter().all(|&v| display.positions[v as usize][2] == 0.0), "another group moving leaves it");
+    }
+
+    #[test]
+    fn shift_h_hides_and_the_arrow_keys_mirror_with_the_mirror_tool() {
+        let char_key = |c: &str| Key::Character(c.into());
+        assert_eq!(ui::HIDE_SHORTCUT, "Shift+H", "the key the menus and the toolbar name");
+        assert_eq!(key_command(&char_key("H"), Tool::Select, true, false), Some(KeyCommand::Hide));
+        assert_eq!(key_command(&char_key("h"), Tool::Line, true, false), Some(KeyCommand::Hide), "with any tool");
+        assert_eq!(key_command(&char_key("h"), Tool::Select, false, false), None, "H alone is Pan");
+        assert_eq!(Tool::from_key("h"), Some(Tool::Pan));
+        assert_eq!(key_command(&char_key("H"), Tool::Select, true, true), None);
+        // the Mirror tool's arrow keys: Right red, Left green, Up blue, Ctrl copies
+        let arrow = |k: NamedKey, ctrl: bool| key_command(&Key::Named(k), Tool::Mirror, false, ctrl);
+        assert_eq!(arrow(NamedKey::ArrowRight, false), Some(KeyCommand::Mirror { axis: 0, copy: false }));
+        assert_eq!(arrow(NamedKey::ArrowLeft, false), Some(KeyCommand::Mirror { axis: 1, copy: false }));
+        assert_eq!(arrow(NamedKey::ArrowUp, true), Some(KeyCommand::Mirror { axis: 2, copy: true }));
+        assert_eq!(arrow(NamedKey::ArrowDown, false), None);
+        assert_eq!(key_command(&Key::Named(NamedKey::ArrowRight), Tool::Walk, false, false), None, "Walk's own arrows");
+    }
+
+    #[test]
+    fn the_mirror_tool_s_first_click_selects_and_the_next_flips() {
+        assert_eq!(mirror_click(None, Tool::Mirror, false, false), Some(MirrorClick::Select));
+        assert_eq!(mirror_click(None, Tool::Mirror, true, false), Some(MirrorClick::Flip { copy: false }));
+        assert_eq!(mirror_click(None, Tool::Mirror, true, true), Some(MirrorClick::Flip { copy: true }));
+        // Edit > Mirror > across a face (its copy choice, or Ctrl) with whatever tool in hand
+        assert_eq!(mirror_click(Some(true), Tool::Select, true, false), Some(MirrorClick::Flip { copy: true }));
+        assert_eq!(mirror_click(Some(false), Tool::Move, true, true), Some(MirrorClick::Flip { copy: true }));
+        assert_eq!(mirror_click(None, Tool::Select, true, true), None, "an ordinary click");
+    }
+
+    #[test]
     fn a_save_that_left_something_out_says_what_and_offers_a_full_copy() {
         assert!(saved_notice(Path::new("/m/house.step"), &[]).is_none(), "nothing left out: no notice");
         let n = saved_notice(Path::new("/m/house.step"), &["1 guide".to_string(), "2 textures".to_string()]).unwrap();
@@ -3749,6 +3890,47 @@ mod tests {
         assert_eq!(n.lines[1..], ["•  1 guide".to_string(), "•  2 textures".to_string()]);
         assert_eq!(n.copy, Some(PathBuf::from("/m/house.ddls")), "the copy goes beside the file, as .ddls");
     }
+}
+
+/// What View > Hidden Geometry draws: what is hidden inside each group of the open context (by its number), and the rest
+/// ([`Model::hidden_parts`]).
+type HiddenParts = (Vec<(usize, Mesh)>, Mesh);
+
+/// Adds `m` to what is drawn: its faces to `display`, with their triangles to `tris` and its edges to `edges`.
+fn append_drawn(display: &mut Mesh, tris: &mut Tris, edges: &mut Vec<(u32, u32)>, m: &Mesh) {
+    let base = display.positions.len() as u32;
+    tris.extend(m.face_triangles().iter().map(|ts| ts.iter().map(|t| t.map(|v| v + base)).collect::<Vec<_>>()));
+    edges.extend(m.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
+    display.append(m);
+}
+
+/// Adds what View > Hidden Geometry draws to what is drawn ([`append_drawn`]): what is hidden inside each group of the open
+/// context, where the group is (and where `moving` shows it going, while Move, Rotate or Scale is under way), then the rest.
+/// Returns whose each face added inside a group is, in order: a click on it is a click on that group (the rest come after
+/// them and are nobody's).
+fn append_hidden(
+    display: &mut Mesh,
+    tris: &mut Tris,
+    edges: &mut Vec<(u32, u32)>,
+    (inside, rest): &HiddenParts,
+    moving: Option<&(Vec<usize>, daedalus_core::scene::Xform, bool)>,
+) -> Vec<usize> {
+    let mut owners = Vec::new();
+    for (i, m) in inside {
+        let from = display.faces.len();
+        match moving.filter(|(ids, _, _)| ids.contains(i)) {
+            Some((_, xf, copy)) => {
+                if *copy {
+                    append_drawn(display, tris, edges, m);
+                }
+                append_drawn(display, tris, edges, &m.transformed(xf));
+            }
+            None => append_drawn(display, tris, edges, m),
+        }
+        owners.extend(std::iter::repeat_n(*i, display.faces.len() - from));
+    }
+    append_drawn(display, tris, edges, rest);
+    owners
 }
 
 /// Events from outside the window: the desktop switched between light and dark; the file chooser answered.
