@@ -12,17 +12,22 @@
 //! left after it: with `Rl` the model's own turn (`Rpre * R * Rpost^-1`), RSrs (1) is `Rparent * Sparent * Rl * S` (a
 //! turned child of an unevenly scaled parent shears), RrSs (0, the default) `Rparent * Rl * Sparent * S` (it does not), and
 //! Rrs (2) `Rparent * Rl * Sparent * Sown^-1 * S` (`Sown` the parent's own scale, left out); the model's translation and
-//! pivots are placed by the parent's whole transform. A property an object does not set comes from its type's template in
-//! `Definitions`. A face takes the `DiffuseColor` (or the older `Diffuse`; the template's when the material sets neither)
-//! of the material its polygon names (`LayerElementMaterial`, by polygon or all the same; the model's materials in the
-//! order they are connected to it), or the average colour of the image of the material's diffuse texture: the one its
-//! `Video` holds (an image embedded in the file), else the PNG, JPEG, TIFF or BMP file its `RelativeFilename` names in the
-//! file's folder or a folder inside it (each image decoded once, however many textures show it; only the materials a model
-//! shows are read, and only their textures named). The `UnitScaleFactor` of the global settings (centimetres in one FBX
-//! unit by default) scales it to metres. The file's own axes (`UpAxis`, `FrontAxis` and `CoordAxis`, each with its sign)
-//! are read as a [`Basis`] that turns its coordinates to Z-up; [`Fbx`]'s importer leaves the points as the file has them,
-//! [`read`] gives both. What is not read (animation, skins, blend shapes, the textures themselves, layered textures and
-//! textures on other properties, other geometry such as NURBS) is named in [`Read::skipped`].
+//! pivots are placed by the parent's whole transform. The SDK takes `Rparent` from the parent's whole transform
+//! (`FbxAMatrix::GetR`), which is the same turn while `Sparent` is a scale along the axes, none of it negative; for a
+//! sheared or negatively scaled parent (mirrored, or turned half round by two negative scales) its documentation does
+//! not say what that gives, so a model taking such a parent's place by RrSs or Rrs is named in [`Read::notes`]. A
+//! property an object does not set comes from its type's template in `Definitions`. A face takes the
+//! `DiffuseColor` (or the older `Diffuse`; the template's when the material sets neither) of the material its polygon names
+//! (`LayerElementMaterial`, by polygon or all the same; the model's materials in the order they are connected to it), or
+//! the average colour of the image of the material's diffuse texture: the one its `Video` holds (an image embedded in the
+//! file; a TGA known by the file name on its video or texture), else the file its `RelativeFilename` names in the file's
+//! folder or a folder inside it (the images [`image_io`] reads: PNG, JPEG, TIFF, BMP, TGA, DDS, PSD; each image decoded
+//! once, however many textures show it; only the materials a model shows are read, and only their textures named). The
+//! `UnitScaleFactor` of the global settings (centimetres in one FBX unit by default) scales it to metres. The file's own
+//! axes (`UpAxis`, `FrontAxis` and `CoordAxis`, each with its sign) are read as a [`Basis`] that turns its coordinates to
+//! Z-up; [`Fbx`]'s importer leaves the points as the file has them, [`read`] gives both. What is not read (animation,
+//! skins, blend shapes, the textures themselves, layered textures and textures on other properties, other geometry such as
+//! NURBS) is named in [`Read::skipped`].
 
 mod ascii;
 
@@ -238,6 +243,8 @@ struct Tally {
     spheric: HashSet<i64>,
     /// Models whose `InheritType` is none of FBX's three, read as its default (RrSs).
     inherit: HashSet<i64>,
+    /// Models that take a sheared or negatively scaled parent's scale by RrSs or Rrs (see [`Objects::inherit`]).
+    sheared: HashSet<i64>,
 }
 
 /// A model's own transform, and the parts of it that its `InheritType` takes apart.
@@ -267,6 +274,14 @@ impl Place {
     fn rest(&self) -> Xform {
         self.taken.after(&scaling(self.scale))
     }
+}
+
+/// Whether a shear and scale is a scale along the axes alone, with no part of it negative: neither a shear nor a negative
+/// scale (a mirror, or with two parts negative a half turn).
+fn along_the_axes(m: &Xform) -> bool {
+    let m = &m.0;
+    let tiny = m.iter().flat_map(|row| &row[..3]).fold(0.0f64, |a, v| a.max(v.abs())) * 1e-9;
+    (0..3).all(|r| m[r][r] >= -tiny && (0..3).all(|c| c == r || m[r][c].abs() <= tiny))
 }
 
 /// The objects of a file and how they are connected.
@@ -363,9 +378,17 @@ impl<'a> Objects<'a> {
     /// A model's place under its parent's, as the FBX SDK's documentation computes it for the model's `InheritType`: the
     /// parent's turn, then the model's own turn and scale, with the parent's shear and scale (from the parent's place taken
     /// apart) where the type puts them. The model's translation and pivots are placed by the parent's whole transform.
+    ///
+    /// The SDK finds the parent's turn in the parent's whole place (`FbxAMatrix::GetR`); here it is the turns down the line of
+    /// parents. The two are the same when what is left after that turn is a scale along the axes, none of it negative; for a
+    /// sheared or negatively scaled parent the SDK's documentation does not say what `GetR` gives, so a model that takes
+    /// such a parent's turn apart from its scale (RrSs, Rrs; RSrs takes the parent's place whole) is counted, to be named.
     fn inherit(&mut self, model: i64, parent: &Place, local: &Local) -> Place {
         // a model or template that does not say takes the SDK's default, RrSs
         let kind = self.props(model).and_then(|p| p.number("InheritType")).unwrap_or(0.0);
+        if kind != 1.0 && !along_the_axes(&parent.rest()) {
+            self.tally.sheared.insert(model);
+        }
         let taken = if kind == 1.0 {
             // RSrs: the parent's shear and scale before the model's turn, so a turned child of an unevenly scaled parent
             // shears
@@ -455,6 +478,14 @@ fn tree(bytes: &[u8]) -> Result<Tree, IoError> {
     }
 }
 
+/// The image file a video or texture names: its `RelativeFilename`, or else its full name (a video's `Filename`, a texture's
+/// `FileName`).
+fn file_name(node: NodeHandle<'_>) -> Option<&str> {
+    ["RelativeFilename", "Filename", "FileName"]
+        .into_iter()
+        .find_map(|field| text(node.first_child_by_name(field)?.attributes().first()).filter(|t| !t.trim().is_empty()))
+}
+
 /// The average colours of the texture images read so far, so an image that several textures show is decoded once: one
 /// embedded in the file by the video that holds it, a file by its path.
 struct Images<'f> {
@@ -473,10 +504,11 @@ impl<'f> Images<'f> {
     /// else the file its relative name gives in the FBX file's folder or a folder inside it.
     fn colour(&mut self, texture: NodeHandle, video: Option<(i64, NodeHandle)>) -> Option<Paint> {
         let embedded = video.and_then(|(v, node)| {
-            *self
-                .embedded
-                .entry(v)
-                .or_insert_with(|| image_io::average_colour(node.first_child_by_name("Content")?.attributes().first()?.get_binary()?))
+            *self.embedded.entry(v).or_insert_with(|| {
+                // the name of the file it was, on the video or else the texture, says what a TGA is
+                let name = [node, texture].into_iter().find_map(file_name);
+                image_io::average_colour(node.first_child_by_name("Content")?.attributes().first()?.get_binary()?, name.map(Path::new))
+            })
         });
         embedded.or_else(|| {
             let folder = self.folder?;
@@ -697,6 +729,14 @@ pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<Read, IoError> {
     let n = objs.tally.inherit.len();
     if n > 0 {
         notes.push(format!("{} an InheritType other than FBX's three, read as its default (RrSs)", count(n, "model names", "models name")));
+    }
+    let n = objs.tally.sheared.len();
+    if n > 0 {
+        notes.push(format!(
+            "{} the scale of a sheared or negatively scaled parent by RrSs or Rrs, which take the parent's turn apart from its scale; \
+             how the FBX SDK does that for such a parent is not documented, so the place may differ in Autodesk's programs",
+            count(n, "model takes", "models take")
+        ));
     }
     Ok(Read { mesh, basis, skipped, notes })
 }
@@ -1232,6 +1272,49 @@ mod tests {
         close(p[2], [-3.0, 0.0, 0.0]);
     }
 
+    const SHEARED_OR_NEGATIVE: &str = "the scale of a sheared or negatively scaled parent by RrSs or Rrs, which take the parent's \
+         turn apart from its scale; how the FBX SDK does that for such a parent is not documented, so the place may differ in \
+         Autodesk's programs";
+
+    /// The notes of a file whose triangle is on model 12, under model 11 turned `turn` about Z and taking `inherit` from
+    /// model 10, scaled `scale`; model 12 takes 11's place by `inner`.
+    fn under_a_parent_of(scale: [f64; 3], turn: f64, inherit: f64, inner: f64) -> Vec<String> {
+        let mut f = File::new();
+        f.triangle(1);
+        f.model(10, &[("Lcl Scaling", &scale)]);
+        f.model(11, &[("Lcl Rotation", &[0.0, 0.0, turn]), ("InheritType", &[inherit])]);
+        f.model(12, &[("InheritType", &[inner])]);
+        f.connect(11, 10);
+        f.connect(12, 11);
+        f.connect(1, 12);
+        f.read().notes
+    }
+
+    #[test]
+    fn a_model_that_takes_a_sheared_or_negatively_scaled_parents_scale_apart_from_its_turn_is_named() {
+        let named = |n: usize| [format!("{} {SHEARED_OR_NEGATIVE}", count(n, "model takes", "models take"))];
+        // model 11 is (2 1 1) * Rz(45), sheared, when it takes model 10's scale before its turn (RSrs): model 12 is named
+        // when it takes 11's place by RrSs or Rrs, or by a type FBX does not have (read as RrSs)
+        for inner in [0.0, 2.0] {
+            assert_eq!(under_a_parent_of([2.0, 1.0, 1.0], 45.0, 1.0, inner), named(1), "{inner}");
+        }
+        let notes = under_a_parent_of([2.0, 1.0, 1.0], 45.0, 1.0, 7.0);
+        assert_eq!(notes[1..], named(1));
+        // mirrored: model 10 scaled (-1 1 1) at the top; 11 is named, and 12 under it too
+        assert_eq!(under_a_parent_of([-1.0, 1.0, 1.0], 30.0, 0.0, 0.0), named(2));
+        assert_eq!(under_a_parent_of([-1.0, 1.0, 1.0], 30.0, 2.0, 1.0), named(1));
+        // negative but not a mirror: (-1 -1 1) is a half turn about Z, which the documentation does not say `GetR` finds
+        assert_eq!(under_a_parent_of([-1.0, -1.0, 1.0], 0.0, 0.0, 0.0), named(2));
+        // taking the parent's scale before its own turn (RSrs) takes the parent's place whole, however it is taken apart
+        assert!(under_a_parent_of([2.0, 1.0, 1.0], 45.0, 1.0, 1.0).is_empty());
+        assert!(under_a_parent_of([-1.0, 1.0, 1.0], 30.0, 1.0, 1.0).is_empty());
+        // turned and scaled unevenly along its own axes is neither: Rz(45) * (2 1 1) by RrSs, and (2 1 1) * Rz(90), which is
+        // Rz(90) * (1 2 1), by RSrs
+        assert!(under_a_parent_of([2.0, 1.0, 1.0], 45.0, 0.0, 0.0).is_empty());
+        assert!(under_a_parent_of([2.0, 1.0, 1.0], 90.0, 1.0, 0.0).is_empty());
+        assert!(under_a_parent_of([2.0, 1.0, 1.0], 90.0, 1.0, 2.0).is_empty());
+    }
+
     /// Two triangles (one polygon of two corners between them, which is passed over but counted) on model 10, with a red and a
     /// green material connected to it in that order.
     fn painted(mapping: &str, materials: Vec<i32>) -> File {
@@ -1354,6 +1437,53 @@ mod tests {
             let r = read(&on_texture(name), folder.map(PathBuf::as_path)).unwrap();
             assert_eq!(r.mesh.color_of(0), red(), "{name}");
             assert_eq!(r.skipped, [UNREAD], "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tga_dds_or_psd_texture_embedded_or_beside_the_file_shows_its_images_average_colour() {
+        use image_io::tests::{purple_dds, purple_psd, purple_tga};
+        // embedded: a TGA, which has no mark of its kind in its bytes, known by the file name on its video or else its
+        // texture (relative, or as it was); DDS and PSD by their bytes
+        let embedded = |on_video: Option<(&str, &str)>, on_texture: Option<(&str, &str)>, bytes: Vec<u8>| {
+            let mut f = painted("AllSame", vec![0]);
+            let t = f.texture(30, 20);
+            let v = f.video(40, 30);
+            for (node, name) in [(v, on_video), (t, on_texture)] {
+                if let Some((field, name)) = name {
+                    f.value(node, field, name);
+                }
+            }
+            f.value(v, "Content", bytes);
+            f.read()
+        };
+        for (on_video, on_texture, bytes) in [
+            (Some(("RelativeFilename", "tex/brick.tga")), None, purple_tga(false)),
+            (Some(("Filename", r"C:\textures\brick.TGA")), None, purple_tga(true)),
+            (None, Some(("FileName", "/textures/brick.tga")), purple_tga(true)),
+            (None, None, purple_dds()),
+            (None, None, purple_psd()),
+        ] {
+            let r = embedded(on_video, on_texture, bytes);
+            assert_eq!(r.mesh.color_of(0), purple(), "{on_video:?} {on_texture:?}");
+            assert_eq!(r.skipped, [AVERAGED]);
+        }
+        // a TGA with no file name is not known as one
+        let r = embedded(None, None, purple_tga(false));
+        assert_eq!(r.mesh.color_of(0), red());
+        assert_eq!(r.skipped, [UNREAD]);
+        // files beside the FBX file
+        let dir = std::env::temp_dir().join(format!("daedalus-fbx-formats-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in [("a.tga", purple_tga(false)), ("b.tga", purple_tga(true)), ("c.dds", purple_dds()), ("d.psd", purple_psd())] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            let mut f = painted("AllSame", vec![0]);
+            let t = f.texture(30, 20);
+            f.value(t, "RelativeFilename", name);
+            let r = read(&binary(&f.tree), Some(&dir)).unwrap();
+            assert_eq!(r.mesh.color_of(0), purple(), "{name}");
+            assert_eq!(r.skipped, [AVERAGED]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

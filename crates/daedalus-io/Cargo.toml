@@ -6,7 +6,8 @@ license.workspace = true
 
 [dependencies]
 daedalus-core.workspace = true
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "bmp"] }
+# TGA and DDS are decoders inside the crate itself (no further crates)
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "bmp", "tga", "dds"] }
 psd = "0.3.5"
 roxmltree = "0.21.1"
 # FBX (meshes placed by their models): off by default so the plain build stays lean (MIT or Apache-2.0)
