@@ -37,7 +37,8 @@ pub enum TopologyError {
     /// What was asked for is on a layer that is switched off (it is not shown, so it cannot be opened or picked).
     LayerOff,
     /// The face would land against other faces so that more than two faces meet at an edge (two blocks touching along an edge
-    /// only), or on faces it cannot be taken apart from: no valid solid.
+    /// only), on faces it cannot be taken apart from, or would stretch a face so that it overlaps itself (a block's foot pushed
+    /// over another's): no valid solid.
     NoValidSolid,
 }
 
@@ -58,7 +59,7 @@ impl fmt::Display for TopologyError {
             TopologyError::NoValidSolid => write!(
                 f,
                 "the face would land on other faces so that no valid solid is left: more than two faces would meet at an edge, \
-                 or faces landed on each other could not be taken apart"
+                 faces landed on each other could not be taken apart, or a face would be stretched to overlap itself"
             ),
         }
     }
@@ -701,7 +702,8 @@ impl HalfEdgeMesh {
         let at = if attached {
             let new: Vec<u32> = (first_new..m.positions.len() as u32).collect();
             let last = m.faces.len() - 1;
-            crate::collapse::settle(&mut m, &new, last)?
+            // the moved corners are new ones (the walls' and the far face's): no face had them before the push
+            crate::collapse::settle(&mut m, &new, last, &HashMap::new())?
         } else {
             Some(m.faces.len() - 1)
         };
@@ -733,6 +735,8 @@ impl HalfEdgeMesh {
                 return Ok(None);
             }
         }
+        // the way each of them faces: one the move stretches past its own edge is traced again facing that way
+        let mut facing: HashMap<FaceId, [f64; 3]> = around.iter().map(|&f| (self.face_id(f), self.face_normal(f))).collect();
 
         let before = self.to_mesh();
         let volume_before = crate::inspect::signed_volume(&before);
@@ -757,9 +761,11 @@ impl HalfEdgeMesh {
             for ring in m.faces.iter_mut().chain(m.holes.iter_mut().flatten()) {
                 ring.reverse();
             }
+            // and so each face round it faces the other way
+            facing.values_mut().for_each(|w| *w = w.map(|c| -c));
         }
         let moved: Vec<u32> = moved.into_iter().collect();
-        let at = crate::collapse::settle(&mut m, &moved, face)?;
+        let at = crate::collapse::settle(&mut m, &moved, face, &facing)?;
         *self = Self::landed(&m)?;
         Ok(Some(at.unwrap_or(0).min(self.face_count().saturating_sub(1))))
     }
@@ -1492,10 +1498,11 @@ mod tests {
 
     #[test]
     fn no_valid_solid_names_each_way_a_landing_fails() {
-        // a push returns it for more than two faces at an edge and for faces landed on each other that cannot be taken
-        // apart; the status bar shows this text for both
+        // a push returns it for more than two faces at an edge, for faces landed on each other that cannot be taken apart, and
+        // for a face stretched over itself (a block's foot pushed over another's); the status bar shows this text for each
         let why = TopologyError::NoValidSolid.to_string();
         assert!(why.contains("more than two faces would meet at an edge"), "{why}");
         assert!(why.contains("could not be taken apart"), "{why}");
+        assert!(why.contains("stretched to overlap itself"), "{why}");
     }
 }
