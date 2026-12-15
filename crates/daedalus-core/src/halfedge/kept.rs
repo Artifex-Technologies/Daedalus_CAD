@@ -5,6 +5,7 @@
 
 use super::HalfEdgeMesh;
 use crate::VertexId;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// How many items a chunk holds.
@@ -76,6 +77,12 @@ impl<T: Clone + PartialEq> Chunks<T> {
     /// The items in order, read where they are kept.
     fn iter(&self) -> impl Iterator<Item = &T> {
         self.parts.iter().flat_map(|p| p.iter())
+    }
+
+    /// The numbers of the chunks where `now` differs from this list (a chunk either lacks differs).
+    fn differing(&self, now: &[T]) -> Vec<usize> {
+        let count = self.parts.len().max(now.len().div_ceil(CHUNK));
+        (0..count).filter(|&i| self.parts.get(i).map(|p| &**p) != now.chunks(CHUNK).nth(i)).collect()
     }
 
     /// The chunks not shared with `other` (for the tests: what a step copies).
@@ -186,6 +193,42 @@ impl KeptMesh {
         edges.sort_unstable();
         edges.dedup();
         edges
+    }
+
+    /// Whether `now`, the geometry an edit made from this one left, may hold a face or a loose line the edit made that is
+    /// still on Layer0 (see [`crate::settle::made`]): false only when it holds none, no face with an identity this lacks
+    /// and no line between corners no edge of this joined. Read from the chunks that differ (one that is the same holds
+    /// what it held: an identity names one face and one corner) and, for the lines that may be new, from the edges of this
+    /// at their ends ([`KeptMesh::edges_at`]).
+    pub(crate) fn may_have_made(&self, now: &HalfEdgeMesh) -> bool {
+        let changed = self.face_ids.differing(&now.face_ids);
+        let old: HashSet<crate::FaceId> =
+            changed.iter().filter_map(|&i| self.face_ids.parts.get(i)).flat_map(|p| p.iter().copied()).collect();
+        let made = |&i: &usize| {
+            let faces = (i * CHUNK..now.face_ids.len().min((i + 1) * CHUNK)).filter(|&f| !old.contains(&now.face_ids[f]));
+            faces.into_iter().any(|f| now.layer_of(f) == 0)
+        };
+        if changed.iter().any(made) {
+            return true;
+        }
+        // lines: one in a chunk that changed, or with an end whose identity is in one or that has none
+        let lines: HashSet<usize> = self.lines.differing(&now.lines).into_iter().collect();
+        let corners: HashSet<usize> = self.vertex_ids.differing(&now.vertex_ids).into_iter().collect();
+        let renamed = |v: u32| corners.contains(&(v as usize / CHUNK)) || now.vertex_id(v) == 0;
+        let ends: Vec<[VertexId; 2]> = (0..now.lines.len())
+            .filter(|&i| lines.contains(&(i / CHUNK)) || now.lines[i].iter().any(|&v| renamed(v)))
+            .map(|i| now.lines[i])
+            .filter(|&[a, b]| now.edge_layer(a, b) == 0)
+            .map(|e| now.edge_id(e))
+            .collect();
+        if ends.iter().any(|e| e[0] == 0) {
+            return true;
+        }
+        let mut ids: Vec<VertexId> = ends.iter().flatten().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let there: HashSet<[VertexId; 2]> = if ids.is_empty() { HashSet::new() } else { self.edges_at(&ids).into_iter().collect() };
+        ends.iter().any(|e| !there.contains(e))
     }
 
     /// The mesh kept, as a mesh of its own.

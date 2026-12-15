@@ -3,9 +3,11 @@ use crate::Mesh;
 use std::collections::HashMap;
 use std::fmt;
 
+mod coplanar;
 mod kept;
 mod near;
 pub(crate) use kept::KeptMesh;
+pub(crate) use near::Part;
 
 const NONE: u32 = u32::MAX;
 
@@ -379,20 +381,25 @@ impl HalfEdgeMesh {
 
     /// Adds a free-standing polygon (new vertices, no welding) and returns its face index.
     pub fn add_polygon(&mut self, points: &[[f64; 3]]) -> Result<usize, TopologyError> {
+        self.add_polygon_with_part(points).map(|(face, _)| face)
+    }
+
+    /// [`HalfEdgeMesh::add_polygon`], and the part it was made on ([`HalfEdgeMesh::edit_near`]), if it was.
+    pub(crate) fn add_polygon_with_part(&mut self, points: &[[f64; 3]]) -> Result<(usize, Option<Part>), TopologyError> {
         if points.len() < 3 {
             return Err(TopologyError::DegenerateFace(self.face_count()));
         }
         match self.polygon_near(points) {
-            Some(face) => Ok(face),
-            None => self.add_polygon_whole(points),
+            Some((face, part)) => Ok((face, Some(part))),
+            None => self.add_polygon_whole(points).map(|face| (face, None)),
         }
     }
 
     /// [`HalfEdgeMesh::add_polygon`] on the faces near it; None, and the mesh as it was, when it is not made there.
-    fn polygon_near(&mut self, points: &[[f64; 3]]) -> Option<usize> {
+    fn polygon_near(&mut self, points: &[[f64; 3]]) -> Option<(usize, Part)> {
         let region = crate::mesh::bounds_of(points.iter()).map(|(lo, hi)| [lo, hi])?;
         let (face, part) = self.edit_near(region, |p, _| p.add_polygon_whole(points).ok())?;
-        Some(part.placed(face))
+        Some((part.placed(face), part))
     }
 
     /// [`HalfEdgeMesh::add_polygon`] on the whole mesh.
@@ -487,6 +494,35 @@ impl HalfEdgeMesh {
         Ok(())
     }
 
+    /// Puts `faces` (with their edges that no other face shares) and `edges` (face edges or loose lines, as vertex pairs) on
+    /// `layer`, in place.
+    pub(crate) fn set_layer(&mut self, faces: &[usize], edges: &[[u32; 2]], layer: u16) -> Result<(), TopologyError> {
+        if let Some(&f) = faces.iter().find(|&&f| f >= self.faces.len()) {
+            return Err(TopologyError::FaceOutOfRange(f));
+        }
+        if let Some([a, b]) = self.missing_edge(edges) {
+            return Err(TopologyError::NonManifoldEdge { from: a, to: b });
+        }
+        let chosen: std::collections::HashSet<u32> = faces.iter().map(|&f| f as u32).collect();
+        // an edge goes with its faces when every face on it is chosen
+        let mut owned = Vec::new();
+        for &f in faces {
+            for h in self.all_loops(f).into_iter().flatten() {
+                let he = &self.half_edges[h as usize];
+                if he.twin == NONE || chosen.contains(&self.half_edges[he.twin as usize].face) {
+                    owned.push([he.origin, self.half_edges[he.next as usize].origin]);
+                }
+            }
+        }
+        for &f in faces {
+            crate::mesh::set_face_layer(&mut self.face_layers, f, layer);
+        }
+        for [a, b] in owned.into_iter().chain(edges.iter().copied()) {
+            crate::mesh::set_edge_layer_in(&mut self.edge_layers, a, b, layer);
+        }
+        Ok(())
+    }
+
     /// The first of `edges` (vertex pairs) that is neither a face's edge nor a loose line, if any.
     fn missing_edge(&self, edges: &[[u32; 2]]) -> Option<[u32; 2]> {
         if edges.is_empty() {
@@ -513,20 +549,25 @@ impl HalfEdgeMesh {
     /// Removes a face (SketchUp's Eraser on a face). Its edges stay: as a
     /// neighbour's edges, or else as loose lines. Vertices are kept so indices stay valid.
     pub fn erase_face(&mut self, face: usize) -> Result<(), TopologyError> {
+        self.erase_face_with_part(face).map(|_| ())
+    }
+
+    /// [`HalfEdgeMesh::erase_face`], and the part it was made on ([`HalfEdgeMesh::edit_near`]), if it was.
+    pub(crate) fn erase_face_with_part(&mut self, face: usize) -> Result<Option<Part>, TopologyError> {
         if face >= self.faces.len() {
             return Err(TopologyError::FaceOutOfRange(face));
         }
         match self.erase_near(face) {
-            Some(()) => Ok(()),
-            None => self.erase_face_whole(face),
+            Some(part) => Ok(Some(part)),
+            None => self.erase_face_whole(face).map(|()| None),
         }
     }
 
     /// [`HalfEdgeMesh::erase_face`] on the faces near it; None, and the mesh as it was, when it is not made there.
-    fn erase_near(&mut self, face: usize) -> Option<()> {
+    fn erase_near(&mut self, face: usize) -> Option<Part> {
         let corners: Vec<[f64; 3]> = self.face_vertices(face).iter().map(|&v| self.positions[v as usize]).collect();
         let region = crate::mesh::bounds_of(corners.iter()).map(|(lo, hi)| [lo, hi])?;
-        self.edit_near(region, |p, part| p.erase_face_whole(part.of(face)?).ok()).map(|_| ())
+        self.edit_near(region, |p, part| p.erase_face_whole(part.of(face)?).ok()).map(|((), part)| part)
     }
 
     /// [`HalfEdgeMesh::erase_face`] on the whole mesh.
@@ -551,18 +592,29 @@ impl HalfEdgeMesh {
     /// loose lines and face edges lying in one plane, becomes a face, as in SketchUp. Returns the face that was made or
     /// split off, if any. A line that is already there (or has no length) changes nothing.
     pub fn add_line(&mut self, a: [f64; 3], b: [f64; 3]) -> Result<Option<usize>, TopologyError> {
-        if let Some(made) = self.lines_near(&[a, b], false) {
-            return Ok(made);
+        self.add_line_with_part(a, b).map(|(made, _)| made)
+    }
+
+    /// [`HalfEdgeMesh::add_line`], and the part it was drawn on ([`HalfEdgeMesh::edit_near`]), if it was.
+    pub(crate) fn add_line_with_part(&mut self, a: [f64; 3], b: [f64; 3]) -> Result<(Option<usize>, Option<Part>), TopologyError> {
+        if let Some((made, part)) = self.lines_near(&[a, b], false) {
+            return Ok((made, Some(part)));
         }
         let drawn = self.draw_line(a, b)?;
-        Ok(self.close_loops(drawn, None).unwrap_or(None))
+        Ok((self.close_loops(drawn, None).unwrap_or(None), None))
     }
 
     /// Lines from each of `points` to the next and from the last back to the first, drawn one after the other as
     /// [`HalfEdgeMesh::add_line`] draws them (the Rectangle, Circle and Polygon tools). Returns the face made last, if any.
     pub fn add_outline(&mut self, points: &[[f64; 3]]) -> Result<Option<usize>, TopologyError> {
-        if let Some(made) = self.lines_near(points, true) {
-            return Ok(made);
+        self.add_outline_with_part(points).map(|(made, _)| made)
+    }
+
+    /// [`HalfEdgeMesh::add_outline`], and the part it was drawn on ([`HalfEdgeMesh::edit_near`]) when all of it was drawn
+    /// on one.
+    pub(crate) fn add_outline_with_part(&mut self, points: &[[f64; 3]]) -> Result<(Option<usize>, Option<Part>), TopologyError> {
+        if let Some((made, part)) = self.lines_near(points, true) {
+            return Ok((made, Some(part)));
         }
         let mut made = None;
         for i in 0..points.len() {
@@ -570,7 +622,7 @@ impl HalfEdgeMesh {
                 made = Some(f);
             }
         }
-        Ok(made)
+        Ok((made, None))
     }
 
     /// The loops the loose lines `drawn` added may close, closed ([`HalfEdgeMesh::close_loop`]): the face made last, if any.
@@ -590,9 +642,9 @@ impl HalfEdgeMesh {
 
     /// The lines from each of `points` to the next (and from the last back to the first when `closed`), drawn as
     /// [`HalfEdgeMesh::add_line`] draws them, on the faces near them. When a search for a loop they close goes past the part,
-    /// they are drawn again on a wider part, up to [`WIDER`] times. None, and the mesh as it was, when they are not drawn
-    /// on a part.
-    fn lines_near(&mut self, points: &[[f64; 3]], closed: bool) -> Option<Option<usize>> {
+    /// they are drawn again on a wider part, up to [`WIDER`] times. The face made last and the part they were drawn on; None,
+    /// and the mesh as it was, when they are not drawn on a part.
+    fn lines_near(&mut self, points: &[[f64; 3]], closed: bool) -> Option<(Option<usize>, Part)> {
         let mut region = crate::mesh::bounds_of(points.iter())?;
         let ends = if closed { points.len() } else { points.len() - 1 };
         for _ in 0..=WIDER {
@@ -612,7 +664,7 @@ impl HalfEdgeMesh {
                 Some(made)
             });
             match (near, past) {
-                (Some((made, part)), _) => return Some(made.map(|f| part.placed(f))),
+                (Some((made, part)), _) => return Some((made.map(|f| part.placed(f)), part)),
                 // the box it went past, grown each way by half its longest side: a search may leave it any way, even out of
                 // the plane of a flat part (up a line standing on it)
                 (None, Some((lo, hi))) => {
@@ -662,6 +714,32 @@ impl HalfEdgeMesh {
     /// round any openings, theirs and those they make together).
     /// Vertices are kept so indices stay valid.
     pub fn erase_edges(&mut self, edges: &[[u32; 2]]) -> Result<usize, TopologyError> {
+        self.erase_edges_with_part(edges).map(|(kept, _)| kept)
+    }
+
+    /// [`HalfEdgeMesh::erase_edges`], and the part it was made on ([`HalfEdgeMesh::edit_near`]), if it was.
+    pub(crate) fn erase_edges_with_part(&mut self, edges: &[[u32; 2]]) -> Result<(usize, Option<Part>), TopologyError> {
+        match self.erase_edges_near(edges) {
+            Some((kept, part)) => Ok((kept, Some(part))),
+            None => self.erase_edges_whole(edges).map(|kept| (kept, None)),
+        }
+    }
+
+    /// [`HalfEdgeMesh::erase_edges`] on the faces near the edges; None, and the mesh as it was, when it is not made there:
+    /// also when a face it takes away lies wholly outside the box where the part holds every face round its corners, as what
+    /// goes with it (the faces seamed to it, its edges left as lines where no face is left) needs the faces round it.
+    fn erase_edges_near(&mut self, edges: &[[u32; 2]]) -> Option<(usize, Part)> {
+        let ends: Vec<[f64; 3]> = edges.iter().flatten().map(|&v| self.positions.get(v as usize).copied()).collect::<Option<_>>()?;
+        let region = crate::mesh::bounds_of(ends.iter()).map(|(lo, hi)| [lo, hi])?;
+        self.edit_near(region, |p, part| {
+            let mine: Vec<[u32; 2]> = edges.iter().map(|&[a, b]| Some([part.corner_of(a)?, part.corner_of(b)?])).collect::<Option<_>>()?;
+            let kept = p.erase_edges_whole(&mine).ok()?;
+            part.took_within(p).then_some(kept)
+        })
+    }
+
+    /// [`HalfEdgeMesh::erase_edges`] on the whole mesh.
+    fn erase_edges_whole(&mut self, edges: &[[u32; 2]]) -> Result<usize, TopologyError> {
         use std::collections::HashSet;
         let key = |a: u32, b: u32| (a.min(b), a.max(b));
         let mut gone: Vec<(u32, u32)> = edges.iter().map(|&[a, b]| key(a, b)).collect();

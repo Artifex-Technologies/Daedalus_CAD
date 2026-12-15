@@ -31,9 +31,15 @@ fn p(m: &Mesh, i: u32) -> V3 {
 
 /// A face's plane: unit normal (Newell) and offset, or None for a face with no area.
 fn plane(m: &Mesh, f: &[u32]) -> Option<(V3, f64)> {
+    plane_of(&m.positions, f)
+}
+
+/// The plane of the loop `f` of corners among `positions` (see [`plane`]).
+pub(crate) fn plane_of(positions: &[[f64; 3]], f: &[u32]) -> Option<(V3, f64)> {
+    let p = |i: u32| positions[i as usize];
     let mut n = [0.0; 3];
     for i in 0..f.len() {
-        let (a, b) = (p(m, f[i]), p(m, f[(i + 1) % f.len()]));
+        let (a, b) = (p(f[i]), p(f[(i + 1) % f.len()]));
         n[0] += (a[1] - b[1]) * (a[2] + b[2]);
         n[1] += (a[2] - b[2]) * (a[0] + b[0]);
         n[2] += (a[0] - b[0]) * (a[1] + b[1]);
@@ -43,10 +49,52 @@ fn plane(m: &Mesh, f: &[u32]) -> Option<(V3, f64)> {
         return None;
     }
     let n = [n[0] / l, n[1] / l, n[2] / l];
-    Some((n, dot(n, p(m, f[0]))))
+    Some((n, dot(n, p(f[0]))))
 }
 
-fn find(parent: &mut [usize], mut x: usize) -> usize {
+/// Whether the corners `b` of a face lie in the plane `(na, da)` of another, `(nb, db)` its own, and both face the same way:
+/// the test two faces sharing an edge are merged by (`tol` a distance, so it means the same at any size).
+pub(crate) fn same_plane((na, da): (V3, f64), (nb, db): (V3, f64), mut b: impl Iterator<Item = V3>, tol: f64) -> bool {
+    dot(na, nb) > 1.0 - 1e-6 && b.all(|q| (dot(na, q) - da).abs() <= tol) && (da - db).abs() <= tol * 4.0
+}
+
+/// Whether `v` lies in the middle of a straight run from `a` to `b` (within `tol`, a distance): the test a point between two
+/// edges goes by.
+pub(crate) fn in_line(a: V3, v: V3, b: V3, tol: f64) -> bool {
+    let (d1, d2) = (sub(v, a), sub(b, v));
+    let (l1, l2) = (len(d1), len(d2));
+    l1 > 0.0 && l2 > 0.0 && len(cross(d1, d2)) <= tol * (l1 + l2) && dot(d1, d2) > 0.0
+}
+
+/// What edges carry of their own (their colour, layer, Hide flag and whether they are soft), by their ends.
+pub(crate) struct Marks {
+    colours: HashMap<(u32, u32), [u8; 3]>,
+    layers: HashMap<(u32, u32), u16>,
+    hidden: HashSet<(u32, u32)>,
+    soft: HashSet<(u32, u32)>,
+}
+
+impl Marks {
+    /// The marks of a mesh's lists of edge colours, edge layers, hidden edges and seams.
+    pub(crate) fn of(colours: &[([u32; 2], [u8; 3])], layers: &[([u32; 2], u16)], hidden: &[[u32; 2]], seams: &[[u32; 2]]) -> Self {
+        let key = |[a, b]: [u32; 2]| (a.min(b), a.max(b));
+        Marks {
+            colours: colours.iter().map(|&(e, c)| (key(e), c)).collect(),
+            layers: layers.iter().map(|&(e, l)| (key(e), l)).collect(),
+            hidden: hidden.iter().map(|&e| key(e)).collect(),
+            soft: seams.iter().map(|&e| key(e)).collect(),
+        }
+    }
+
+    /// What the edge between `a` and `b` carries: its colour, layer, Hide flag and whether it is soft.
+    pub(crate) fn at(&self, a: u32, b: u32) -> (Option<[u8; 3]>, u16, bool, bool) {
+        let k = (a.min(b), a.max(b));
+        (self.colours.get(&k).copied(), self.layers.get(&k).copied().unwrap_or(0), self.hidden.contains(&k), self.soft.contains(&k))
+    }
+}
+
+/// The set `x` is in, by its root (union-find, halving the path on the way).
+pub(crate) fn find(parent: &mut [usize], mut x: usize) -> usize {
     while parent[x] != x {
         parent[x] = parent[parent[x]];
         x = parent[x];
@@ -58,7 +106,7 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
 /// group) as one outline and the openings it goes round, or None when it is not that: the group is not cleanly oriented, its
 /// border is pinched (a corner it passes twice) or in two pieces, or a loop has no area. The faces' own openings are not
 /// among those returned.
-fn outline(m: &Mesh, group: &[usize], n: V3, tol: f64) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
+pub(crate) fn outline(m: &Mesh, group: &[usize], n: V3, tol: f64) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
     let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
     for &f in group {
         let r = &m.faces[f];
@@ -115,9 +163,8 @@ pub(crate) fn join_pair(mesh: &Mesh, a: usize, b: usize, tol: f64) -> Option<(Ve
 
 /// Whether faces `a` and `b` lie in one plane (within `tol`) and face the same way.
 pub(crate) fn coplanar(mesh: &Mesh, a: usize, b: usize, tol: f64) -> bool {
-    let (Some((na, da)), Some((nb, db))) = (plane(mesh, &mesh.faces[a]), plane(mesh, &mesh.faces[b])) else { return false };
-    let in_plane = mesh.faces[b].iter().all(|&v| (dot(na, p(mesh, v)) - da).abs() <= tol) && (da - db).abs() <= tol * 4.0;
-    dot(na, nb) > 1.0 - 1e-6 && in_plane
+    let (Some(pa), Some(pb)) = (plane(mesh, &mesh.faces[a]), plane(mesh, &mesh.faces[b])) else { return false };
+    same_plane(pa, pb, mesh.faces[b].iter().map(|&v| p(mesh, v)), tol)
 }
 
 /// Merges coplanar neighbours. A merged face keeps the identity ([`crate::FaceId`]) of the first face joined into it (the one
@@ -131,7 +178,21 @@ pub fn merge_coplanar(mesh: &Mesh, tol: f64) -> (Mesh, Vec<usize>) {
 /// touched, and only a touched face's corners go as points in the middle of a straight edge. Lines drawn elsewhere (a face
 /// split in two away from a Push/Pull) stay.
 pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh, Vec<usize>) {
-    let touched = |f: usize| touched.get(f).copied().unwrap_or(true);
+    let mut on_touched = vec![false; mesh.positions.len()];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if touched.get(fi).copied().unwrap_or(true) {
+            for &v in f.iter().chain(mesh.holes_of(fi).iter().flatten()) {
+                on_touched[v as usize] = true;
+            }
+        }
+    }
+    merge_marked(mesh, tol, touched, &|v| on_touched[v as usize])
+}
+
+/// [`merge_coplanar`] where two faces join only when one of them is marked in `joins` (one flag per face), and a point in
+/// the middle of a straight edge goes only when `may_go` holds for it.
+pub(crate) fn merge_marked(mesh: &Mesh, tol: f64, joins: &[bool], may_go: &dyn Fn(u32) -> bool) -> (Mesh, Vec<usize>) {
+    let touched = |f: usize| joins.get(f).copied().unwrap_or(true);
     let planes: Vec<Option<(V3, f64)>> = mesh.faces.iter().map(|f| plane(mesh, f)).collect();
     let mut parent: Vec<usize> = (0..mesh.faces.len()).collect();
     // faces on each undirected edge
@@ -147,11 +208,8 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
         if !touched(a) && !touched(b) {
             continue;
         }
-        let (Some((na, da)), Some((nb, db))) = (planes[a], planes[b]) else { continue };
-        let same_direction = dot(na, nb) > 1.0 - 1e-6;
-        // the other face's corners all lie in this face's plane (a distance, so the tolerance means the same at any size)
-        let in_plane = mesh.faces[b].iter().all(|&v| (dot(na, p(mesh, v)) - da).abs() <= tol) && (da - db).abs() <= tol * 4.0;
-        if same_direction && in_plane {
+        let (Some(pa), Some(pb)) = (planes[a], planes[b]) else { continue };
+        if same_plane(pa, pb, mesh.faces[b].iter().map(|&v| p(mesh, v)), tol) {
             let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
             if ra != rb {
                 parent[ra] = rb;
@@ -208,15 +266,7 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
             }
         }
     }
-    // a point in the middle of a straight edge, used by no other edge, goes (a corner of a face the edit touched)
-    let mut on_touched = vec![false; mesh.positions.len()];
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        if touched(fi) {
-            for &v in f.iter().chain(mesh.holes_of(fi).iter().flatten()) {
-                on_touched[v as usize] = true;
-            }
-        }
-    }
+    // a point in the middle of a straight edge, used by no other edge, goes (one that may)
     let mut neighbours: HashMap<u32, Vec<u32>> = HashMap::new();
     for f in faces.iter().chain(holes.iter().flatten()) {
         for i in 0..f.len() {
@@ -230,34 +280,21 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
         neighbours.entry(a).or_default().push(b);
         neighbours.entry(b).or_default().push(a);
     }
-    // what an edge carries of its own (its colour, layer, Hide flag and whether it is soft), looked up once a point may go:
-    // the two edges through a point that goes agree on it, and the edge they become keeps it
+    // what an edge carries of its own, looked up once a point may go: the two edges through a point that goes agree on it,
+    // and the edge they become keeps it
     let key = |a: u32, b: u32| (a.min(b), a.max(b));
-    type Lookup = (HashMap<(u32, u32), [u8; 3]>, HashMap<(u32, u32), u16>, HashSet<(u32, u32)>, HashSet<(u32, u32)>);
-    let lookup: std::cell::OnceCell<Lookup> = std::cell::OnceCell::new();
-    let marks = |a: u32, b: u32| {
-        let (colours, edge_layers, hidden_edges, soft) = lookup.get_or_init(|| {
-            (
-                mesh.edge_colors.iter().map(|&([a, b], c)| (key(a, b), c)).collect(),
-                mesh.edge_layers.iter().map(|&([a, b], l)| (key(a, b), l)).collect(),
-                mesh.hidden_edges.iter().map(|&[a, b]| key(a, b)).collect(),
-                mesh.seams.iter().map(|&[a, b]| key(a, b)).collect(),
-            )
-        });
-        let k = key(a, b);
-        (colours.get(&k).copied(), edge_layers.get(&k).copied().unwrap_or(0), hidden_edges.contains(&k), soft.contains(&k))
-    };
+    let lookup: std::cell::OnceCell<Marks> = std::cell::OnceCell::new();
+    let marks =
+        |a: u32, b: u32| lookup.get_or_init(|| Marks::of(&mesh.edge_colors, &mesh.edge_layers, &mesh.hidden_edges, &mesh.seams)).at(a, b);
     let straight = |v: u32| -> bool {
-        if !on_touched[v as usize] {
+        if !may_go(v) {
             return false;
         }
         let mut n = neighbours[&v].clone();
         n.sort_unstable();
         n.dedup();
         let [a, b] = n[..] else { return false };
-        let (d1, d2) = (sub(p(mesh, v), p(mesh, a)), sub(p(mesh, b), p(mesh, v)));
-        let (l1, l2) = (len(d1), len(d2));
-        l1 > 0.0 && l2 > 0.0 && len(cross(d1, d2)) <= tol * (l1 + l2) && dot(d1, d2) > 0.0 && marks(a, v) == marks(v, b)
+        in_line(p(mesh, a), p(mesh, v), p(mesh, b), tol) && marks(a, v) == marks(v, b)
     };
     // each edge joined through points that go, (low end, high end), and one of its pieces
     let mut joined: Vec<((u32, u32), (u32, u32))> = Vec::new();
