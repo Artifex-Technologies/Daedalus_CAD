@@ -19,15 +19,25 @@
 //! - loose lines are wireframe, as other programs show them: POLYLINEs (chained where they meet end to end) in a
 //!   GEOMETRIC_CURVE_SET of each part's GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION;
 //! - soft edges (drawn smooth, so curved surfaces show no facets) are the EDGE_CURVEs of a PRESENTATION_LAYER_ASSIGNMENT
-//!   named "Soft edges", made invisible (INVISIBILITY): edges only, never faces.
+//!   named "Soft edges", made invisible (INVISIBILITY): edges only, never faces;
+//! - the model's layers are STEP's own: a PRESENTATION_LAYER_ASSIGNMENT for each, listing the representation items on it
+//!   (its faces, edges and loose lines' POLYLINEs, a loose line chained only along its own layer; and its copies, each by the
+//!   AXIS2_PLACEMENT_3D it is placed at in the shape holding it, so copies of one part, written once, can be on different
+//!   layers), the layer's colour in its description ("Daedalus layer 196 92 64"); a layer that is off is made invisible
+//!   (INVISIBILITY), what is on it written all the same, inside a Dynamic Component too (there, what is on Layer0 in a group
+//!   takes the group's layer, as the group is not written as one). Layer0 is written only when it is off or has a colour of
+//!   its own, and a layer with nothing on it not at all (a layer lists at least one item; the save names it).
 //!
-//! What STEP has no place for (notes, textures, Dynamic Component formulas, sheet-metal steps) is listed in
+//! What STEP has no place for (notes, textures, Dynamic Component formulas, sheet-metal steps, scenes) is listed in
 //! [`Written::left_out`], for the caller to tell the person.
 //!
 //! Reading takes what this writer writes and STEP from other programs: ADVANCED_FACE or FACE_SURFACE on a PLANE bounded by
 //! lines, polylines, circles, ellipses or B-splines (curved edges in segments, as Daedalus draws circles), faceted B-reps,
-//! assemblies with their placements (MAPPED_ITEM copies too), colours, units, wireframe curves as loose lines, and edges in
-//! the "Soft edges" layer or any layer made invisible as soft edges. Faces on curved surfaces (cylinders, cones, spheres and
+//! assemblies with their placements (MAPPED_ITEM copies too), colours, units, wireframe curves as loose lines, and layers:
+//! each a layer of the model (one named Layer0 is Layer0), off when made invisible, with what it lists on it (a face, an
+//! edge, a curve; a solid, shell or representation with its faces and their edges; a copy by its usage or the axes it is
+//! placed at). Edges in the "Soft edges" layer, and in another program's layer of edges alone made invisible, are soft
+//! edges instead. Faces on curved surfaces (cylinders, cones, spheres and
 //! tori; surfaces of revolution and of linear extrusion; B-spline surfaces, rational ones too; and surfaces offset from any of
 //! these) are read as triangles with corners on the true surface (see `curved`), the edges between them soft so they shade
 //! smooth, the circles on their edges still circles of 24 segments. A face on a B-spline surface that cannot be made on it is
@@ -39,7 +49,7 @@ mod curved;
 mod nurbs;
 
 use crate::{IoError, MeshExporter, MeshImporter};
-use daedalus_core::scene::{Context, Definition, Instance, Scene, Xform};
+use daedalus_core::scene::{layer_color, Context, Definition, Instance, Layer, Scene, Xform, LAYER0};
 use daedalus_core::units::Units;
 use daedalus_core::{Mesh, Paint};
 use std::borrow::Cow;
@@ -270,13 +280,15 @@ struct Part<'s> {
     kind: Kind,
     /// Its own faces, in its own coordinates (metres).
     mesh: Cow<'s, Mesh>,
-    /// What is placed in it: another part, and where (a turn and a move only).
-    children: Vec<(usize, Xform)>,
+    /// What is placed in it: another part, where (a turn and a move only), and the layer the copy is on.
+    children: Vec<(usize, Xform, u16)>,
 }
 
 /// The parts a scene is written as. Part 0 is the model.
 struct Plan<'s> {
     scene: &'s Scene,
+    /// The scene with every layer on, for the Dynamic Components, made the first time one is met while a layer is off.
+    every_layer_on: Option<Scene>,
     parts: Vec<Part<'s>>,
     /// The part made for a definition, as it is (None) or with a scale built in (that linear map's bits).
     made: HashMap<(usize, Option<[u64; 9]>), usize>,
@@ -292,6 +304,7 @@ impl<'s> Plan<'s> {
     fn new(scene: &'s Scene, name: String) -> Plan<'s> {
         let mut plan = Plan {
             scene,
+            every_layer_on: None,
             parts: Vec::new(),
             made: HashMap::new(),
             building: Vec::new(),
@@ -306,8 +319,9 @@ impl<'s> Plan<'s> {
         plan
     }
 
-    /// The parts placed in a context, where (in the coordinates of the part holding them, which has `scale` built in).
-    fn children(&mut self, ctx: &'s Context, scale: Option<&Xform>, depth: usize) -> Vec<(usize, Xform)> {
+    /// The parts placed in a context, where (in the coordinates of the part holding them, which has `scale` built in), and the
+    /// layers the copies are on.
+    fn children(&mut self, ctx: &'s Context, scale: Option<&Xform>, depth: usize) -> Vec<(usize, Xform, u16)> {
         let scene = self.scene;
         let mut out = Vec::new();
         for inst in &ctx.instances {
@@ -317,12 +331,16 @@ impl<'s> Plan<'s> {
             };
             self.reached[inst.def] = true;
             if !d.attributes.is_empty() {
-                // a Dynamic Component: as it is drawn now (its copies, hidden or not, its material), a part of its own
-                let mut mesh = Mesh::new();
-                scene.flatten_instance(inst, &scale.copied().unwrap_or(Xform::IDENTITY), &mut mesh);
+                // a Dynamic Component: as it is drawn now (its copies, hidden or not, its material), a part of its own, the
+                // copy on its layer; with every layer on, so that what is on one that is off is written too, as elsewhere
+                let on = match scene.layers.iter().all(|l| l.visible) {
+                    true => scene,
+                    false => self.every_layer_on.get_or_insert_with(|| crate::every_layer_on(scene)),
+                };
+                let mesh = dynamic(on, inst, &scale.copied().unwrap_or(Xform::IDENTITY));
                 self.dynamic += 1;
                 self.parts.push(Part { name: d.name.clone(), kind: Kind::of(d), mesh: Cow::Owned(mesh), children: Vec::new() });
-                out.push((self.parts.len() - 1, Xform::IDENTITY));
+                out.push((self.parts.len() - 1, Xform::IDENTITY, inst.layer));
                 continue;
             }
             let xf = match scale {
@@ -334,7 +352,7 @@ impl<'s> Plan<'s> {
                 self.reshaped += 1;
             }
             match self.part(inst.def, rest, depth + 1) {
-                Some(p) => out.push((p, place)),
+                Some(p) => out.push((p, place, inst.layer)),
                 None => self.broken += 1,
             }
         }
@@ -381,6 +399,21 @@ impl<'s> Plan<'s> {
     }
 }
 
+/// Dynamic Component copy `inst`, placed by `parent`, as one mesh: what Hide hides left out, and what is on Layer0 in a group
+/// or component inside it put on that one's layer (as DXF writes out what it cannot place), since that group is not written
+/// as one. Inside the copy itself, what is on Layer0 stays there: the copy goes on its own layer whole.
+fn dynamic(scene: &Scene, inst: &Instance, parent: &Xform) -> Mesh {
+    let mut mesh = Mesh::new();
+    for p in scene.instance_pieces(&Instance { layer: 0, ..*inst }, parent) {
+        let mut m = p.placed();
+        if p.layer != 0 {
+            crate::dxf::relayer(&mut m, p.layer);
+        }
+        mesh.append(&m);
+    }
+    mesh
+}
+
 fn linear_bits(xf: &Xform) -> [u64; 9] {
     let m = &xf.0;
     [m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]].map(f64::to_bits)
@@ -420,11 +453,13 @@ fn split(xf: &Xform) -> (Xform, Option<Xform>) {
     (Xform::translation(t), Some(rest))
 }
 
-/// A face ready to write: its loops (the outline first; vertex numbers of its part's mesh), its unit normal, its colour.
+/// A face ready to write: its loops (the outline first; vertex numbers of its part's mesh), its unit normal, its colour and
+/// its layer.
 struct Poly {
     loops: Vec<Vec<u32>>,
     normal: V3,
     rgb: Option<[u8; 3]>,
+    layer: u16,
 }
 
 /// Faces joined edge to edge, written as one shell.
@@ -446,6 +481,8 @@ struct Tally {
     holes_dropped: usize,
     split: usize,
     lines_dropped: usize,
+    /// Layers with nothing written on them.
+    empty_layers: usize,
 }
 
 /// A loop without repeated corners (a corner at the same place as the one before it), or None if fewer than three are left
@@ -487,7 +524,7 @@ fn polys(mesh: &Mesh, tally: &mut Tally) -> (Vec<Poly>, Vec<(u32, u32)>) {
     let mut out = Vec::with_capacity(mesh.faces.len());
     let mut inner = Vec::new();
     for f in 0..mesh.faces.len() {
-        let rgb = mesh.color_of(f).map(|c| c.rgb);
+        let (rgb, layer) = (mesh.color_of(f).map(|c| c.rgb), mesh.layer_of(f));
         let Some(outline) = clean(mesh, &mesh.faces[f]) else {
             tally.degenerate += 1;
             continue;
@@ -520,12 +557,12 @@ fn polys(mesh: &Mesh, tally: &mut Tally) -> (Vec<Poly>, Vec<(u32, u32)>) {
                 let n = area_normal(pos, &t);
                 if let Some(u) = unit(n).filter(|_| length(n) > 1e-12 * size * size) {
                     inner.extend((0..3).map(|i| key(t[i], t[(i + 1) % 3])).filter(|e| !own.contains(e)));
-                    out.push(Poly { loops: vec![t], normal: u, rgb });
+                    out.push(Poly { loops: vec![t], normal: u, rgb, layer });
                 }
             }
             continue;
         }
-        out.push(Poly { loops, normal: u, rgb });
+        out.push(Poly { loops, normal: u, rgb, layer });
     }
     (out, inner)
 }
@@ -683,11 +720,16 @@ struct Writer {
     styled: Vec<u64>,
     /// EDGE_CURVEs drawn smooth (soft edges), for the "Soft edges" layer.
     soft: Vec<u64>,
+    /// What is on each of the model's layers, by its number: faces, edges, loose lines' polylines and the axes copies are
+    /// placed at.
+    layered: BTreeMap<u16, Vec<u64>>,
 }
 
 /// The layer that holds the soft edges (made invisible), and what it says about them.
 const SOFT_LAYER: &str = "Soft edges";
 const SOFT_NOTE: &str = "edges drawn smooth: the faces on either side show as one surface";
+/// How the description of a layer of the model begins, its colour after it (red, green and blue, 0 to 255).
+const OUR_LAYER: &str = "Daedalus layer";
 
 /// `(#1,#2,#3)`
 fn id_list(ids: &[u64]) -> String {
@@ -713,6 +755,7 @@ impl Writer {
             looks: HashMap::new(),
             styled: Vec::new(),
             soft: Vec::new(),
+            layered: BTreeMap::new(),
         }
     }
 
@@ -791,15 +834,17 @@ impl Writer {
 
     /// A mesh's faces as solids and other shells (for an ADVANCED_BREP_SHAPE_REPRESENTATION and a surface model), and its
     /// loose lines as a GEOMETRIC_CURVE_SET (for a wireframe representation). Its soft edges are kept for the "Soft edges"
-    /// layer.
+    /// layer, and what is on each layer for that layer.
     fn geometry(&mut self, mesh: &Mesh, tally: &mut Tally) -> (Vec<u64>, Vec<u64>, Option<u64>) {
         let (polys, inner) = polys(mesh, tally);
         // soft: the mesh's own soft edges, and those inside a face written as triangles
         let soft: HashSet<(u32, u32)> = mesh.seams.iter().map(|&[a, b]| (a.min(b), a.max(b))).chain(inner).collect();
+        // the layer of each edge and loose line not on Layer0 (the first the mesh gives for one, as `Mesh::edge_layer` does)
+        let edge_layers: HashMap<(u32, u32), u16> = mesh.edge_layers.iter().rev().map(|&([a, b], l)| ((a.min(b), a.max(b)), l)).collect();
         let mut points: HashMap<u32, u64> = HashMap::new();
         let (mut solids, mut others) = (Vec::new(), Vec::new());
         for shell in shells(mesh, &polys) {
-            let s = self.shell(mesh, &polys, &shell, &mut points, &soft);
+            let s = self.shell(mesh, &polys, &shell, &mut points, &soft, &edge_layers);
             tally.faces += shell.faces.len();
             if shell.solid {
                 solids.push(self.add(format_args!("MANIFOLD_SOLID_BREP('',#{s})")));
@@ -809,13 +854,19 @@ impl Writer {
                 tally.shells += 1;
             }
         }
-        let wire = self.wireframe(mesh, &mut points, tally);
+        let wire = self.wireframe(mesh, &mut points, tally, &edge_layers);
         (solids, others, wire)
     }
 
-    /// A mesh's loose lines, as POLYLINEs (chained where they meet end to end) in one GEOMETRIC_CURVE_SET; their corners are
-    /// the same CARTESIAN_POINTs as the faces' where they meet them.
-    fn wireframe(&mut self, mesh: &Mesh, points: &mut HashMap<u32, u64>, tally: &mut Tally) -> Option<u64> {
+    /// A mesh's loose lines, as POLYLINEs (chained where they meet end to end along one layer) in one GEOMETRIC_CURVE_SET;
+    /// their corners are the same CARTESIAN_POINTs as the faces' where they meet them.
+    fn wireframe(
+        &mut self,
+        mesh: &Mesh,
+        points: &mut HashMap<u32, u64>,
+        tally: &mut Tally,
+        edge_layers: &HashMap<(u32, u32), u16>,
+    ) -> Option<u64> {
         let pos = &mesh.positions;
         let n = pos.len();
         let lines: Vec<[u32; 2]> = mesh
@@ -828,10 +879,18 @@ impl Writer {
         if lines.is_empty() {
             return None;
         }
+        let mut on: BTreeMap<u16, Vec<[u32; 2]>> = BTreeMap::new();
+        for [a, b] in lines {
+            on.entry(edge_layers.get(&(a.min(b), a.max(b))).copied().unwrap_or(0)).or_default().push([a, b]);
+        }
         let mut curves = Vec::new();
-        for chain in chains(&lines) {
-            let corners: Vec<u64> = chain.iter().map(|&v| self.cartesian(mesh, v, points)).collect();
-            curves.push(self.add(format_args!("POLYLINE('',{})", id_list(&corners))));
+        for (layer, lines) in on {
+            for chain in chains(&lines) {
+                let corners: Vec<u64> = chain.iter().map(|&v| self.cartesian(mesh, v, points)).collect();
+                let curve = self.add(format_args!("POLYLINE('',{})", id_list(&corners)));
+                curves.push(curve);
+                self.layered.entry(layer).or_default().push(curve);
+            }
         }
         Some(self.add(format_args!("GEOMETRIC_CURVE_SET('',{})", id_list(&curves))))
     }
@@ -869,8 +928,16 @@ impl Writer {
     }
 
     /// One shell: its faces, each edge and corner written once (a shell's own; its points are shared with the part's other
-    /// shells). Its edges in `soft` go to the soft-edges layer.
-    fn shell(&mut self, mesh: &Mesh, polys: &[Poly], shell: &Shell, points: &mut HashMap<u32, u64>, soft: &HashSet<(u32, u32)>) -> u64 {
+    /// shells). Its edges in `soft` go to the soft-edges layer; its faces, and its edges in `edge_layers`, to their layers.
+    fn shell(
+        &mut self,
+        mesh: &Mesh,
+        polys: &[Poly],
+        shell: &Shell,
+        points: &mut HashMap<u32, u64>,
+        soft: &HashSet<(u32, u32)>,
+        edge_layers: &HashMap<(u32, u32), u16>,
+    ) -> u64 {
         let mut vertices: HashMap<u32, u64> = HashMap::new();
         let mut edges: HashMap<(u32, u32), u64> = HashMap::new();
         let mut faces = Vec::with_capacity(shell.faces.len());
@@ -889,6 +956,9 @@ impl Writer {
                             edges.insert(key, e);
                             if soft.contains(&key) {
                                 self.soft.push(e);
+                            }
+                            if let Some(&l) = edge_layers.get(&key) {
+                                self.layered.entry(l).or_default().push(e);
                             }
                             e
                         }
@@ -910,6 +980,7 @@ impl Writer {
             if let Some(rgb) = p.rgb {
                 self.paint(face, rgb);
             }
+            self.layered.entry(p.layer).or_default().push(face);
             faces.push(face);
         }
         let kind = if shell.closed { "CLOSED_SHELL" } else { "OPEN_SHELL" };
@@ -976,7 +1047,11 @@ pub fn write(scene: &Scene, opts: &WriteOptions) -> Result<Written, IoError> {
         let (solids, shells, wire) = w.geometry(&part.mesh, &mut tally);
         // its shape: its own axes, where each part in it is placed, and its solids and surfaces beside them
         let origin = w.placement([0.0; 3], Z, X);
-        let placed: Vec<u64> = part.children.iter().map(|(_, xf)| w.placement(xf.origin(), column(xf, 2), column(xf, 0))).collect();
+        let placed: Vec<u64> = part.children.iter().map(|(_, xf, _)| w.placement(xf.origin(), column(xf, 2), column(xf, 0))).collect();
+        // a copy is on its layer by the axes it is placed at: its own, where its part is written once for every copy
+        for (&at, &(_, _, layer)) in placed.iter().zip(&part.children) {
+            w.layered.entry(layer).or_default().push(at);
+        }
         let items: Vec<u64> = std::iter::once(origin).chain(placed.iter().copied()).collect();
         let shape = w.add(format_args!("SHAPE_REPRESENTATION('',{},#{ctx})", id_list(&items)));
         if !solids.is_empty() {
@@ -1006,7 +1081,7 @@ pub fn write(scene: &Scene, opts: &WriteOptions) -> Result<Written, IoError> {
     // every copy: its part, used in the part holding it, its axes taken to where it is placed
     let mut usage = 0;
     for &pi in &order {
-        for (k, &(c, _)) in plan.parts[pi].children.iter().enumerate() {
+        for (k, &(c, _, _)) in plan.parts[pi].children.iter().enumerate() {
             let (Some(holder), Some(child)) = (&ids[pi], &ids[c]) else { continue };
             let (holder_def, holder_shape, at) = (holder.definition, holder.shape, holder.placed[k]);
             let (child_def, child_shape, child_origin) = (child.definition, child.shape, child.origin);
@@ -1030,6 +1105,25 @@ pub fn write(scene: &Scene, opts: &WriteOptions) -> Result<Written, IoError> {
         let layer = w.add(format_args!("PRESENTATION_LAYER_ASSIGNMENT({},{},{})", string(SOFT_LAYER), string(SOFT_NOTE), id_list(&soft)));
         w.add(format_args!("INVISIBILITY((#{layer}))"));
     }
+    // the model's layers: what is on each, its colour, made invisible when it is off; Layer0 only when it is off or has a
+    // colour of its own (what is on no layer is on it anyway)
+    let layered = std::mem::take(&mut w.layered);
+    let wanted = |l: usize| scene.layers.get(l).is_some_and(|x| l != 0 || !x.visible || x.color != layer_color(0));
+    let mut off = Vec::new();
+    for (&l, items) in layered.iter().filter(|(&l, _)| wanted(l as usize)) {
+        let layer = &scene.layers[l as usize];
+        let name = if l == 0 { LAYER0 } else { layer.name.as_str() };
+        let [r, g, b] = layer.color;
+        let description = format!("{OUR_LAYER} {r} {g} {b}");
+        let a = w.add(format_args!("PRESENTATION_LAYER_ASSIGNMENT({},{},{})", string(name), string(&description), id_list(items)));
+        if !layer.visible {
+            off.push(a);
+        }
+    }
+    if !off.is_empty() {
+        w.add(format_args!("INVISIBILITY({})", id_list(&off)));
+    }
+    tally.empty_layers = (0..scene.layers.len()).filter(|&l| wanted(l) && !layered.contains_key(&(l as u16))).count();
     w.add(format_args!("PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,{})", id_list(&products)));
 
     let mut text = String::with_capacity(w.data.len() + 512);
@@ -1071,10 +1165,8 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
     if !n.axes.is_default() {
         out.push("the drawing axes".into());
     }
-    // a STEP file has layers of its own, but Daedalus writes none (besides the soft edges'): what is on them is written
-    // together (a save leaves out what is on a layer that is off first, as what Hide hides: `save_scene_with`)
-    if scene.has_layers() {
-        out.push(format!("layers ({}, everything is written together)", count(scene.layers.len(), "layer", "layers")));
+    if tally.empty_layers > 0 {
+        out.push(format!("{} (STEP keeps a layer only with something on it)", count(tally.empty_layers, "empty layer", "empty layers")));
     }
     if !scene.pages.is_empty() {
         out.push(count(scene.pages.len(), "scene", "scenes"));
@@ -1772,7 +1864,7 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
         for rep in reps {
             r.rep_items(rep, &mut b, 0);
         }
-        scene.root = Context { mesh: b.mesh, instances: b.instances };
+        scene.root = b.finish();
     } else {
         let children: HashSet<u64> = index.usages.iter().map(|u| u.2).collect();
         let roots: Vec<u64> = index.pds.iter().copied().filter(|pd| !children.contains(pd)).collect();
@@ -1800,6 +1892,8 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
         }
     }
     scene.defs = std::mem::take(&mut r.defs);
+    scene.layers.clone_from(&index.layers);
+    scene.sync_layers();
     if let Some(d) = holds_itself(&scene) {
         return Err(IoError::Parse(format!("the assembly is a loop: {:?} holds itself", scene.defs[d].name)));
     }
@@ -1877,16 +1971,20 @@ struct Index {
     styled: Vec<(u64, bool)>,
     /// Representations used by MAPPED_ITEMs (read through them, not on their own).
     mapped: HashSet<u64>,
-    /// What is drawn smooth or not at all: the items of the "Soft edges" layer and of any layer made invisible (of them,
-    /// edges become soft edges).
+    /// What is drawn smooth: the items of the "Soft edges" layer, and of another program's layer of edges alone made
+    /// invisible (of them, edges become soft edges).
     soft: HashSet<u64>,
+    /// The model's layers the file's other layers are (Layer0 first, always there), and the layer each item they list is on
+    /// (the first one that lists it).
+    layers: Vec<Layer>,
+    layer_of: HashMap<u64, u16>,
 }
 
 impl Index {
     fn of(file: &File) -> Index {
         let mut x = Index::default();
-        let mut layers: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut hidden: Vec<u64> = Vec::new();
+        let mut assignments: Vec<(u64, &[P])> = Vec::new();
+        let mut hidden: HashSet<u64> = HashSet::new();
         let link = |x: &mut Index, a: Option<u64>, b: Option<u64>| {
             if let (Some(a), Some(b)) = (a, b) {
                 x.linked.entry(a).or_default().push(b);
@@ -1927,12 +2025,7 @@ impl Index {
                             x.mapped.insert(r);
                         }
                     }
-                    "PRESENTATION_LAYER_ASSIGNMENT" => {
-                        layers.insert(id, ids(p, 2).collect::<Vec<u64>>());
-                        if text(p, 0).trim().eq_ignore_ascii_case(SOFT_LAYER) {
-                            x.soft.extend(ids(p, 2));
-                        }
-                    }
+                    "PRESENTATION_LAYER_ASSIGNMENT" => assignments.push((id, p)),
                     "INVISIBILITY" => hidden.extend(ids(p, 0)),
                     _ => {}
                 },
@@ -1951,10 +2044,40 @@ impl Index {
                 }
             }
         }
-        // a layer made invisible: its edges are not drawn either
-        for l in hidden {
-            if let Some(items) = layers.get(&l) {
-                x.soft.extend(items.iter().copied());
+        x.layers = vec![Layer::new(LAYER0, true, 0)];
+        let edge = |i: &u64| matches!(file.simple(*i), Some(("EDGE_CURVE" | "EDGE" | "ORIENTED_EDGE" | "SUBEDGE", _)));
+        for (id, p) in assignments {
+            let items: Vec<u64> = ids(p, 2).collect();
+            let words: Vec<&str> = text(p, 1).split_whitespace().collect();
+            let ours = words.iter().take(2).copied().eq(OUR_LAYER.split(' '));
+            let off = hidden.contains(&id);
+            let name = text(p, 0).trim();
+            // the soft edges, and edges another program hides by a layer of their own: not drawn, so drawn smooth
+            if !ours && (name.eq_ignore_ascii_case(SOFT_LAYER) || (off && items.iter().all(edge))) {
+                x.soft.extend(items);
+                continue;
+            }
+            // one layer of the model for each name (as Daedalus names them: in any case the same), a nameless one named
+            // after its place
+            let name = if name.is_empty() { format!("Layer {}", x.layers.len()) } else { name.to_string() };
+            let n = match x.layers.iter().position(|l| l.name.eq_ignore_ascii_case(&name)) {
+                Some(n) => n,
+                // past the most layers a model can have: what is on the rest stays on Layer0
+                None if x.layers.len() > u16::MAX as usize => continue,
+                None => {
+                    x.layers.push(Layer::new(name, true, x.layers.len()));
+                    x.layers.len() - 1
+                }
+            };
+            let rgb: Option<Vec<u8>> = words.get(2..5).and_then(|c| c.iter().map(|w| w.parse().ok()).collect());
+            if let (true, Some(&[r, g, b])) = (ours, rgb.as_deref()) {
+                x.layers[n].color = [r, g, b];
+            }
+            if off {
+                x.layers[n].visible = false;
+            }
+            for i in items {
+                x.layer_of.entry(i).or_insert(n as u16);
             }
         }
         x
@@ -1975,6 +2098,35 @@ struct Builder {
     edges: HashMap<u64, EdgeRead>,
     /// Soft edges already marked (two faces share each).
     soft_done: HashSet<u64>,
+    /// The layer of each edge and loose line not on Layer0, by its ends (low, high): the first one found.
+    edge_layers: BTreeMap<(u32, u32), u16>,
+}
+
+impl Builder {
+    /// Puts the segments of `run` (an edge or a curve, vertex after vertex) on `layer`, those not on one already.
+    fn layer_run(&mut self, run: &[u32], layer: u16) {
+        if layer != 0 {
+            for w in run.windows(2).filter(|w| w[0] != w[1]) {
+                self.edge_layers.entry((w[0].min(w[1]), w[0].max(w[1]))).or_insert(layer);
+            }
+        }
+    }
+
+    /// The geometry read, as a context.
+    fn finish(mut self) -> Context {
+        self.mesh.edge_layers = self.edge_layers.into_iter().map(|((a, b), l)| ([a, b], l)).collect();
+        Context { mesh: self.mesh, instances: self.instances }
+    }
+}
+
+/// What a face or a curve takes from the items round it: a colour, the layer it is on, and the layer its edges go on when
+/// they are on none of their own: that of a solid, shell or representation on a layer, which holds its edges too (a face on
+/// a layer by itself has only itself on it, as Daedalus keeps faces and edges on layers apart).
+#[derive(Debug, Clone, Copy, Default)]
+struct Look {
+    colour: Option<[u8; 3]>,
+    layer: u16,
+    edges: u16,
 }
 
 struct Reader<'f> {
@@ -2033,6 +2185,22 @@ impl<'f> Reader<'f> {
 
     fn note(&mut self, what: &str) {
         *self.notes.entry(what.to_string()).or_default() += 1;
+    }
+
+    /// The layer an item is on, if a layer lists it.
+    fn layer(&self, id: u64) -> Option<u16> {
+        self.index.layer_of.get(&id).copied()
+    }
+
+    /// What item `id` takes from `around`, with its own colour and layer where it has them; `whole`: an item that holds its
+    /// edges (see [`Look`]).
+    fn look(&self, id: u64, around: Look, whole: bool) -> Look {
+        let layer = self.layer(id);
+        Look {
+            colour: self.colour.get(&id).copied().or(around.colour),
+            layer: layer.unwrap_or(around.layer),
+            edges: if whole { layer.unwrap_or(around.edges) } else { around.edges },
+        }
     }
 
     /// A STYLED_ITEM's surface colour: through its presentation styles to a COLOUR_RGB or a pre-defined colour.
@@ -2224,17 +2392,20 @@ impl<'f> Reader<'f> {
         let x = self.index;
         for &(usage, held) in x.used_in.get(&pd).into_iter().flatten() {
             let Some(&def) = def_of.get(&held) else { continue };
-            let xf = self.usage_placement(usage, held).unwrap_or_else(|| {
+            let (xf, at) = self.usage_placement(usage, held).unwrap_or_else(|| {
                 self.note("parts with no placement given (put at the origin)");
-                Xform::IDENTITY
+                (Xform::IDENTITY, None)
             });
-            b.instances.push(Instance { def, xf, hidden: false, layer: 0 });
+            // the copy's layer: the usage's, or that of the axes it is placed at
+            let layer = self.layer(usage).or_else(|| at.and_then(|a| self.layer(a))).unwrap_or(0);
+            b.instances.push(Instance { def, xf, hidden: false, layer });
         }
-        Context { mesh: b.mesh, instances: b.instances }
+        b.finish()
     }
 
-    /// Where a usage places the part it uses, in the coordinates of the one holding it.
-    fn usage_placement(&mut self, usage: u64, held: u64) -> Option<Xform> {
+    /// Where a usage places the part it uses, in the coordinates of the one holding it, and the axes it is placed at there
+    /// when an ITEM_DEFINED_TRANSFORMATION names them (that copy's own, in the shape holding it).
+    fn usage_placement(&mut self, usage: u64, held: u64) -> Option<(Xform, Option<u64>)> {
         let f = self.f;
         let x = self.index;
         let relation = x.shapes_of.get(&usage)?.iter().find_map(|s| x.placed_by.get(s).copied())?;
@@ -2242,19 +2413,20 @@ impl<'f> Reader<'f> {
         let (r1, r2) = (at(rel, 2)?, at(rel, 3)?);
         let op = f.rec(relation, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").and_then(|p| at(p, 0))?;
         let (s1, s2) = (self.rep_scale(r1), self.rep_scale(r2));
-        let t = match f.rec(op, "ITEM_DEFINED_TRANSFORMATION") {
+        let (t, items) = match f.rec(op, "ITEM_DEFINED_TRANSFORMATION") {
             Some(p) => {
-                let (a1, a2) = (self.axes(at(p, 2)?, s1), self.axes(at(p, 3)?, s2));
-                a2.after(&a1.inverse()?)
+                let (i1, i2) = (at(p, 2)?, at(p, 3)?);
+                let (a1, a2) = (self.axes(i1, s1), self.axes(i2, s2));
+                (a2.after(&a1.inverse()?), Some((i1, i2)))
             }
-            None => self.operator(op, s2)?,
+            None => (self.operator(op, s2)?, None),
         };
         // the part's own shape first, the holder's second; some programs write them the other way round
         let own = self.reps(held);
         if !own.contains(&r1) && own.contains(&r2) {
-            t.inverse()
+            Some((t.inverse()?, items.map(|i| i.0)))
         } else {
-            Some(t)
+            Some((t, items.map(|i| i.1)))
         }
     }
 
@@ -2310,15 +2482,15 @@ impl<'f> Reader<'f> {
     fn rep_items(&mut self, rep: u64, b: &mut Builder, depth: usize) {
         let Some(p) = self.rep_params(rep) else { return };
         let scale = self.rep_scale(rep);
-        let colour = self.colour.get(&rep).copied();
+        let look = self.look(rep, Look::default(), true);
         for item in ids(p, 1) {
-            self.item(item, scale, b, colour, depth);
+            self.item(item, scale, b, look, depth);
         }
     }
 
-    fn item(&mut self, id: u64, scale: Scale, b: &mut Builder, colour: Option<[u8; 3]>, depth: usize) {
+    fn item(&mut self, id: u64, scale: Scale, b: &mut Builder, look: Look, depth: usize) {
         let f = self.f;
-        let colour = self.colour.get(&id).copied().or(colour);
+        let look = self.look(id, look, true);
         let Some((kind, p)) = f.simple(id) else {
             let t = f.type_name(id);
             self.skip(format!("items of type {t}"));
@@ -2327,24 +2499,30 @@ impl<'f> Reader<'f> {
         match kind {
             "MANIFOLD_SOLID_BREP" | "FACETED_BREP" => {
                 if let Some(s) = at(p, 1) {
-                    self.shell(s, false, scale, b, colour, 0);
+                    self.shell(s, false, scale, b, look, 0);
                 }
             }
             "BREP_WITH_VOIDS" => {
                 for s in at(p, 1).into_iter().chain(ids(p, 2)) {
-                    self.shell(s, false, scale, b, colour, 0);
+                    self.shell(s, false, scale, b, look, 0);
                 }
             }
             "SHELL_BASED_SURFACE_MODEL" | "FACE_BASED_SURFACE_MODEL" => {
                 for s in ids(p, 1) {
-                    self.shell(s, false, scale, b, colour, 0);
+                    self.shell(s, false, scale, b, look, 0);
                 }
             }
-            "MAPPED_ITEM" => self.mapped(p, scale, b, depth),
-            // wireframe: loose lines
+            "MAPPED_ITEM" => self.mapped(p, scale, b, depth, look.layer),
+            // wireframe: loose lines, each curve's on its layer
             "GEOMETRIC_CURVE_SET" | "GEOMETRIC_SET" => {
                 for c in ids(p, 1) {
+                    let from = b.mesh.lines.len();
                     self.wire(c, scale, b);
+                    let layer = self.look(c, look, true).layer;
+                    for k in from..b.mesh.lines.len() {
+                        let line = b.mesh.lines[k];
+                        b.layer_run(&line, layer);
+                    }
                 }
             }
             // placements and points: nothing to draw
@@ -2436,8 +2614,9 @@ impl<'f> Reader<'f> {
         self.skip(format!("wireframe curves of type {t}"));
     }
 
-    /// A MAPPED_ITEM: a copy of another representation, placed; that representation becomes a component, read once.
-    fn mapped(&mut self, p: &[P], scale: Scale, b: &mut Builder, depth: usize) {
+    /// A MAPPED_ITEM: a copy of another representation, placed, on `layer`; that representation becomes a component, read
+    /// once.
+    fn mapped(&mut self, p: &[P], scale: Scale, b: &mut Builder, depth: usize, layer: u16) {
         let f = self.f;
         let Some(q) = at(p, 1).and_then(|m| f.rec(m, "REPRESENTATION_MAP")) else { return };
         let (Some(origin), Some(rep)) = (at(q, 0), at(q, 1)) else { return };
@@ -2465,7 +2644,7 @@ impl<'f> Reader<'f> {
                 let mut inner = Builder::default();
                 self.rep_items(rep, &mut inner, depth + 1);
                 self.building.pop();
-                self.defs[d].ctx = Context { mesh: inner.mesh, instances: inner.instances };
+                self.defs[d].ctx = inner.finish();
                 d
             }
         };
@@ -2479,23 +2658,23 @@ impl<'f> Reader<'f> {
             Some(inv) => to.after(&inv),
             None => to,
         };
-        b.instances.push(Instance { def, xf, hidden: false, layer: 0 });
+        b.instances.push(Instance { def, xf, hidden: false, layer });
     }
 
     /// A shell's faces (`flip`: used the other way round, as an inner void or an oriented shell may be).
-    fn shell(&mut self, id: u64, flip: bool, scale: Scale, b: &mut Builder, colour: Option<[u8; 3]>, depth: usize) {
+    fn shell(&mut self, id: u64, flip: bool, scale: Scale, b: &mut Builder, look: Look, depth: usize) {
         let f = self.f;
-        let colour = self.colour.get(&id).copied().or(colour);
+        let look = self.look(id, look, true);
         match f.simple(id) {
             Some(("CLOSED_SHELL" | "OPEN_SHELL" | "CONNECTED_FACE_SET", p)) => {
                 for face in ids(p, 1) {
-                    self.face(face, flip, scale, b, colour, 0);
+                    self.face(face, flip, scale, b, look, 0);
                 }
             }
             Some(("ORIENTED_CLOSED_SHELL" | "ORIENTED_OPEN_SHELL", p)) if depth < 8 => {
                 if let Some(e) = at(p, 2) {
                     let along = flag(p, 3).unwrap_or(true);
-                    self.shell(e, flip != !along, scale, b, colour, depth + 1);
+                    self.shell(e, flip != !along, scale, b, look, depth + 1);
                 }
             }
             _ => {
@@ -2505,14 +2684,14 @@ impl<'f> Reader<'f> {
         }
     }
 
-    fn face(&mut self, id: u64, flip: bool, scale: Scale, b: &mut Builder, colour: Option<[u8; 3]>, depth: usize) {
+    fn face(&mut self, id: u64, flip: bool, scale: Scale, b: &mut Builder, look: Look, depth: usize) {
         let f = self.f;
-        let colour = self.colour.get(&id).copied().or(colour);
+        let look = self.look(id, look, false);
         match f.simple(id) {
             Some(("ORIENTED_FACE", p)) if depth < 8 => {
                 if let Some(e) = at(p, 2) {
                     let along = flag(p, 3).unwrap_or(true);
-                    self.face(e, flip != !along, scale, b, colour, depth + 1);
+                    self.face(e, flip != !along, scale, b, look, depth + 1);
                 }
             }
             Some(("ADVANCED_FACE" | "FACE_SURFACE", p)) => {
@@ -2523,7 +2702,7 @@ impl<'f> Reader<'f> {
                         Err(t) => {
                             let surface = self.surface(s, scale, 0);
                             let why = match &surface {
-                                Some(surface) => match self.curved_face(list(p, 1), surface, same, flip, scale, b, colour) {
+                                Some(surface) => match self.curved_face(list(p, 1), surface, same, flip, scale, b, look) {
                                     Ok(()) => return,
                                     Err(why) => why,
                                 },
@@ -2534,7 +2713,7 @@ impl<'f> Reader<'f> {
                                 // already run round the face's own normal (same_sense included), so only a face used
                                 // turned is turned
                                 self.note(&format!("faces on B-spline surfaces made from their outline only ({why})"));
-                                return self.add_face(list(p, 1), None, flip, scale, b, colour);
+                                return self.add_face(list(p, 1), None, flip, scale, b, look);
                             }
                             return match surface {
                                 Some(surface) => self.skip(format!("faces on {} that could not be made ({why})", surface.name())),
@@ -2546,9 +2725,9 @@ impl<'f> Reader<'f> {
                 };
                 // the face's own normal: its surface's, turned when it says so, and again when it is used turned
                 let normal = if same != flip { normal } else { times(normal, -1.0) };
-                self.add_face(list(p, 1), Some(normal), flip, scale, b, colour);
+                self.add_face(list(p, 1), Some(normal), flip, scale, b, look);
             }
-            Some(("FACE", p)) => self.add_face(list(p, 1), None, flip, scale, b, colour),
+            Some(("FACE", p)) => self.add_face(list(p, 1), None, flip, scale, b, look),
             _ => {
                 let t = f.type_name(id);
                 self.skip(format!("faces of type {t}"));
@@ -2772,7 +2951,7 @@ impl<'f> Reader<'f> {
         flip: bool,
         scale: Scale,
         b: &mut Builder,
-        colour: Option<[u8; 3]>,
+        look: Look,
     ) -> Result<(), String> {
         let f = self.f;
         let mut rings: Vec<Vec<u32>> = Vec::new();
@@ -2821,22 +3000,31 @@ impl<'f> Reader<'f> {
         for t in tris {
             let face = b.mesh.faces.len();
             b.mesh.add_face(if out { vec![t[0], t[1], t[2]] } else { vec![t[0], t[2], t[1]] });
-            if let Some(c) = colour {
+            if let Some(c) = look.colour {
                 b.mesh.set_color(face, Some(Paint::from(c)));
             }
+            b.mesh.set_layer(face, look.layer);
         }
         let mut inner: Vec<[u32; 2]> = shared.into_iter().filter(|(_, n)| *n >= 2).map(|((x, y), _)| [x, y]).collect();
         inner.sort_unstable();
         b.mesh.seams.extend(inner);
-        for e in used {
-            if self.index.soft.contains(&e) && b.soft_done.insert(e) {
-                if let Some(Ok((start, end, along))) = b.edges.get(&e) {
-                    let run: Vec<u32> = std::iter::once(*start).chain(along.iter().copied()).chain(std::iter::once(*end)).collect();
-                    b.mesh.seams.extend(run.windows(2).filter(|w| w[0] != w[1]).map(|w| [w[0], w[1]]));
-                }
-            }
-        }
+        self.mark_edges(&used, look, b);
         Ok(())
+    }
+
+    /// The edges a face runs along, as read: soft again when drawn smooth (each segment of one; the faces either side share
+    /// it: marked once), and on their layer, or on the one round the face that holds its edges.
+    fn mark_edges(&self, used: &[u64], look: Look, b: &mut Builder) {
+        for &e in used {
+            let soft = self.index.soft.contains(&e) && b.soft_done.insert(e);
+            let layer = self.layer(e).unwrap_or(look.edges);
+            let Some(Ok((start, end, along))) = b.edges.get(&e).filter(|_| soft || layer != 0) else { continue };
+            let run: Vec<u32> = std::iter::once(*start).chain(along.iter().copied()).chain(std::iter::once(*end)).collect();
+            if soft {
+                b.mesh.seams.extend(run.windows(2).filter(|w| w[0] != w[1]).map(|w| [w[0], w[1]]));
+            }
+            b.layer_run(&run, layer);
+        }
     }
 
     /// The normal of a flat surface (a PLANE, maybe trimmed or offset), or the kind of surface it is if it is not flat.
@@ -2859,7 +3047,7 @@ impl<'f> Reader<'f> {
 
     /// A face from its bounds: the outline wound counter-clockwise about its normal and its holes the other way, as Daedalus
     /// keeps faces (the normal: the surface's; for a FACE with no surface, its outline's).
-    fn add_face(&mut self, bounds: &[P], normal: Option<V3>, flip: bool, scale: Scale, b: &mut Builder, colour: Option<[u8; 3]>) {
+    fn add_face(&mut self, bounds: &[P], normal: Option<V3>, flip: bool, scale: Scale, b: &mut Builder, look: Look) {
         let f = self.f;
         let mut outer: Option<Vec<u32>> = None;
         let mut rings: Vec<Vec<u32>> = Vec::new();
@@ -2927,18 +3115,11 @@ impl<'f> Reader<'f> {
         let face = b.mesh.faces.len();
         b.mesh.add_face(outer);
         b.mesh.set_holes(face, rings);
-        if let Some(c) = colour {
+        if let Some(c) = look.colour {
             b.mesh.set_color(face, Some(Paint::from(c)));
         }
-        // its edges drawn smooth: soft edges again, each segment of one (the faces either side share it: marked once)
-        for e in used {
-            if self.index.soft.contains(&e) && b.soft_done.insert(e) {
-                if let Some(Ok((start, end, along))) = b.edges.get(&e) {
-                    let run: Vec<u32> = std::iter::once(*start).chain(along.iter().copied()).chain(std::iter::once(*end)).collect();
-                    b.mesh.seams.extend(run.windows(2).filter(|w| w[0] != w[1]).map(|w| [w[0], w[1]]));
-                }
-            }
-        }
+        b.mesh.set_layer(face, look.layer);
+        self.mark_edges(&used, look, b);
     }
 
     /// A loop's vertices in order, or what kind of edge or loop could not be read (None: a loop of no length, a VERTEX_LOOP);
@@ -3618,6 +3799,37 @@ mod tests {
         assert_same_faces(&drawn, &read_back(&w).scene.flatten());
     }
 
+    /// DAE-91: a Dynamic Component copy is written whole whichever layers are off, Layer0 too, as the rest of the model is:
+    /// what is on a layer that is off in it stays on that layer, and what is on Layer0 in a group inside it goes on the
+    /// group's layer.
+    #[test]
+    fn a_dynamic_component_keeps_what_is_on_a_layer_that_is_off() {
+        let a = |name: &str, formula: &str| Attribute { name: name.into(), formula: formula.into(), label: None };
+        // a post (a Dynamic Component) with a face on Lids and a knob in it, a group on Knobs; its copy on Posts
+        let mut post = cube(1.0);
+        post.set_layer(0, 2);
+        let knob = Instance { def: 1, xf: Xform::translation([0.4, 0.4, 1.0]), hidden: false, layer: 3 };
+        let mut post = def("Post", true, post, vec![knob]);
+        post.attributes = vec![a("Material", "#00ff00")];
+        let mut s = Scene { defs: vec![post, def("Knob", false, cube(0.2), Vec::new())], ..Default::default() };
+        s.layers.extend([Layer::new("Posts", true, 1), Layer::new("Lids", false, 2), Layer::new("Knobs", false, 3)]);
+        s.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 1 }];
+        for layer0 in [true, false] {
+            s.layers[0].visible = layer0;
+            s.sync_layers();
+            let w = written(&s);
+            assert!(w.left_out.contains(&"Dynamic Component attributes (1 copy written as they are drawn now)".to_string()));
+            let back = read_back(&w).scene;
+            assert_eq!(back.layers, s.layers, "Layer0 on: {layer0}");
+            assert_eq!(back.root.instances.iter().map(|i| i.layer).collect::<Vec<_>>(), [1], "the copy on Posts");
+            let m = &back.defs[back.root.instances[0].def].ctx.mesh;
+            let on = |l: u16| (0..m.faces.len()).filter(|&f| m.layer_of(f) == l).count();
+            assert_eq!((m.faces.len(), on(0), on(2), on(3)), (12, 5, 1, 6), "the post with its lid and the knob, Layer0 on: {layer0}");
+            let hidden = (0..m.faces.len()).filter(|&f| m.is_hidden(f)).count();
+            assert_eq!(hidden, if layer0 { 7 } else { 12 }, "what is on a layer that is off is hidden");
+        }
+    }
+
     #[test]
     fn lengths_are_in_the_units_asked_for() {
         let m = cube(0.0254);
@@ -3726,6 +3938,109 @@ mod tests {
         assert_eq!(pairs(&back, &back.lines), pairs(&flat, &flat.lines));
     }
 
+    /// Each face by its corners with the layer it is on, and each edge and loose line on a layer besides Layer0 by its ends
+    /// with that layer: in an order that survives a write and a read.
+    type OnLayers = (Vec<(Vec<[i64; 3]>, u16)>, Vec<([[i64; 3]; 2], u16)>);
+
+    fn on_layers(m: &Mesh) -> OnLayers {
+        let mut faces: Vec<(Vec<[i64; 3]>, u16)> = (0..m.faces.len())
+            .map(|f| {
+                let mut c: Vec<[i64; 3]> = m.faces[f].iter().map(|&v| key(m.positions[v as usize])).collect();
+                c.sort_unstable();
+                (c, m.layer_of(f))
+            })
+            .collect();
+        faces.sort_unstable();
+        let mut edges: Vec<([[i64; 3]; 2], u16)> =
+            m.edge_layers.iter().map(|&(e, l)| (pairs(m, &[e])[0], l)).filter(|&(_, l)| l != 0).collect();
+        edges.sort_unstable();
+        (faces, edges)
+    }
+
+    /// DAE-91: the model's layers are written as STEP's own, each listing the faces, edges, loose lines and copies on it, its
+    /// colour in its description and made invisible when it is off; they come back as they were.
+    #[test]
+    fn layers_come_back_with_what_is_on_them() {
+        let mut s = Scene::default();
+        s.layers.push(Layer { name: "Walls".into(), visible: true, color: [200, 30, 40] });
+        s.layers.push(Layer::new("Doors", false, 2));
+        s.layers.push(Layer::new("Floor", true, 3));
+        // a component with a face of its own on Floor, a copy of it on Walls and another on Doors
+        let mut post = cube(0.5);
+        post.set_layer(2, 3);
+        s.defs.push(def("Post", true, post, Vec::new()));
+        s.root.instances = vec![
+            Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 1 },
+            Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2 },
+        ];
+        // loose faces: the top and bottom of a cube on Floor, the rest on Layer0; an edge of the top on Floor with it, an
+        // edge of the bottom on Walls without it; a loose line on Doors running on into one on Layer0
+        let mut root = cube(1.0);
+        root.set_layer(0, 3);
+        root.set_layer(1, 3);
+        root.set_edge_layer(4, 5, 3);
+        root.set_edge_layer(0, 1, 1);
+        let a = root.add_vertex([0.0, -1.0, 0.0]);
+        let b = root.add_vertex([0.0, -2.0, 0.0]);
+        root.lines.extend([[0, a], [a, b]]);
+        root.set_edge_layer(0, a, 2);
+        s.root.mesh = root;
+        s.sync_layers();
+
+        let w = written(&s);
+        assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+        let t = &w.text;
+        assert_eq!(n(t, "PRESENTATION_LAYER_ASSIGNMENT"), 3, "Layer0, on and in the colour it was given, is not written");
+        assert!(t.contains("=PRESENTATION_LAYER_ASSIGNMENT('Walls','Daedalus layer 200 30 40',("), "{t}");
+        let doors = t.lines().find(|l| l.contains("=PRESENTATION_LAYER_ASSIGNMENT('Doors',")).expect("the Doors layer");
+        let doors = doors.split('=').next().unwrap();
+        assert!(t.contains(&format!("=INVISIBILITY(({doors}));")), "Doors is off");
+        assert_eq!(n(t, "POLYLINE"), 2, "a loose line is chained only along its own layer");
+
+        let back = read_back(&w).scene;
+        assert_eq!(back.layers, s.layers, "names, colours, and which are off");
+        assert_eq!(back.root.instances.iter().map(|i| i.layer).collect::<Vec<_>>(), [1, 2], "each copy on its own layer");
+        assert_eq!(on_layers(&back.root.mesh), on_layers(&s.root.mesh));
+        assert_eq!(on_layers(&back.defs[0].ctx.mesh), on_layers(&s.defs[0].ctx.mesh));
+        assert_eq!(back.root.mesh.layers_off, [2], "what is on Doors is hidden");
+        assert_eq!(back.flatten().faces.len(), 6 + 6, "the loose cube and the copy on Walls are shown");
+        assert_same_faces(&s.root.mesh, &back.root.mesh);
+    }
+
+    /// DAE-91: Layer0 is written as a layer only when it is off or has a colour of its own; a layer with nothing on it cannot
+    /// be written (a STEP layer lists what is on it), Layer0 off or recoloured either, and the save says so.
+    #[test]
+    fn layer0_is_written_when_it_is_off_or_recoloured_and_an_empty_layer_is_named() {
+        let mut s = Scene::from_mesh(cube(1.0));
+        s.layers.push(Layer::new("Spare", true, 1));
+        let w = written(&s);
+        assert_eq!(n(&w.text, "PRESENTATION_LAYER_ASSIGNMENT"), 0);
+        assert_eq!(w.left_out, ["1 empty layer (STEP keeps a layer only with something on it)"]);
+        assert_eq!(read_back(&w).scene.layers.len(), 1);
+        s.layers[0].visible = false;
+        s.sync_layers();
+        let back = read_back(&written(&s)).scene;
+        assert!(!back.layers[0].visible, "Layer0 is off");
+        assert_eq!((back.layers.len(), back.root.mesh.faces.len()), (1, 6));
+        assert!((0..6).all(|f| back.root.mesh.is_hidden(f)), "what is on it is hidden");
+        s.layers[0] = Layer { name: LAYER0.into(), visible: true, color: [1, 2, 3] };
+        s.sync_layers();
+        let back = read_back(&written(&s)).scene;
+        assert_eq!(back.layers[0], s.layers[0]);
+        // everything on Spare: Layer0 holds nothing, so recoloured or off it is named, and comes back as a new one
+        (0..6).for_each(|f| s.root.mesh.set_layer(f, 1));
+        let empty = ["1 empty layer (STEP keeps a layer only with something on it)"];
+        let w = written(&s);
+        assert_eq!(w.left_out, empty, "recoloured");
+        assert_eq!(read_back(&w).scene.layers[0], Layer::new(LAYER0, true, 0));
+        s.layers[0] = Layer::new(LAYER0, false, 0);
+        s.sync_layers();
+        assert_eq!(written(&s).left_out, empty, "off");
+        s.layers[0].visible = true;
+        s.sync_layers();
+        assert!(written(&s).left_out.is_empty(), "as it is given: nothing to say");
+    }
+
     #[test]
     fn wireframe_and_hidden_edges_from_another_program_read() {
         // a square face whose edge along x is in a layer made invisible, a line trimmed by parameters, a whole circle, a
@@ -3777,6 +4092,7 @@ mod tests {
         let m = &r.scene.root.mesh;
         assert_eq!(m.faces.len(), 1);
         assert_eq!(pairs(m, &m.seams), vec![[key([0.0; 3]), key([0.01, 0.0, 0.0])]], "the hidden edge is soft");
+        assert_eq!(r.scene.layers.len(), 1, "an invisible layer of edges alone gives soft edges, not a layer");
         // 1 line + 24 round the circle + 2 of the polyline
         assert_eq!(m.lines.len(), 1 + 24 + 2);
         let line = pairs(m, &m.lines[..1]);
@@ -4097,6 +4413,34 @@ END-ISO-10303-21;
         assert!(e.contains("not a finite number"), "{e}");
     }
 
+    /// DAE-91: another program's layers are layers of the model: a solid on one has its faces and edges on it, a copy whose
+    /// placement is on one is on it, and one made invisible is off.
+    #[test]
+    fn layers_from_another_program_read() {
+        let end = "ENDSEC;\nEND-ISO-10303-21;";
+        let text = FOREIGN.replace(
+            end,
+            &format!(
+                "#140=PRESENTATION_LAYER_ASSIGNMENT('Bodies','',(#40));
+#141=PRESENTATION_LAYER_ASSIGNMENT('Parked','',(#21));
+#142=INVISIBILITY((#141));
+{end}"
+            ),
+        );
+        let r = read(text.as_bytes()).unwrap();
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let s = &r.scene;
+        assert_eq!(
+            s.layers.iter().map(|l| (l.name.as_str(), l.visible)).collect::<Vec<_>>(),
+            [(LAYER0, true), ("Bodies", true), ("Parked", false)]
+        );
+        let tri = &s.defs[0].ctx.mesh;
+        assert!((0..tri.faces.len()).all(|f| tri.layer_of(f) == 1), "the solid's faces");
+        assert!(tri.edges().iter().all(|&(a, b)| tri.edge_layer(a, b) == 1), "and its edges");
+        assert_eq!(s.root.instances.iter().map(|i| i.layer).collect::<Vec<_>>(), [0, 2], "the copy placed at #21");
+        assert_eq!(s.flatten().faces.len(), 4, "the copy on the layer that is off is hidden");
+    }
+
     #[test]
     fn curved_faces_are_named_not_dropped() {
         let text = format!(
@@ -4264,6 +4608,7 @@ END-ISO-10303-21;
 #42=CARTESIAN_POINT('',(0.,10.,0.));
 #43=CARTESIAN_POINT('',(1.,0.,0.));
 #44=CARTESIAN_POINT('',(0.,1.,0.));
+#50=PRESENTATION_LAYER_ASSIGNMENT('Large','',(#10));
 {TAIL}"
         );
         let r = read(text.as_bytes()).unwrap();
@@ -4272,6 +4617,7 @@ END-ISO-10303-21;
         assert_eq!(s.defs.len(), 1, "the mapped representation, read once");
         assert_eq!((s.defs[0].name.as_str(), s.defs[0].component, s.defs[0].ctx.mesh.faces.len()), ("Tile", true, 1));
         assert_eq!(s.root.instances.len(), 2);
+        assert_eq!(s.root.instances.iter().map(|i| i.layer).collect::<Vec<_>>(), [0, 1], "the second copy on its layer");
         assert_same_xf(&s.root.instances[0].xf, &Xform::translation([0.01, 0.0, 0.0]));
         assert_same_xf(&s.root.instances[1].xf, &Xform([[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.01], [0.0, 0.0, 2.0, 0.0]]));
     }

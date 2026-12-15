@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn layers_and_scenes_are_left_out_of_every_format_but_ddls_and_dxf_keeps_the_layers() {
+    fn layers_are_left_out_of_every_format_but_ddls_dxf_and_step_and_scenes_of_all_but_ddls() {
         use daedalus_core::scene::{Layer, Page, PageCamera};
         let mut s = Scene::from_mesh(square());
         s.layers.push(Layer::new("A", true, 1));
@@ -301,16 +301,16 @@ mod tests {
         assert!(obj.iter().any(|l| l.starts_with("layers (2 layers")) && obj.contains(&"1 scene".to_string()), "{obj:?}");
         let dxf = left_out(Format::Dxf, &s);
         assert!(!dxf.iter().any(|l| l.starts_with("layers")) && dxf.contains(&"1 scene".to_string()), "{dxf:?}");
-        // DAE-46: STEP says so too
+        // DAE-91: STEP keeps the layers too
         let step = left_out(Format::Step, &s);
-        assert!(step.iter().any(|l| l.starts_with("layers (2 layers")) && step.contains(&"1 scene".to_string()), "{step:?}");
+        assert_eq!(step, ["1 scene"]);
         assert!(left_out(Format::Step, &Scene::from_mesh(square())).is_empty(), "no layers, no scenes: nothing said");
     }
 
-    /// DAE-46: a STEP file holds no layers of the model: on saving, what is on a layer that is off is left out (as what
-    /// Hide hides is), and the message says only that the layers are written together.
+    /// DAE-91: a STEP file keeps what is on a layer that is off, on that layer made invisible (DAE-46 left it out, as what
+    /// Hide hides still is), and the save names nothing.
     #[test]
-    fn a_step_file_leaves_out_what_is_on_a_layer_that_is_off() {
+    fn a_step_file_keeps_what_is_on_a_layer_that_is_off() {
         use daedalus_core::scene::Layer;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("daedalus-step-layers-{}-{stamp}", std::process::id()));
@@ -325,13 +325,20 @@ mod tests {
         s.layers.push(Layer::new("A", true, 1));
         s.root.mesh.set_layer(1, 1);
         let p = dir.join("m.step");
-        for (on, faces) in [(true, 2), (false, 1)] {
+        for on in [true, false] {
             s.layers[1].visible = on;
             s.sync_layers();
             let said = crate::save_scene_with(&s, &p, &crate::SaveOptions::default()).unwrap();
-            assert_eq!(said, ["layers (2 layers, everything is written together)"], "A on: {on}");
-            assert_eq!(crate::open_scene(&p).unwrap().root.mesh.faces.len(), faces, "A on: {on}");
+            assert!(said.is_empty(), "A on: {on}: {said:?}");
+            let back = crate::open_scene(&p).unwrap();
+            assert_eq!((back.root.mesh.faces.len(), back.layers[1].visible), (2, on));
+            assert_eq!(back.root.mesh.face_layers.iter().filter(|&&l| l == 1).count(), 1, "A on: {on}");
         }
+        // what Hide hides is still left out
+        s.root.mesh.set_hidden(0, true);
+        crate::save_scene_with(&s, &p, &crate::SaveOptions::default()).unwrap();
+        let back = crate::open_scene(&p).unwrap();
+        assert_eq!((back.root.mesh.faces.len(), back.root.mesh.layer_of(0), back.layers[1].visible), (1, 1, false));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

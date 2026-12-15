@@ -556,6 +556,13 @@ impl Scene {
         self.place(inst, parent, 0, Around::default(), &HashMap::new(), &mut |p| out.append(&p.placed_whole()));
     }
 
+    /// [`Scene::flatten_instance`] piece by piece: each piece's [`Piece::placed`] mesh, one after the other, is that mesh.
+    pub fn instance_pieces(&self, inst: &Instance, parent: &Xform) -> Vec<Piece<'_>> {
+        let mut out = Vec::new();
+        self.place(inst, parent, 0, Around::default(), &HashMap::new(), &mut |p| out.push(p));
+        out
+    }
+
     /// Definition `def`'s own content (its geometry and what is placed in it), in its own coordinates.
     pub fn flatten_contents(&self, def: usize, out: &mut Mesh) {
         self.walk_def(def, &Xform::IDENTITY, 0, Around::default(), &HashMap::new(), &mut |p| out.append(&p.placed()));
@@ -748,16 +755,14 @@ impl Scene {
         (inside.iter().map(|(i, pieces)| (*i, joined(pieces))).collect(), joined(&outside))
     }
 
-    /// The identity of each face of a part made of `pieces`, in the order [`Scene::parts`] puts the faces in (0 for a face
-    /// that has none, or that a copy of its component already placed: an identity is only given once).
+    /// The identity of each face of a part made of `pieces`, in the order their [`Piece::placed_whole`] meshes put the faces
+    /// in, hidden ones too, as the Stress Test reads a part (0 for a face that has none, or that a copy of its component
+    /// already placed: an identity is only given once).
     pub fn part_face_ids(pieces: &[Piece]) -> Vec<crate::FaceId> {
         let mut seen = std::collections::HashSet::new();
         pieces
             .iter()
-            .flat_map(|p| {
-                let placed = p.placed();
-                (0..placed.faces.len()).map(|f| placed.face_id(f)).collect::<Vec<_>>()
-            })
+            .flat_map(|p| (0..p.mesh.faces.len()).map(|f| p.mesh.face_id(f)))
             .map(|id| if id != 0 && seen.insert(id) { id } else { 0 })
             .collect()
     }
@@ -988,6 +993,9 @@ mod tests {
         let (inside, outside) = s.part_pieces(&[0, 0]);
         assert_eq!(outside.iter().map(|p| p.layer).collect::<Vec<_>>(), [0, 1], "the loose geometry, then group 0's");
         assert_eq!(inside[0].1.iter().map(|p| p.layer).collect::<Vec<_>>(), [2]);
+        // DAE-91: one instance piece by piece, as the model has it, and as if it were on Layer0
+        let layers = |inst: &Instance| s.instance_pieces(inst, &Xform::IDENTITY).iter().map(|p| p.layer).collect::<Vec<_>>();
+        assert_eq!((layers(&s.root.instances[0]), layers(&inst(0, 0))), (vec![1, 1, 2], vec![0, 0, 2]));
         assert_eq!([&[][..], &[0], &[0, 0], &[0, 0, 0]].map(|p| s.layer_around(p)), [0, 1, 1, 2]);
         assert!(![&[][..], &[0], &[0, 0], &[0, 0, 0]].iter().any(|p| s.path_off(p)), "every layer on");
         s.layers[2].visible = false;
