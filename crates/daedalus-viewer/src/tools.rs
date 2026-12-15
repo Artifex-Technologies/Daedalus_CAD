@@ -2,7 +2,7 @@
 //! code lives here: the viewer resolves the mouse into a [`Cursor`] (ray plus
 //! snapped hit) and the tools turn clicks and typed values into model edits.
 
-use daedalus_core::scene::{Axes, Dimension, Label, ScreenText, Section, Xform};
+use daedalus_core::scene::{Axes, Dimension, InstanceId, Label, ScreenText, Section, Xform};
 use daedalus_core::sketch::{self, Plane, DEFAULT_ARC_SEGMENTS, DEFAULT_CIRCLE_SEGMENTS};
 use daedalus_core::units::{self, Units};
 use daedalus_core::{HalfEdgeMesh, Model};
@@ -590,6 +590,16 @@ pub struct SheetPicks {
     pub fold_first: Option<(usize, [f64; 3])>,
 }
 
+/// A selection by identity (see [`Tools::selected_ids`]): the faces', the edges' (their ends') and the groups' and
+/// components', in the group or component open then.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SelectionIds {
+    open: Vec<usize>,
+    faces: Vec<daedalus_core::FaceId>,
+    edges: Vec<[daedalus_core::VertexId; 2]>,
+    instances: Vec<InstanceId>,
+}
+
 pub struct Tools {
     pub tool: Tool,
     pub circle_segments: u32,
@@ -798,16 +808,46 @@ impl Tools {
         self.instances.len() > 2 && self.instances != self.solid_made
     }
 
-    /// The identities of the selected faces, to find them again after an edit (see [`Tools::reselect`]).
-    pub fn selected_ids(&self, model: &Model) -> Vec<daedalus_core::FaceId> {
-        self.selected.iter().filter_map(|&f| model.mesh().face_ids().get(f).copied()).collect()
+    /// The selection by identity, to find it again after an edit (see [`Tools::reselect`]).
+    pub fn selected_ids(&self, model: &Model) -> SelectionIds {
+        let mesh = model.mesh();
+        SelectionIds {
+            open: model.open_path().to_vec(),
+            faces: self.selected.iter().filter_map(|&f| mesh.face_ids().get(f).copied()).collect(),
+            edges: self.edges.iter().map(|&e| mesh.edge_id(e)).collect(),
+            instances: self.instances.iter().filter_map(|&i| model.instances().get(i)).map(|i| i.id).collect(),
+        }
     }
 
-    /// Selects the faces with identities `ids` that are still in the model, wherever their numbers went (Push/Pull, undo and
-    /// redo keep a selected face selected while it exists).
-    pub fn reselect(&mut self, model: &Model, ids: &[daedalus_core::FaceId]) {
-        self.selected = model.mesh().face_indices(ids).into_iter().flatten().collect();
+    /// Selects what `ids` names that is still in the model, wherever its number went: Push/Pull, Mirror, undo and redo keep a
+    /// selected face, edge, group or component selected while it exists, in the group or component that was open.
+    pub fn reselect(&mut self, model: &Model, ids: &SelectionIds) {
+        if ids.open != model.open_path() {
+            return;
+        }
+        let mesh = model.mesh();
+        self.selected = mesh.face_indices(&ids.faces).into_iter().flatten().collect();
         self.selected.sort_unstable();
+        self.edges = mesh.edge_indices(&ids.edges).into_iter().flatten().collect();
+        self.edges.sort_unstable();
+        self.edges.dedup();
+        let at: std::collections::HashMap<InstanceId, usize> =
+            model.instances().iter().enumerate().filter(|(_, i)| i.id != 0).map(|(k, i)| (i.id, k)).collect();
+        self.instances = ids.instances.iter().filter_map(|id| at.get(id).copied()).collect();
+        self.instances.sort_unstable();
+    }
+
+    /// Mirror on the selection across the plane through `point` with `normal` (see [`Model::mirror`]). Flipped in place it is
+    /// the same faces, lines and groups, and they stay selected; a copy lets the selection go.
+    pub fn mirror_selection(&mut self, model: &mut Model, point: [f64; 3], normal: [f64; 3], copy: bool) -> Result<usize, String> {
+        let keep = self.selected_ids(model);
+        let n =
+            model.mirror(&self.selected, &self.edges, &self.instances, point, normal, copy).map_err(|e| format!("Not mirrored: {e}."))?;
+        self.model_changed();
+        if !copy {
+            self.reselect(model, &keep);
+        }
+        Ok(n)
     }
 
     /// Whether anything is selected (faces, edges or groups).
@@ -942,8 +982,8 @@ impl Tools {
 
     /// Mirror on the selection across the face under the mouse (the Mirror tool's click, and Edit > Mirror > across a face):
     /// the plane of the face `hit` is on, a face of the geometry being edited, of a group or component (as it is placed in
-    /// the model) or of what lies outside the open group; copied with `copy`. One undo step; the selection is let go, as
-    /// its faces are numbered anew. Returns the number of things flipped, or why nothing was.
+    /// the model) or of what lies outside the open group; copied with `copy`. One undo step (see [`Tools::mirror_selection`]).
+    /// Returns the number of things flipped, or why nothing was.
     pub fn mirror_across(&mut self, model: &mut Model, hit: Option<&Hit>, copy: bool) -> Result<usize, String> {
         if !self.has_selection() {
             return Err("Mirror: select what to flip first.".into());
@@ -951,11 +991,7 @@ impl Tools {
         let Some(h) = hit.filter(|h| h.face.is_some() || h.instance.is_some() || h.snap == Snap::OnFace) else {
             return Err("Mirror: click a face to flip across; nothing was changed.".into());
         };
-        let n = model
-            .mirror(&self.selected, &self.edges, &self.instances, h.point, h.plane.normal, copy)
-            .map_err(|e| format!("Not mirrored: {e}."))?;
-        self.model_changed();
-        Ok(n)
+        self.mirror_selection(model, h.point, h.plane.normal, copy)
     }
 
     /// What Move, Rotate and Scale work on: the selection, else the face or group under the mouse.
@@ -2371,8 +2407,8 @@ impl Tools {
         self.push_keeping(model, face, distance, &keep)
     }
 
-    /// [`Tools::push`], the faces with identities `keep` staying selected.
-    fn push_keeping(&mut self, model: &mut Model, face: usize, distance: f64, keep: &[daedalus_core::FaceId]) -> Result<(), String> {
+    /// [`Tools::push`], what `keep` names staying selected.
+    fn push_keeping(&mut self, model: &mut Model, face: usize, distance: f64, keep: &SelectionIds) -> Result<(), String> {
         if distance == 0.0 {
             return Ok(());
         }
@@ -2824,12 +2860,12 @@ mod tests {
         // across the group's side at x = 6: the square lands at x 11 to 12
         assert_eq!(t.mirror_across(&mut m, Some(&on_group), false), Ok(1));
         assert_eq!(edited(&m), Some(([11.0, 0.0, 0.0], [12.0, 1.0, 0.0])));
-        assert!(!t.has_selection(), "let go: its faces are numbered anew");
-        // with Ctrl a copy: both stay
-        t.select(&m, Some(0), None, false, false, false);
+        assert_eq!(t.selected, vec![0], "the same face, still selected");
+        // with Ctrl a copy: both stay, and the selection is let go
         t.mirror_across(&mut m, Some(&on_group), true).unwrap();
         assert_eq!(m.mesh().face_count(), 2);
         assert_eq!(edited(&m), Some(([0.0; 3], [12.0, 1.0, 0.0])));
+        assert!(!t.has_selection());
     }
 
     /// A 2 x 2 x 2 box standing on the ground at the origin, and the cursor on its top face.
@@ -3240,10 +3276,11 @@ mod tests {
         let top = (0..n).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
         let (side_id, bottom_id) = (m.mesh().face_id(side), m.mesh().face_id(bottom));
         t.selected = vec![side.min(bottom), side.max(bottom)];
+        let keep = t.selected_ids(&m);
         let pts = [[0.5, 0.5, 2.0], [1.5, 0.5, 2.0], [1.5, 1.5, 2.0], [0.5, 1.5, 2.0]];
         m.add_outline(&pts).unwrap();
         t.model_changed();
-        t.reselect(&m, &[side_id, bottom_id]);
+        t.reselect(&m, &keep);
         assert_eq!(t.selected.len(), 2, "still there after the outline cut the top");
         let inner = (0..m.mesh().face_count())
             .find(|&f| m.mesh().face_vertices(f).len() == 4 && m.mesh().face_normal(f)[2] > 0.9 && f != top)
@@ -3269,6 +3306,70 @@ mod tests {
         t.model_changed();
         t.reselect(&m, &keep);
         assert_eq!(t.selected, vec![m.mesh().face_index(bottom_id).unwrap()]);
+    }
+
+    /// DAE-50: edges and groups are selected by identity too: a group stays selected when an earlier one is erased (its number
+    /// goes down), a line when a push drops unused corners (its corners' numbers change), and both through undo and redo.
+    #[test]
+    fn selected_lines_and_groups_stay_selected_when_their_numbers_change_and_through_undo() {
+        let mut m = Model::new();
+        for x in [0.0, 3.0] {
+            let f = m.add_rectangle([x, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+            m.push_pull(f, 1.0).unwrap();
+            let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+            m.make_group(&all, &[], false).unwrap();
+        }
+        // a line drawn after one that is erased: the erased one's corners stay, unused, until a push drops them
+        m.add_line([0.0, 5.0, 0.0], [1.0, 5.0, 0.0]).unwrap();
+        m.add_line([0.0, 8.0, 0.0], [1.0, 8.0, 0.0]).unwrap();
+        m.erase_line(0).unwrap();
+        let line = m.mesh().lines[0];
+        let mut t = Tools::default();
+        t.select_edge(line, false, false);
+        t.select(&m, None, Some(1), true, false, false);
+        let keep = t.selected_ids(&m);
+        m.erase_instances(&[0]).unwrap();
+        t.model_changed();
+        t.reselect(&m, &keep);
+        assert_eq!(t.instances, vec![0], "the second group, now number 0");
+        let f = m.add_rectangle([6.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        t.model_changed();
+        t.reselect(&m, &keep);
+        t.push(&mut m, f, 1.0).unwrap();
+        let now = m.mesh().lines[0];
+        assert_ne!(now, line, "the line's corners have new numbers");
+        let pair = |l: [u32; 2]| vec![[l[0].min(l[1]), l[0].max(l[1])]];
+        assert_eq!((t.edges.clone(), t.instances.clone()), (pair(now), vec![0]), "both still selected");
+        let keep = t.selected_ids(&m);
+        assert!(m.undo());
+        t.model_changed();
+        t.reselect(&m, &keep);
+        assert_eq!((t.edges.clone(), t.instances.clone()), (pair(line), vec![0]), "undone: the line's old numbers");
+        assert!(m.redo());
+        t.model_changed();
+        t.reselect(&m, &keep);
+        assert_eq!((t.edges.clone(), t.instances.clone()), (pair(now), vec![0]));
+        // the group erased: it is let go, the line stays
+        m.erase_instances(&[0]).unwrap();
+        t.model_changed();
+        t.reselect(&m, &keep);
+        assert_eq!((t.edges.clone(), t.instances.clone()), (pair(now), vec![]));
+    }
+
+    /// DAE-50: a line flipped in place away from a line it shares a corner with stays selected: the corner is split in
+    /// two, and the flipped line keeps its ends' identities.
+    #[test]
+    fn a_line_mirrored_away_from_a_line_it_shares_a_corner_with_stays_selected() {
+        let mut m = Model::new();
+        m.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        m.add_line([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        let x = |m: &Model, v: u32| m.mesh().positions[v as usize][0];
+        let up = m.mesh().lines.iter().copied().find(|&[a, b]| x(&m, a) == 1.0 && x(&m, b) == 1.0).unwrap();
+        let mut t = Tools::default();
+        t.select_edge(up, false, false);
+        assert_eq!(t.mirror_selection(&mut m, [2.0, 0.0, 0.0], [1.0, 0.0, 0.0], false), Ok(1));
+        assert_eq!(t.edges.len(), 1, "still selected");
+        assert!(t.edges[0].iter().all(|&v| x(&m, v) == 3.0), "where it was flipped to");
     }
 
     #[test]

@@ -325,15 +325,29 @@ impl Stress {
     }
 
     /// Takes over the load cases' forces and the material of a test of the same part read before an edit, and its face picks:
-    /// a face that is still in the part (by its identity, wherever its number went) stays a support or a load.
+    /// a face that is still in the part (by its identity, wherever its number went) stays a support or a load, and so does a
+    /// face without an identity of its own ([`Scene::part_face_ids`]) while the part's shape is the same, by its number.
     pub fn keep_settings(&mut self, old: &Stress) {
-        let at: std::collections::HashMap<daedalus_core::FaceId, usize> =
-            self.mesh.face_ids.iter().enumerate().filter(|(_, &id)| id != 0).map(|(i, &id)| (id, i)).collect();
-        let carry = |picks: &[usize]| -> Vec<usize> { picks.iter().filter_map(|&f| at.get(&old.mesh.face_id(f)).copied()).collect() };
+        let at = self.faces_by_id();
+        let (same, faces) = (old.part_hash == self.part_hash, self.mesh.faces.len());
+        let carry = |picks: &[usize]| -> Vec<usize> {
+            picks
+                .iter()
+                .filter_map(|&f| match old.mesh.face_id(f) {
+                    0 => (same && f < faces).then_some(f),
+                    id => at.get(&id).copied(),
+                })
+                .collect()
+        };
         self.supports = carry(&old.supports);
         self.cases = old.cases.iter().map(|c| CaseSetup { loads: carry(&c.loads), ..c.clone() }).collect();
         self.active = old.active;
         (self.material, self.divisions) = (old.material, old.divisions);
+    }
+
+    /// The number of each face of the part that has an identity, by that identity.
+    fn faces_by_id(&self) -> std::collections::HashMap<daedalus_core::FaceId, usize> {
+        self.mesh.face_ids.iter().enumerate().filter(|(_, &id)| id != 0).map(|(i, &id)| (id, i)).collect()
     }
 
     /// Makes another load case and makes it the one being set up.
@@ -668,9 +682,11 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     }
     if s.outdated {
         ui.label(
-            RichText::new("The part changed after this result was worked out: it shows the old shape. Click the faces again and Run.")
-                .color(Color32::from_rgb(220, 140, 20))
-                .small(),
+            RichText::new(
+                "The part changed after this result was worked out: it shows the old shape. Check the supports and loads, and Run.",
+            )
+            .color(Color32::from_rgb(220, 140, 20))
+            .small(),
         );
     } else if s.stale {
         ui.label(RichText::new("The model changed: the part is read again at the next click or Run.").weak().small());
@@ -1200,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_study_of_a_part_that_changed_is_marked_old_and_loses_its_picks() {
+    fn a_saved_study_of_a_part_that_changed_is_marked_old_and_loses_the_picks_of_faces_that_are_gone() {
         let (m, g) = bar(0.1);
         let mut s = Stress::new(&m, g).unwrap();
         let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
@@ -1212,13 +1228,13 @@ mod tests {
         s.run(m.state()).unwrap();
         solve(&mut s);
         let text = s.to_text();
-        // the same group, 1 mm longer, in the same place of the model
+        // the same group, 1 mm longer, in the same place of another model: none of its faces is one of those picked
         let (longer, g2) = bar(0.101);
         assert_eq!(g2, g);
         let mut back = Stress::from_text(&longer, &text).unwrap();
         let v = back.view(&longer);
         assert!(v.outdated && v.stale, "old");
-        assert_eq!((v.supports, v.loads), (0, 0), "the face numbers may not fit any more");
+        assert_eq!((v.supports, v.loads), (0, 0), "the faces picked are not there");
         assert_eq!(v.settings.force, 100.0);
         let r = v.result.expect("the result is kept");
         assert!(r.max_mm > 0.0);
@@ -1235,6 +1251,73 @@ mod tests {
         back.run(longer.state()).unwrap();
         solve(&mut back);
         assert!(!back.view(&longer).outdated);
+    }
+
+    #[test]
+    fn a_saved_study_finds_its_picked_faces_again_after_the_part_is_edited() {
+        let (m, g) = bar(0.1);
+        let mut s = Stress::new(&m, g).unwrap();
+        let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
+        let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
+        s.pick([lo[0], mid(1), mid(2)]);
+        s.hold = false;
+        s.pick([hi[0], mid(1), mid(2)]);
+        s.set_settings(Settings { divisions: 40, ..s.settings() });
+        s.run(m.state()).unwrap();
+        solve(&mut s);
+        let ids = (s.mesh.face_id(s.supports[0]), s.mesh.face_id(s.cases[0].loads[0]));
+        let text = s.to_text();
+        assert!(text.starts_with("stress 3\n") && text.contains(&format!("\nsupports {}\n", ids.0)), "picks by identity: {text}");
+        // saved and opened, then the group is opened, its load end pulled out by 1 cm, and closed again
+        let mut m = saved_and_opened(&m, &s);
+        m.open(g).unwrap();
+        let end = (0..m.mesh().face_count()).find(|&f| m.mesh().face_id(f) == ids.1).expect("the end face");
+        m.push_pull(end, 0.01).unwrap();
+        m.close();
+        let mut back = Stress::from_text(&m, &text).unwrap();
+        let v = back.view(&m);
+        assert!(v.outdated, "the result was worked out on the shorter bar");
+        assert_eq!((v.supports, v.loads), (1, 1), "the faces picked are still there");
+        assert_eq!(back.mesh.face_id(back.supports[0]), ids.0, "the face that holds the part is the same face");
+        assert_eq!(back.mesh.face_id(back.cases[0].loads[0]), ids.1, "and so is the one that is pushed");
+        back.run(m.state()).unwrap();
+        solve(&mut back);
+        assert!(!back.view(&m).outdated, "run again on the picks it kept");
+    }
+
+    #[test]
+    fn a_face_of_a_component_placed_twice_in_the_part_is_kept_by_its_number_only_while_the_shape_is_the_same() {
+        // a group of two copies of a 10 mm cube component, 1 cm apart
+        let mut m = Model::new();
+        let f = m.add_rectangle([0.0; 3], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]).unwrap();
+        m.push_pull(f, 0.01).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let cube = m.make_group(&all, &[], true).unwrap();
+        let copy = m.copy_instances(&[cube], &daedalus_core::scene::Xform::translation([0.02, 0.0, 0.0])).unwrap()[0];
+        let g = m.make_group(&[], &[cube, copy], false).unwrap();
+        let mut s = Stress::new(&m, g).unwrap();
+        s.pick([0.0, 0.005, 0.005]);
+        s.hold = false;
+        s.pick([0.03, 0.005, 0.005]);
+        let picked = [s.supports[0], s.cases[0].loads[0]];
+        // each face of the component is on both copies: its identity names neither, so both are saved by their numbers
+        assert!(picked.iter().all(|&f| s.mesh.face_id(f) == 0));
+        let text = s.to_text();
+        assert_eq!(text.matches('@').count(), 2, "{text}");
+        let back = Stress::from_text(&m, &text).unwrap();
+        assert_eq!([back.supports[0], back.cases[0].loads[0]], picked, "the same faces on the same shape");
+        let mut again = Stress::new(&m, g).unwrap();
+        again.keep_settings(&s);
+        assert_eq!([again.supports[0], again.cases[0].loads[0]], picked, "and when the part is read again in the session");
+        // the first copy erased: the other copy's faces have the component's identities now, and none of them was picked
+        m.open(g).unwrap();
+        m.erase_instances(&[0]).unwrap();
+        m.close();
+        let v = Stress::from_text(&m, &text).unwrap().view(&m);
+        assert_eq!((v.supports, v.loads), (0, 0), "saved, no face is held or pushed");
+        let mut again = Stress::new(&m, g).unwrap();
+        again.keep_settings(&s);
+        assert_eq!((again.supports.len(), again.cases[0].loads.len()), (0, 0), "nor in the session");
     }
 
     #[test]
@@ -1259,11 +1342,18 @@ mod tests {
         ] {
             assert!(Stress::from_text(&m, bad).is_err(), "{bad:?}");
         }
-        // face numbers past the part's faces are dropped, not trusted
-        let wild = text.replace("supports ", "supports 99999 ");
-        assert_ne!(wild, text);
-        let v = Stress::from_text(&m, &wild).unwrap().view(&m);
-        assert_eq!(v.supports, 1);
+        // face numbers past the part's faces, and faces no face of the part is, are dropped, not trusted
+        for wild in ["supports @99999 ", "supports 99999 "] {
+            let wild = text.replace("supports ", wild);
+            assert_ne!(wild, text);
+            let v = Stress::from_text(&m, &wild).unwrap().view(&m);
+            assert_eq!(v.supports, 1, "{wild}");
+        }
+        // a face is written by its number in versions 1 and 2, by its identity (never 0) or `@` and its number in this one
+        for bad in ["supports 0 ", "supports @-1 ", "supports @x ", "supports x "] {
+            assert!(Stress::from_text(&m, &text.replace("supports ", bad)).is_err(), "{bad}");
+        }
+        assert!(Stress::from_text(&m, &text.replace("stress 3", "stress 2").replace("supports ", "supports @0 ")).is_err());
         // a result's surface of one square, and the ways it can be broken
         let report = "report 1 40 0.0025 0 2 0 0 0 1e-6 0 0 0 1 1 0 1 1 0 0 0 Case 1";
         let surface = "surface 4 1\np 0 0 0\np 0.01 0 0\np 0.01 0.01 0\np 0 0.01 0\ns 0 1 2 3 -\n";
@@ -1273,7 +1363,7 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!((q[0].corners[2], q[0].displacement[2], q[0].stress[2], q[0].face), ([0.01, 0.01, 0.0], [0.0, 0.0, -1e-6], 2.0, None));
         for (what, from, to) in [
-            ("a newer version", "stress 2", "stress 3"),
+            ("a newer version", "stress 2", "stress 4"),
             ("a corner past the surface's", "s 0 1 2 3", "s 0 1 2 4"),
             ("fewer corners than it says", "surface 4 1", "surface 5 1"),
             ("fewer squares than it says", "surface 4 1", "surface 4 2"),
@@ -1315,13 +1405,22 @@ mod tests {
         assert_eq!((q[0].stress, q[0].face), ([1e6, 2e6, 2e6, 1e6], Some(4)));
         // saved again, it is written as this version
         let again = back.to_text();
-        assert!(again.starts_with("stress 2\n") && again.contains("\nsurface 4 1\n"), "{again}");
+        assert!(again.starts_with("stress 3\n") && again.contains("\nsurface 4 1\n"), "{again}");
         let q2 = &Stress::from_text(&m, &again).unwrap().result.unwrap().0[0].surface;
         assert_eq!((q2[0].stress, q2[0].face), (q[0].stress, q[0].face));
         for (p2, p) in q2[0].corners.iter().flatten().zip(q[0].corners.iter().flatten()) {
             assert!((p2 - p).abs() <= 1e-7 * p.abs(), "single precision: {p2} {p}");
         }
         assert!((q2[0].displacement[1][2] / q[0].displacement[1][2] - 1.0).abs() < 5e-4);
+        // and its picks, by their faces' numbers then, by their identities now
+        let picked = Stress::from_text(&m, &again).unwrap();
+        assert_eq!((picked.supports.as_slice(), picked.cases[0].loads.as_slice()), (&[0][..], &[1][..]));
+        // version 2 wrote the picks by their numbers too: kept on the shape they were picked on, left behind on another
+        let two = |hash: u64| format!("stress 2\npart {g} {hash:016x} {hash:016x}\nsettings 40 0 0 1\nsupports 0\ncase 100 0 0 1 Case 1");
+        let v = Stress::from_text(&m, &two(h)).unwrap().view(&m);
+        assert_eq!((v.supports, v.loads), (1, 1));
+        let v = Stress::from_text(&m, &two(!h)).unwrap().view(&m);
+        assert_eq!((v.supports, v.loads), (0, 0));
     }
 
     /// A model with a 10 mm cube as a group at the top level and a group beside it that holds another such cube and the bar of
@@ -1421,14 +1520,19 @@ mod tests {
 
     #[test]
     fn a_study_an_earlier_daedalus_can_hold_is_written_in_its_version() {
-        // a part in the top level with no result: version 1 holds all of it, so an earlier Daedalus keeps it too
+        // a part in the top level with no picks and no result: version 1 holds all of it, so an earlier Daedalus keeps it too
         let (m, g) = bar(0.1);
         let mut s = Stress::new(&m, g).unwrap();
+        s.set_settings(Settings { force: 250.0, ..s.settings() });
+        let text = s.to_text();
+        assert!(text.starts_with("stress 1\n") && text.contains(&format!("\npart {g} ")), "{text}");
+        assert_eq!(Stress::from_text(&m, &text).unwrap().saved_key(), s.saved_key());
+        // picks are written by their faces' identities, which only this version holds
         s.pick([0.0, 0.005, 0.005]);
         s.hold = false;
         s.pick([0.1, 0.005, 0.005]);
         let text = s.to_text();
-        assert!(text.starts_with("stress 1\n") && text.contains(&format!("\npart {g} ")), "{text}");
+        assert!(text.starts_with("stress 3\n"), "{text}");
         assert_eq!(Stress::from_text(&m, &text).unwrap().saved_key(), s.saved_key());
         // a part inside a group needs version 2 (and so does a result, see the test of an earlier Daedalus's study)
         let (mut m, outer, bar) = bar_in_a_group();

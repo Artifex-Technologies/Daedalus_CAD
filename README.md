@@ -67,7 +67,9 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   as SketchUp's Color by tag. A face Push/Pull moves or stretches keeps its layer, and a face made from another (the Solid
   Tools, Follow Me, Offset, Add Detail, a shape drawn on a face) is on that face's layer; other new faces go on the current
   layer. What a Solid Tool makes is on the layer of the solid it is made from (the first one picked; for Subtract and Trim
-  the one cut), as in SketchUp. Scenes (View > Scenes) save the camera, the layers that are on and the display style under a name, and show as
+  the one cut), as in SketchUp; made from solids on Layer0, it goes on the current layer as other new things do. What
+  Explode and Mirror bring out keeps its layer, Layer0 too, and so do both pieces of a line cut in two; a copy of
+  something on a layer other than Layer0 stays on that layer. Scenes (View > Scenes) save the camera, the layers that are on and the display style under a name, and show as
   tabs along the top of the view: click one (a tab or a row) to go to it, Update saves the present view over it (also on a
   tab's right-click menu), Rename and Delete. Every one of these is an undo step but going to a scene, which, as in
   SketchUp, is not: undo and redo leave the layers as the scene set them, and a step that only switched layers, which
@@ -162,7 +164,7 @@ no source from those projects is used.
 - Native save format; SKP read through `skp-convert` instead of the SDK
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry, moved by dragging it); either may run over several lines
-- Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed)
+- Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed; the faces picked are found again by their identities)
 
 Known limitations: no sheet layouts with vector PDF/DXF output.
 

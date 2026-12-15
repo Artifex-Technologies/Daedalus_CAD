@@ -818,8 +818,9 @@ mod tests {
     /// corner for corner, from the same first corner) and edges, or the same error. Returns what the one-pass drawing left
     /// to `add_line` and `close_loop`.
     fn same_both_ways(outlines: &[Vec<[f64; 2]>], plane: &Plane) -> Counts {
-        // each way gives its faces identities of their own (never the same twice): leave them out of the comparison
-        let bare = |m: Mesh| Mesh { face_ids: Vec::new(), ..m };
+        // each way gives its faces and vertices identities of their own (never the same twice): leave them out of the
+        // comparison
+        let bare = |m: Mesh| Mesh { face_ids: Vec::new(), vertex_ids: Vec::new(), ..m };
         let (quick, plain) = (faces(outlines, plane).map(bare), faces_line_by_line(outlines, plane).map(bare));
         if let (Ok(q), Ok(p)) = (&quick, &plain) {
             assert_eq!(q.faces, p.faces, "faces");
@@ -1148,7 +1149,7 @@ mod tests {
                 h.add_line(plane.to_world(a[0], a[1]), plane.to_world(b[0], b[1])).unwrap();
             }
         }
-        let bare = |m: Mesh| Mesh { face_ids: Vec::new(), ..m };
+        let bare = |m: Mesh| Mesh { face_ids: Vec::new(), vertex_ids: Vec::new(), ..m };
         let plain = format!("{:?}", bare(h.to_mesh()));
         // the grid outgrown after a few lines, or a few outlines: the same drawing
         for budget in [0, 20, 60] {

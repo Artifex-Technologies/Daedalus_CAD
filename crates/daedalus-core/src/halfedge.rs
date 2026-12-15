@@ -1,4 +1,4 @@
-use crate::mesh::{fresh_face_id, FaceId};
+use crate::mesh::{fresh_face_id, fresh_vertex_id, FaceId, VertexId};
 use crate::Mesh;
 use std::collections::HashMap;
 use std::fmt;
@@ -91,6 +91,8 @@ pub struct HalfEdgeMesh {
     pub layers_off: Vec<u16>,
     /// The identity of each face, one per face (see [`FaceId`]): kept across the edits that keep a face, while its index moves.
     face_ids: Vec<FaceId>,
+    /// The identity of each vertex (see [`VertexId`]); a vertex added to `positions` directly has none until the next rebuild.
+    vertex_ids: Vec<VertexId>,
 }
 
 impl HalfEdgeMesh {
@@ -101,7 +103,15 @@ impl HalfEdgeMesh {
         }
         he.lines = mesh.lines.clone();
         crate::mesh::reserve_face_ids(mesh.face_ids.iter().copied().max().unwrap_or(0));
-        he.face_ids = (0..mesh.faces.len()).map(|f| Some(mesh.face_id(f)).filter(|&id| id != 0).unwrap_or_else(fresh_face_id)).collect();
+        // an identity names one face and one vertex: one used twice stays with the first
+        let mut seen = std::collections::HashSet::new();
+        he.face_ids = (0..mesh.faces.len())
+            .map(|f| Some(mesh.face_id(f)).filter(|&id| id != 0 && seen.insert(id)).unwrap_or_else(fresh_face_id))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        he.vertex_ids = (0..mesh.positions.len() as u32)
+            .map(|v| Some(mesh.vertex_id(v)).filter(|&id| id != 0 && seen.insert(id)).unwrap_or_else(fresh_vertex_id))
+            .collect();
         he.colors = mesh.colors.iter().copied().take(mesh.faces.len()).collect();
         while he.colors.last() == Some(&None) {
             he.colors.pop();
@@ -174,6 +184,7 @@ impl HalfEdgeMesh {
             layers_off: self.layers_off.clone(),
             holes: Vec::new(),
             face_ids: self.face_ids.clone(),
+            vertex_ids: self.vertex_ids.clone(),
         };
         for f in 0..self.faces.len() {
             m.faces.push(self.face_vertices(f));
@@ -205,6 +216,35 @@ impl HalfEdgeMesh {
     pub fn face_indices(&self, ids: &[FaceId]) -> Vec<Option<usize>> {
         let at: HashMap<FaceId, usize> = self.face_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
         ids.iter().map(|id| at.get(id).copied()).collect()
+    }
+
+    /// The identity of vertex `v` (see [`VertexId`]; 0: none).
+    pub fn vertex_id(&self, v: u32) -> VertexId {
+        self.vertex_ids.get(v as usize).copied().unwrap_or(0)
+    }
+
+    /// The identity of the edge or loose line between vertices `a` and `b`: its ends' identities, the lower first. It stays
+    /// while the two vertices do, whatever their numbers; an edge cut in two is two new ones.
+    pub fn edge_id(&self, [a, b]: [u32; 2]) -> [VertexId; 2] {
+        let (x, y) = (self.vertex_id(a), self.vertex_id(b));
+        [x.min(y), x.max(y)]
+    }
+
+    /// The edge (or loose line) each of `ids` is now, as its vertex pair (lower number first), while it is still an edge;
+    /// None when it is gone.
+    pub fn edge_indices(&self, ids: &[[VertexId; 2]]) -> Vec<Option<[u32; 2]>> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let at: HashMap<VertexId, u32> = self.vertex_ids.iter().enumerate().map(|(v, &id)| (id, v as u32)).collect();
+        let edges: std::collections::HashSet<(u32, u32)> = self.to_mesh().all_edges().into_iter().collect();
+        ids.iter()
+            .map(|[x, y]| {
+                let (a, b) = (*at.get(x).filter(|_| *x != 0)?, *at.get(y).filter(|_| *y != 0)?);
+                let e = (a.min(b), a.max(b));
+                edges.contains(&e).then_some([e.0, e.1])
+            })
+            .collect()
     }
 
     pub fn face_count(&self) -> usize {
@@ -1090,7 +1130,9 @@ mod tests {
         let c = cube();
         let mut back = HalfEdgeMesh::from_mesh(&c).unwrap().to_mesh();
         assert_eq!(back.face_ids.len(), 6, "every face has an identity once it is a half-edge mesh");
+        assert_eq!(back.vertex_ids.len(), 8, "and every vertex");
         back.face_ids.clear();
+        back.vertex_ids.clear();
         assert_eq!(back, c);
     }
 

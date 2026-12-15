@@ -327,7 +327,7 @@ impl RepairSummary {
 /// consistent, fills holes, takes out the faces that make an edge non-manifold (a fin or an internal face), and flips
 /// inverted closed solids. Loose lines stay (they may be a drawing not finished yet); only a line that welds to a point, or
 /// repeats another, goes. A non-manifold edge between real solid faces has no right answer, so those faces stay: run [`inspect`] on the result.
-/// The faces kept keep their identity, paint, Hide flag and layer; edges keep theirs.
+/// The faces kept keep their identity, paint, Hide flag and layer; edges keep theirs, and vertices their identity.
 pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     let mut s = RepairSummary::default();
 
@@ -392,9 +392,11 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     faces.iter().chain(holes.iter().flatten()).flatten().chain(lines.iter().flatten()).for_each(|&v| used[v as usize] = true);
     let mut new_index = vec![u32::MAX; mesh.positions.len()];
     let mut positions = Vec::new();
+    let mut vertex_ids = Vec::new();
     for (i, _) in used.iter().enumerate().filter(|(_, &u)| u) {
         new_index[i] = positions.len() as u32;
         positions.push(mesh.positions[i]);
+        vertex_ids.push(mesh.vertex_id(i as u32));
     }
     faces.iter_mut().chain(holes.iter_mut().flatten()).flatten().for_each(|v| *v = new_index[*v as usize]);
     let lines: Vec<[u32; 2]> = lines.iter().map(|l| l.map(|v| new_index[v as usize])).collect();
@@ -415,6 +417,9 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
 
     // the faces that stay keep their identity, paint, Hide flag and layer (the faces filling holes come after them, with none)
     let mut out = Mesh { positions, faces, lines, seams, layers_off: mesh.layers_off.clone(), ..Mesh::default() };
+    for (v, id) in vertex_ids.into_iter().enumerate() {
+        out.set_vertex_id(v as u32, id);
+    }
     for (i, &o) in src.iter().enumerate() {
         out.set_face_id(i, mesh.face_id(o));
         out.set_color(i, mesh.color_of(o));

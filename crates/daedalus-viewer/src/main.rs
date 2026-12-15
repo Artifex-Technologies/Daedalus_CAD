@@ -150,8 +150,10 @@ struct State {
     tris: Tris,
     edges: Vec<(u32, u32)>,
     tools: Tools,
-    /// Sorted face indices flagged by the last inspection.
+    /// Sorted face indices flagged by the last inspection, as drawn now, and those faces' identities: an edit renumbers the
+    /// faces, and the flagged ones are found again by identity (a read-only import has no edits).
     flagged: Vec<usize>,
+    flagged_ids: Vec<daedalus_core::FaceId>,
     /// Text typed into the Measurements box, applied on Enter.
     typed: String,
     message: Option<String>,
@@ -324,6 +326,7 @@ impl State {
             edges: Vec::new(),
             tools,
             flagged: Vec::new(),
+            flagged_ids: Vec::new(),
             typed: String::new(),
             message: None,
             last_cursor: None,
@@ -434,6 +437,7 @@ impl State {
         self.tools = Tools::default();
         self.tools.units = units;
         self.flagged.clear();
+        self.flagged_ids.clear();
         self.typed.clear();
         // the Stress Test the file was saved with comes back, its result drawn (marked old when the part has changed)
         self.stress = None;
@@ -2184,7 +2188,10 @@ impl State {
     }
 
     fn after_edit(&mut self) {
-        self.flagged.clear(); // face indices change with every edit
+        // face indices change with an edit: the flagged faces are found again by identity
+        if self.readonly.is_none() {
+            self.flagged = flagged_faces(self.model.mesh(), &self.flagged_ids);
+        }
         self.refresh();
         self.mouse_moved();
     }
@@ -2215,7 +2222,7 @@ impl State {
         if self.readonly.is_some() {
             return;
         }
-        // a selected face stays selected through undo and redo while it is still there
+        // what is selected stays selected through undo and redo while it is still there
         let keep = self.tools.selected_ids(&self.model);
         let changed = if undo { self.model.undo() } else { self.model.redo() };
         if changed {
@@ -2263,10 +2270,9 @@ impl State {
         };
         let mut normal = [0.0; 3];
         normal[axis] = 1.0;
-        if let Err(e) = self.model.mirror(&self.tools.selected, &self.tools.edges, &self.tools.instances, at, normal, copy) {
-            self.message = Some(format!("Not mirrored: {e}."));
+        if let Err(e) = self.tools.mirror_selection(&mut self.model, at, normal, copy) {
+            self.message = Some(e);
         }
-        self.tools.model_changed();
         self.after_edit();
     }
 
@@ -2483,6 +2489,7 @@ impl State {
             "Solid Inspector: problem faces shown in red (details on the console).".into()
         });
         self.flagged = report.flagged_faces();
+        self.flagged_ids = self.flagged.iter().map(|&f| active.face_id(f)).collect();
         self.refresh();
     }
 
@@ -2513,6 +2520,7 @@ impl State {
         self.doc += 1;
         self.tools.model_changed();
         self.flagged.clear();
+        self.flagged_ids.clear();
         self.refresh();
     }
 
@@ -3960,6 +3968,35 @@ mod tests {
         assert!(stale_choice(Purpose::Import, saved, saved, now));
     }
 
+    /// DAE-50: the faces the Solid Inspector flagged stay flagged through an edit that renumbers them, while they are there.
+    #[test]
+    fn flagged_faces_are_found_again_by_their_identities_after_an_edit() {
+        // a square on its own, then a box with its top erased: the inspector flags the square and the walls round the gap
+        let mut m = Model::new();
+        let lone = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let lone = m.mesh().face_id(lone);
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let top = m.push_pull(f, 1.0).unwrap();
+        m.erase_face(top).unwrap();
+        let active = m.mesh().to_mesh();
+        let flagged = inspect::inspect(&active, active.tolerance() * 10.0).flagged_faces();
+        assert_eq!(flagged.len(), 5, "the square and the walls round the gap");
+        let ids: Vec<daedalus_core::FaceId> = flagged.iter().map(|&f| active.face_id(f)).collect();
+        // the square, the first face, erased: it is flagged no longer, and the walls, numbered anew, still are
+        m.erase_face(m.mesh().face_index(lone).unwrap()).unwrap();
+        let now = flagged_faces(m.mesh(), &ids);
+        let walls: Vec<usize> = flagged.iter().copied().filter(|&f| active.face_id(f) != lone).collect();
+        assert_ne!(now, walls, "numbered anew");
+        let mut found: Vec<daedalus_core::FaceId> = now.iter().map(|&f| m.mesh().face_id(f)).collect();
+        found.sort_unstable();
+        let mut want: Vec<daedalus_core::FaceId> = ids.iter().copied().filter(|&id| id != lone).collect();
+        want.sort_unstable();
+        assert_eq!(found, want, "the same four walls");
+        // a wall erased is flagged no longer
+        m.erase_face(now[0]).unwrap();
+        assert_eq!(flagged_faces(m.mesh(), &ids).len(), 3);
+    }
+
     #[test]
     fn entity_info_on_a_read_only_import_s_edges_reads_the_import_and_offers_nothing_to_type_into() {
         // a circle of 24 segments, radius 1 m, as one face
@@ -3988,6 +4025,14 @@ mod tests {
         assert_eq!(edge_info(None, &circle, &[[0, 1]], units, 0), Some(ui::Info::Edge { length: side }));
         assert_eq!(edge_info(None, &circle, &[[0, 99]], units, 0), None, "an edge the import does not have shows nothing");
     }
+}
+
+/// The faces of `mesh` with identities `ids` (the ones the last inspection flagged), wherever their numbers went; sorted, for
+/// drawing. A face that is gone is no longer flagged.
+fn flagged_faces(mesh: &HalfEdgeMesh, ids: &[daedalus_core::FaceId]) -> Vec<usize> {
+    let mut faces: Vec<usize> = mesh.face_indices(ids).into_iter().flatten().collect();
+    faces.sort_unstable();
+    faces
 }
 
 /// What View > Hidden Geometry draws: what is hidden inside each group of the open context (by its number), and the rest

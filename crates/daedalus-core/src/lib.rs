@@ -25,6 +25,6 @@ pub mod trim;
 pub mod units;
 
 pub use halfedge::{HalfEdgeMesh, TopologyError};
-pub use mesh::{FaceId, Mesh, Paint};
+pub use mesh::{FaceId, Mesh, Paint, VertexId};
 pub use model::Model;
 pub use sketch::Plane;

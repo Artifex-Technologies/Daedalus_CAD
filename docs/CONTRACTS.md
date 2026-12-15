@@ -16,8 +16,8 @@ Used by: Labyrinth OS's `daedalus-cad-git` recipe (and through it Agora's catalo
 
 Plain text, versioned (version 6 holds sheet-metal parts, 8 what is hidden, 9 a Stress Test study with its results, 10 screen text, 11 layers and saved scenes), keeps everything; `.daedalus`, its earlier name, still opens.
 A newer Daedalus reads every older version. The Stress Test study inside it has a version of its own (2: a part inside groups,
-result surfaces with shared corners and values to four significant digits; a study version 1 holds is still written as
-version 1); a Daedalus that does not know a study's version opens the model without the study and says so. Written and read by `crates/daedalus-io/src/native.rs`.
+result surfaces with shared corners and values to four significant digits; 3: the picked faces by their identities; a study
+is still written in the oldest version that holds it); a Daedalus that does not know a study's version opens the model without the study and says so. Written and read by `crates/daedalus-io/src/native.rs`.
 Used by: Daedalus itself; nothing else reads it yet.
 
 ### `.dskp` (from `tools/skp-convert`)
