@@ -1,6 +1,7 @@
+use crate::collapse::Welded;
 use crate::halfedge::KeptMesh;
 use crate::scene::{Context, Definition, Instance, InstanceId, Layer, Notes, Page, PageCamera, Piece, Scene, Texture, Xform};
-use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError};
+use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError, VertexId};
 use std::sync::Arc;
 
 /// Merges coplanar faces of `m` in place, those for which `touched` holds (by face index) with their neighbours; returns
@@ -24,33 +25,37 @@ fn merge_in_place(m: &mut HalfEdgeMesh, face: Option<usize>, touched: impl Fn(us
 /// (new identities) are merged, so a line drawn elsewhere stays. Made on the faces near the push alone
 /// ([`HalfEdgeMesh::edit_near`]) unless it would cross a face on its way: what that does (refused, through the solid and out
 /// the other side, landed on another solid) depends on the whole of the solids involved. Returns where the face pushed
-/// went, None when it is gone (pushed flat onto a face with the same corners): then only what the push made is merged.
-fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<Option<usize>, TopologyError> {
+/// went, None when it is gone (pushed flat onto a face with the same corners): then only what the push made is merged; and
+/// the corners the push welded onto others (see [`Welded`]).
+fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<(Option<usize>, Welded), TopologyError> {
     match push_near(m, face, distance) {
-        Some(f) => Ok(f),
+        Some(done) => Ok(done),
         None => pushed_whole(m, face, distance),
     }
 }
 
-/// [`pushed`] on the faces near the push; None, and the mesh as it was, when it is not made there.
-pub(crate) fn push_near(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Option<Option<usize>> {
+/// [`pushed`] on the faces near the push; None, and the mesh as it was, when it is not made there. The welds are by identity,
+/// so they hold on the whole mesh as on the part, but for the identities the part gave corners that had none (`Part::gave`):
+/// left out, as the whole mesh leaves out a corner with none.
+pub(crate) fn push_near(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Option<(Option<usize>, Welded)> {
     let region = m.push_region(face, distance)?;
-    let (f, part) = m.edit_near(region, |p, part| {
+    let ((f, mut welded), part) = m.edit_near(region, |p, part| {
         let f = part.of(face)?;
         if p.push_crosses(f, distance) {
             return None;
         }
         pushed_whole(p, f, distance).ok()
     })?;
-    Some(f.map(|f| part.placed(f)))
+    welded.retain(|&(x, y)| !part.gave(x) && !part.gave(y));
+    Some((f.map(|f| part.placed(f)), welded))
 }
 
 /// [`pushed`] on the whole mesh.
-pub(crate) fn pushed_whole(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<Option<usize>, TopologyError> {
+pub(crate) fn pushed_whole(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<(Option<usize>, Welded), TopologyError> {
     let before: std::collections::HashSet<crate::FaceId> = m.face_ids().iter().copied().filter(|&id| id != 0).collect();
-    let f = m.push_pull_to(face, distance)?;
+    let (f, welded) = m.push_pull_welding(face, distance)?;
     let ids: Vec<crate::FaceId> = (0..m.face_count()).map(|i| m.face_id(i)).collect();
-    Ok(merge_in_place(m, f, |i| Some(i) == f || ids.get(i).is_none_or(|id| *id == 0 || !before.contains(id))))
+    Ok((merge_in_place(m, f, |i| Some(i) == f || ids.get(i).is_none_or(|id| *id == 0 || !before.contains(id))), welded))
 }
 
 /// The openings the instances `ids` of the open context cut, taken away (they are being erased).
@@ -311,9 +316,12 @@ pub struct Model {
     /// The instances opened, from the top (see `Scene::ctx`).
     open: Vec<usize>,
     /// The steps to undo and to redo: the model at the step's far end (before it to undo, after it to redo), that end's
-    /// state, and whether the step only switched layers on or off.
-    undo: Vec<(Snapshot, u64, bool)>,
-    redo: Vec<(Snapshot, u64, bool)>,
+    /// state, whether the step only switched layers on or off, and the edges it left known by other ends.
+    undo: Vec<(Snapshot, u64, bool, Renamed)>,
+    redo: Vec<(Snapshot, u64, bool, Renamed)>,
+    /// The edges the last change (an edit, undo or redo) left known by other ends, while it is the last (its revision), and
+    /// whether it was an undo (see [`Model::edges_after`]).
+    renamed: (u64, Renamed, bool),
     /// The latest snapshot taken: the next one shares what has not changed since with it (see [`Snapshot`]).
     base: Option<Snapshot>,
     /// Which state the mesh is in: a new number for every edit, carried along by undo and redo, so "unchanged since saving"
@@ -357,14 +365,21 @@ struct Snapshot {
     open: Vec<usize>,
 }
 
+/// The edges and loose lines a step left known by other ends' identities (a corner of theirs took another's: see
+/// [`Model::mirror`] and [`Model::push_pull`]), each as it was known before the step and after it. An edge in two places
+/// after it (a flipped face's
+/// edge shared with a face that stays: flipped, and left behind) has a pair for each, the flipped one first even when that
+/// one is known by the same ends; an edge known by the same ends and nothing else has none.
+type Renamed = Arc<[([VertexId; 2], [VertexId; 2])]>;
+
 /// Drops from `steps` (the undo or the redo list, its last next to the model as it is, which has `layers` and is open at
 /// `open`) each step that only switched layers and now leaves them as the step nearer the model has them (as after
 /// `show_page` gave the history its layers): undoing or redoing it would change nothing.
-fn drop_empty_switches(steps: &mut Vec<(Snapshot, u64, bool)>, layers: &[Layer], open: &[usize]) {
+fn drop_empty_switches(steps: &mut Vec<(Snapshot, u64, bool, Renamed)>, layers: &[Layer], open: &[usize]) {
     let mut keep = vec![true; steps.len()];
     let mut nearer = (layers, open);
     for k in (0..steps.len()).rev() {
-        let (snap, _, switch) = &steps[k];
+        let (snap, _, switch, _) = &steps[k];
         if *switch && snap.layers[..] == *nearer.0 && snap.open == nearer.1 {
             keep[k] = false;
         } else {
@@ -385,6 +400,49 @@ fn layer_across(from: &[Layer], to: &[Layer], i: usize) -> Option<usize> {
         let name = &from.get(i)?.name;
         to.iter().position(|l| l.name == *name)
     }
+}
+
+/// The edges Mirror in place left known by other ends (see [`Renamed`]): each edge of what was flipped (`flipped`: its mesh,
+/// the identities its corners had, and their numbers in `m` now) and of what stays (`stayed`: its edges, whose corners keep
+/// their numbers in `m`, and the identities they had), as it was known before and is now. The flipped come first: an edge
+/// both have (a flipped face's, shared with a face that stays) goes with its face.
+fn renamed_by_mirror(m: &HalfEdgeMesh, flipped: (&Mesh, &[VertexId], &[u32]), stayed: (&[(u32, u32)], &[VertexId])) -> Renamed {
+    let ((mesh, was, went), (edges, was_stayed)) = (flipped, stayed);
+    let key = |x: VertexId, y: VertexId| [x.min(y), x.max(y)];
+    let pairs = mesh
+        .all_edges()
+        .into_iter()
+        .map(|(a, b)| (key(was[a as usize], was[b as usize]), m.edge_id([went[a as usize], went[b as usize]])))
+        .chain(edges.iter().map(|&(a, b)| (key(was_stayed[a as usize], was_stayed[b as usize]), m.edge_id([a, b]))));
+    // an edge with a corner that had no identity was known by none
+    let mut seen = std::collections::HashSet::new();
+    let mut pairs: Vec<_> = pairs.filter(|&(was, now)| !was.contains(&0) && seen.insert((was, now))).collect();
+    let moved: std::collections::HashSet<[VertexId; 2]> = pairs.iter().filter(|(was, now)| was != now).map(|&(was, _)| was).collect();
+    pairs.retain(|(was, now)| was != now || moved.contains(was));
+    pairs.into()
+}
+
+/// The edges a step that welded corners onto others (`welded`, see [`Welded`]) left known by other ends (see [`Renamed`]):
+/// each edge of `was` (the geometry before it, as the step keeps it) ending at a corner welded, as it was known before and is
+/// now. An edge whose two ends became one is gone and has none. The edges at those corners are read from the step's lists
+/// where its chunks keep them ([`KeptMesh::edges_at`]): the mesh is not made again.
+fn renamed_by_welds(was: &KeptMesh, welded: &[(VertexId, VertexId)]) -> Renamed {
+    if welded.is_empty() {
+        return Renamed::default();
+    }
+    let to: std::collections::HashMap<VertexId, VertexId> = welded.iter().copied().collect();
+    let mut from: Vec<VertexId> = to.keys().copied().collect();
+    from.sort_unstable();
+    let to = |x: VertexId| to.get(&x).copied().unwrap_or(x);
+    // an edge with a corner that had no identity was known by none
+    let edges = was.edges_at(&from).into_iter().filter(|ids| !ids.contains(&0));
+    edges
+        .filter_map(|ids| {
+            let [x, y] = ids.map(to);
+            let now = [x.min(y), x.max(y)];
+            (x != y && now != ids).then_some((ids, now))
+        })
+        .collect()
 }
 
 /// `now` as an `Arc`: the one `old` holds when it is equal (nothing to copy), else a copy.
@@ -676,7 +734,7 @@ impl Model {
                 }
                 self.settle_layers(&before, makes);
                 self.leave_off();
-                self.undo.push((before, self.state, false));
+                self.undo.push((before, self.state, false, Renamed::default()));
                 self.redo.clear();
                 self.next_state += 1;
                 self.state = self.next_state;
@@ -1397,7 +1455,8 @@ impl Model {
             return Err(nothing());
         }
         // flipped in place, nothing is made (nothing goes on the current layer); a copy is made
-        self.edit_with(true, copy, |m, s, open| {
+        let (n, renamed) = self.edit_with(true, copy, |m, s, open| {
+            let mut renamed = Renamed::default();
             if !faces.is_empty() || !lines.is_empty() {
                 if let Some(&bad) = faces.iter().find(|&&f| f >= mesh.faces.len()) {
                     return Err(TopologyError::FaceOutOfRange(bad));
@@ -1418,10 +1477,20 @@ impl Model {
                 loose.edge_layers = mesh.edge_layers.iter().copied().filter(|(e, _)| is_line(e)).collect();
                 loose.edge_colors = mesh.edge_colors.iter().copied().filter(|(e, _)| is_line(e)).collect();
                 loose.compact();
+                // the identities the corners flipped had (a corner of both a face and a line taken is in `part` twice, the
+                // line's without one there)
+                let mut was_flipped: Vec<VertexId> = (0..part.positions.len() as u32).map(|v| part.vertex_id(v)).collect();
+                was_flipped.extend((0..loose.positions.len() as u32).map(|v| loose.vertex_id(v)));
                 part.append_moved(&loose, None);
                 let flipped = part.transformed(&t);
                 let mut base = if copy { mesh.clone() } else { rest };
                 let tol = base.tolerance().max(flipped.tolerance());
+                // what stays, and the identities its corners had before some are split below
+                let (stayed, was_stayed): (Vec<(u32, u32)>, Vec<VertexId>) = if copy {
+                    Default::default()
+                } else {
+                    (base.all_edges(), (0..base.positions.len() as u32).map(|v| base.vertex_id(v)).collect())
+                };
                 if !copy {
                     // a corner shared with what stays is split in two where the flip moves it away (where it stays, the two
                     // weld again): the flipped one keeps its identity, so what is flipped is still itself, and the one left
@@ -1437,24 +1506,35 @@ impl Model {
                         }
                     }
                 }
-                // flipped in place, the faces and lines are the same ones and keep their identities; a copy is new
+                // flipped in place, the faces and lines are the same ones and keep their identities, and where each corner
+                // went says which edges are known by other ends; a copy is new
                 let add = |m: &mut Mesh, weld: Option<f64>| match (copy, weld) {
                     (false, _) => m.append_moved(&flipped, weld),
                     (true, Some(tol)) => m.append_welded(&flipped, tol),
-                    (true, None) => m.append(&flipped),
-                };
-                let mut joined = base.clone();
-                add(&mut joined, Some(tol));
-                // welded where it touches, when that stays a valid surface (a copy that shares a whole face with the original
-                // does not: it is kept beside it, unjoined)
-                *m = match HalfEdgeMesh::from_mesh(&joined) {
-                    Ok(h) => h,
-                    Err(_) => {
-                        let mut apart = base;
-                        add(&mut apart, None);
-                        HalfEdgeMesh::from_mesh(&apart)?
+                    (true, None) => {
+                        m.append(&flipped);
+                        Vec::new()
                     }
                 };
+                let mut joined = base.clone();
+                let went = add(&mut joined, Some(tol));
+                // welded where it touches, when that stays a valid surface (a copy that shares a whole face with the original
+                // does not: it is kept beside it, unjoined)
+                let went = match HalfEdgeMesh::from_mesh(&joined) {
+                    Ok(h) => {
+                        *m = h;
+                        went
+                    }
+                    Err(_) => {
+                        let mut apart = base;
+                        let went = add(&mut apart, None);
+                        *m = HalfEdgeMesh::from_mesh(&apart)?;
+                        went
+                    }
+                };
+                if !copy {
+                    renamed = renamed_by_mirror(m, (&flipped, &was_flipped, &went), (&stayed, &was_stayed));
+                }
             }
             let w = s.world(open);
             let back = w.inverse().ok_or(TopologyError::DegenerateNormal)?;
@@ -1477,8 +1557,10 @@ impl Model {
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
                 ctx.instances.push(Instance { def, xf: local.after(&inst.xf), id: 0, ..inst });
             }
-            Ok(faces.len() + lines.len() + instances.len())
-        })
+            Ok((faces.len() + lines.len() + instances.len(), renamed))
+        })?;
+        self.rename(renamed);
+        Ok(n)
     }
 
     /// Move with Ctrl on loose geometry: a copy of `faces`, `t` applied, added beside them (welded where it touches).
@@ -1967,7 +2049,7 @@ impl Model {
         for steps in [&mut self.undo, &mut self.redo] {
             let mut nearer = live.clone();
             let mut known: Vec<Option<bool>> = live.iter().map(|l| Some(l.visible)).collect();
-            for (snap, state, _) in steps.iter_mut().rev() {
+            for (snap, state, ..) in steps.iter_mut().rev() {
                 let shown: Vec<Option<bool>> =
                     (0..snap.layers.len()).map(|j| layer_across(&snap.layers, &nearer, j).and_then(|n| known[n])).collect();
                 if snap.layers.iter().zip(&shown).any(|(l, v)| v.is_some_and(|v| v != l.visible)) {
@@ -2445,7 +2527,12 @@ impl Model {
     /// Pushes or pulls a face, then merges coplanar faces as SketchUp does (pushing a face of a solid again leaves no seam).
     /// Returns the pushed face's index after the merge (0 when it is gone: pushed flat onto a face with the same corners).
     pub fn push_pull(&mut self, face: usize, distance: f64) -> Result<usize, TopologyError> {
-        self.edit(|m| Ok(pushed(m, face, distance)?.unwrap_or(0)))
+        let (f, welded) = self.edit(|m| pushed(m, face, distance))?;
+        // a face landed on another has its corners welded onto the corners there: the edges ending at them are known by
+        // other ends
+        let renamed = self.undo.last().map(|(before, ..)| renamed_by_welds(&before.mesh, &welded)).unwrap_or_default();
+        self.rename(renamed);
+        Ok(f.unwrap_or(0))
     }
 
     /// The mesh a push/pull of `face` by `distance` would leave (the live drag's preview), made by the very code the commit runs.
@@ -2489,6 +2576,46 @@ impl Model {
         self.edit(|m| m.split_face(face, a, b))
     }
 
+    /// Keeps on the step just made the edges it left known by other ends (see [`Renamed`]), so undo and redo follow them too,
+    /// and follows them across it now (see [`Model::edges_after`]).
+    fn rename(&mut self, renamed: Renamed) {
+        if let Some(step) = self.undo.last_mut() {
+            step.3 = renamed.clone();
+        }
+        self.renamed = (self.revision, renamed, false);
+    }
+
+    /// The edges and loose lines `ids` named before the last change (each by its ends' identities, see
+    /// [`HalfEdgeMesh::edge_id`]), as they are known after it, so a selection follows them (found again with
+    /// [`HalfEdgeMesh::edge_indices`]). An edge is known by other ends when a corner of it took another's identity: Mirror in
+    /// place welds a flipped corner onto one already there (it is that one) and splits one it flips away from what stays (the
+    /// one left behind is new), and Push/Pull welds the corners of a face landed on another onto the corners there. Undone,
+    /// such an edge is known by its old ends again, and an edge two were welded into is both of them. Every other edge is
+    /// known as it was. Only right after the change (an edit, undo or redo), until anything else changes the model (see
+    /// [`Model::revision`]).
+    pub fn edges_after(&self, ids: &[[VertexId; 2]]) -> Vec<[VertexId; 2]> {
+        use std::collections::{HashMap, HashSet};
+        let (at, renamed, undone) = &self.renamed;
+        if *at != self.revision || renamed.is_empty() {
+            return ids.to_vec();
+        }
+        if !undone {
+            // each where its first pair says
+            let mut ahead = HashMap::new();
+            for &(was, now) in renamed.iter() {
+                ahead.entry(was).or_insert(now);
+            }
+            return ids.iter().map(|id| ahead.get(id).copied().unwrap_or(*id)).collect();
+        }
+        // each back to every edge that went to it, and to itself unless it went elsewhere
+        let mut back: HashMap<[VertexId; 2], Vec<[VertexId; 2]>> = HashMap::new();
+        for &(was, now) in renamed.iter() {
+            back.entry(now).or_default().push(was);
+        }
+        let went: HashSet<[VertexId; 2]> = renamed.iter().map(|&(was, _)| was).collect();
+        ids.iter().flat_map(|id| back.get(id).into_iter().flatten().copied().chain((!went.contains(id)).then_some(*id))).collect()
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -2499,10 +2626,11 @@ impl Model {
 
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
-            Some((prev, state, switch)) => {
+            Some((prev, state, switch, renamed)) => {
                 let now = self.snapshot();
                 self.restore(&prev);
-                self.redo.push((now, self.state, switch));
+                self.renamed = (self.revision, renamed.clone(), true);
+                self.redo.push((now, self.state, switch, renamed));
                 self.state = state;
                 true
             }
@@ -2512,10 +2640,11 @@ impl Model {
 
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
-            Some((next, state, switch)) => {
+            Some((next, state, switch, renamed)) => {
                 let now = self.snapshot();
                 self.restore(&next);
-                self.undo.push((now, self.state, switch));
+                self.renamed = (self.revision, renamed.clone(), false);
+                self.undo.push((now, self.state, switch, renamed));
                 self.state = state;
                 true
             }
@@ -5164,6 +5293,172 @@ mod tests {
         assert!(mesh.lines.iter().all(|&[a, b]| mesh.edge_layer(a, b) == 0), "both on Layer0");
         let along = mesh.lines.iter().find(|&&l| l != flipped).unwrap().map(|v| mesh.positions[v as usize]);
         assert_eq!(along, [[0.0; 3], [1.0, 0.0, 0.0]], "the line left behind");
+    }
+
+    /// DAE-98: a line flipped in place onto a corner already there is welded to it, and the corner keeps its own identity, so
+    /// the line is known by other ends afterwards: the model says which, so a selection follows it, through undo and redo
+    /// too, and only right after the change.
+    #[test]
+    fn a_line_mirrored_onto_a_corner_already_there_is_followed_to_its_new_ends_through_undo_and_redo() {
+        let mut m = Model::new();
+        m.add_line([3.0, 0.0, 0.0], [4.0, 0.0, 0.0]).unwrap();
+        m.add_line([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        // the line up at `x`, by its ends' numbers (lower first)
+        let up = |m: &Model, x: f64| {
+            let p = |v: u32| m.mesh().positions[v as usize];
+            m.mesh().lines.iter().find(|&&[a, b]| p(a)[0] == x && p(b)[0] == x).map(|&[a, b]| [a.min(b), a.max(b)])
+        };
+        // the edges `ids` name that are there, as a selection finds them
+        let found = |m: &Model, ids: &[[VertexId; 2]]| m.mesh().edge_indices(ids).into_iter().flatten().collect::<Vec<_>>();
+        let line = up(&m, 1.0).expect("the line up");
+        let id = m.mesh().edge_id(line);
+        m.mirror(&[], &[line], &[], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        let flipped = up(&m, 3.0).expect("flipped across x = 2");
+        let mesh = m.mesh().to_mesh();
+        assert_eq!(mesh.positions.iter().filter(|p| **p == [3.0, 0.0, 0.0]).count(), 1, "welded to the corner there");
+        assert!(found(&m, &[id]).is_empty(), "known by other ends");
+        let now = m.edges_after(&[id]);
+        assert_eq!(found(&m, &now), vec![flipped], "followed there");
+        // undo and redo, each followed from what is found before it (the selection, taken again)
+        assert!(m.undo());
+        assert_eq!(found(&m, &m.edges_after(&now)), vec![line], "undone: known by its old ends again");
+        assert!(m.redo());
+        assert_eq!(found(&m, &m.edges_after(&[id])), vec![flipped], "redone");
+        // only right after the change: the next one renames nothing
+        m.add_line([0.0, 5.0, 0.0], [1.0, 5.0, 0.0]).unwrap();
+        assert_eq!(m.edges_after(&[id]), vec![id]);
+    }
+
+    /// DAE-98: where Mirror in place flips a corner away from what stays, the corner is split in two and the one left behind
+    /// is new, so an edge of what stays that ends there (a square's edge, picked with the line flipped; a face's edge is not
+    /// flipped alone) is known by other ends too, and followed the same way.
+    #[test]
+    fn an_edge_left_behind_at_a_corner_a_mirror_splits_is_followed_to_its_new_ends_through_undo_and_redo() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.add_line([1.0, 0.0, 0.0], [1.0, -1.0, 0.0]).unwrap();
+        let line = m.mesh().lines[0];
+        // the square's edge along y = 0
+        let bottom = |m: &Model| {
+            let p = |v: u32| m.mesh().positions[v as usize];
+            m.mesh().to_mesh().edges().into_iter().find(|&(a, b)| p(a)[1] == 0.0 && p(b)[1] == 0.0).map(|(a, b)| [a, b])
+        };
+        let found = |m: &Model, ids: &[[VertexId; 2]]| m.mesh().edge_indices(ids).into_iter().flatten().collect::<Vec<_>>();
+        let edge = bottom(&m).expect("the square's bottom edge");
+        let ids = [m.mesh().edge_id(line), m.mesh().edge_id(edge)];
+        assert_eq!(m.mirror(&[], &[line, edge], &[], [3.0, 0.0, 0.0], [1.0, 0.0, 0.0], false), Ok(1), "the line alone");
+        let mesh = m.mesh().to_mesh();
+        let flipped = mesh.lines[0];
+        assert_eq!(flipped.map(|v| mesh.positions[v as usize][0]), [5.0, 5.0], "flipped across x = 3");
+        let flipped = [flipped[0].min(flipped[1]), flipped[0].max(flipped[1])];
+        let left = bottom(&m).expect("the square's edge stays");
+        assert_eq!(found(&m, &ids), vec![flipped], "the line flipped keeps its ends' identities, the edge left is known by others");
+        let now = m.edges_after(&ids);
+        assert_eq!(found(&m, &now), vec![flipped, left], "both followed");
+        assert!(m.undo());
+        assert_eq!(found(&m, &m.edges_after(&now)), vec![[line[0].min(line[1]), line[0].max(line[1])], edge], "undone");
+        assert!(m.redo());
+        assert_eq!(found(&m, &m.edges_after(&ids)), vec![flipped, left], "redone");
+    }
+
+    /// DAE-98: a square flipped in place against another, its edge welded onto the other's: the edge picked with it is followed
+    /// onto the one they share (known by the other's ends), and undone, that one is both edges again.
+    #[test]
+    fn an_edge_welded_onto_an_edge_already_there_is_followed_and_is_both_again_when_undone() {
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.add_rectangle([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let found = |m: &Model, ids: &[[VertexId; 2]]| m.mesh().edge_indices(ids).into_iter().flatten().collect::<Vec<_>>();
+        // the edge along y at `x`
+        let at = |m: &Model, x: f64| {
+            let p = |v: u32| m.mesh().positions[v as usize];
+            m.mesh().to_mesh().edges().into_iter().find(|&(a, b)| p(a)[0] == x && p(b)[0] == x).map(|(a, b)| [a, b])
+        };
+        let left = (0..2).find(|&f| m.mesh().face_vertices(f).iter().all(|&v| m.mesh().positions[v as usize][0] < 1.5)).unwrap();
+        let (edge, other) = (at(&m, 0.0).unwrap(), at(&m, 2.0).unwrap());
+        let ids = [m.mesh().edge_id(edge), m.mesh().edge_id(other)];
+        m.mirror(&[left], &[edge], &[], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        let shared = at(&m, 2.0).unwrap();
+        assert!(at(&m, 0.0).is_none() && m.mesh().face_count() == 2, "the flipped square lies against the other");
+        assert!(found(&m, &ids[..1]).is_empty(), "known by the other's ends");
+        assert_eq!(found(&m, &m.edges_after(&ids[..1])), vec![shared], "followed onto the edge they share");
+        assert!(m.undo());
+        assert_eq!(found(&m, &m.edges_after(&ids[1..])), vec![edge, other], "undone: both edges");
+    }
+
+    /// DAE-98: a box's side pushed onto another box lands on its side back to back, and its corners are welded onto the
+    /// corners there, which keep their identities: an edge of the side pushed is followed onto the edge the boxes share now,
+    /// and undone, that one is both edges again.
+    #[test]
+    fn an_edge_a_push_welds_onto_corners_already_there_is_followed_through_undo_and_redo() {
+        let mut m = Model::new();
+        for x in [0.0, 2.0] {
+            let f = m.add_rectangle([x, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+            m.push_pull(f, 1.0).unwrap();
+        }
+        let found = |m: &Model, ids: &[[VertexId; 2]]| m.mesh().edge_indices(ids).into_iter().flatten().collect::<Vec<_>>();
+        // the edge along y on top at `x` (the bottoms are merged after the push)
+        let at = |m: &Model, x: f64| {
+            let p = |v: u32| m.mesh().positions[v as usize];
+            let along = |v: u32| p(v)[0] == x && p(v)[2] == 1.0;
+            m.mesh().to_mesh().edges().into_iter().find(|&(a, b)| along(a) && along(b)).map(|(a, b)| [a, b])
+        };
+        let (edge, other) = (at(&m, 1.0).unwrap(), at(&m, 2.0).unwrap());
+        let ids = [m.mesh().edge_id(edge), m.mesh().edge_id(other)];
+        let side =
+            (0..m.mesh().face_count()).find(|&f| m.mesh().face_vertices(f).iter().all(|&v| m.mesh().positions[v as usize][0] == 1.0));
+        m.push_pull(side.expect("the first box's side facing the other"), 1.0).unwrap();
+        assert!((m.mesh().signed_volume() - 3.0).abs() < 1e-9 && m.mesh().euler_characteristic() == 2, "one solid");
+        let shared = at(&m, 2.0).expect("the edge the boxes share");
+        assert!(at(&m, 1.0).is_none() && found(&m, &ids[..1]).is_empty(), "known by the other box's corners");
+        let now = m.edges_after(&ids[..1]);
+        assert_eq!(found(&m, &now), vec![shared], "followed there");
+        assert!(m.undo());
+        assert_eq!(found(&m, &m.edges_after(&now)), vec![edge, other], "undone: both edges");
+        assert!(m.redo());
+        assert_eq!(found(&m, &m.edges_after(&ids[..1])), vec![shared], "redone");
+    }
+
+    /// A box's side pushed onto another box, as above, in a group of over a thousand faces, where the push is made on the faces
+    /// near it ([`push_near`]): its welds are by identity, the same there, so the edge is followed through undo and redo as in
+    /// a small model.
+    #[test]
+    fn an_edge_a_push_on_a_part_welds_onto_corners_already_there_is_followed_through_undo_and_redo() {
+        let mut m = Model::new();
+        let g = m.place_group(&sheet(40), false).unwrap();
+        m.open(g).unwrap();
+        // two boxes floating over the sheet
+        for x in [0.0, 2.0] {
+            let f = m.add_rectangle([x, 0.0, 3.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+            m.push_pull(f, 1.0).unwrap();
+        }
+        assert!(m.mesh().face_count() > 1600);
+        let found = |m: &Model, ids: &[[VertexId; 2]]| m.mesh().edge_indices(ids).into_iter().flatten().collect::<Vec<_>>();
+        // the edge along y on top at `x`
+        let at = |m: &Model, x: f64| {
+            let p = |v: u32| m.mesh().positions[v as usize];
+            let along = |v: u32| p(v)[0] == x && p(v)[2] == 4.0;
+            m.mesh().to_mesh().edges().into_iter().find(|&(a, b)| along(a) && along(b)).map(|(a, b)| [a, b])
+        };
+        let (edge, other) = (at(&m, 1.0).unwrap(), at(&m, 2.0).unwrap());
+        let ids = [m.mesh().edge_id(edge), m.mesh().edge_id(other)];
+        let side = (0..m.mesh().face_count())
+            .find(|&f| m.mesh().face_vertices(f).iter().all(|&v| m.mesh().positions[v as usize][0] == 1.0))
+            .expect("the first box's side facing the other");
+        let on_part = push_near(&mut m.mesh().clone(), side, 1.0);
+        assert_eq!(on_part.map(|(_, welded)| welded.len()), Some(4), "made on a part, the side's corners welded");
+        m.push_pull(side, 1.0).unwrap();
+        let shared = at(&m, 2.0).expect("the edge the boxes share");
+        assert!(at(&m, 1.0).is_none() && found(&m, &ids[..1]).is_empty(), "known by the other box's corners");
+        let now = m.edges_after(&ids[..1]);
+        assert_eq!(found(&m, &now), vec![shared], "followed there");
+        assert!(m.undo());
+        assert_eq!(found(&m, &m.edges_after(&now)), vec![edge, other], "undone: both edges");
+        assert!(m.redo());
+        assert_eq!(found(&m, &m.edges_after(&ids[..1])), vec![shared], "redone");
+        // only right after the change: the next edit, a line on the sheet made on a part too, renames nothing
+        m.add_line([30.5, 30.0, 0.0], [30.5, 31.0, 0.0]).unwrap();
+        assert_eq!(m.edges_after(&ids[..1]), ids[..1].to_vec());
     }
 
     /// DAE-50: Move with Ctrl copies faces: the copies are new faces, the originals keep their identities.

@@ -154,10 +154,15 @@ fn edits_inside_an_open_group_of_100k_faces() {
     const STEPS: usize = 5;
     type Edit<'a> = &'a dyn Fn(&mut Model, &[FaceId], usize);
     // each edit on its own row of faces, `k` along it
-    let edits: [(&str, Edit); 8] = [
+    let edits: [(&str, Edit); 9] = [
         ("paint a face", &|m, ids, k| m.paint(&[grid_face(m, ids, 10 + k, 20)], Some([200, 40, 30].into())).unwrap()),
         ("push/pull a face", &|m, ids, k| {
             m.push_pull(grid_face(m, ids, 10 + 3 * k, 60), 0.01).unwrap();
+        }),
+        // the face pulled up just before, pushed back flush: its corners weld onto the grid's, and the step records the edges
+        // ending at them as known by other ends now (what `Model::edges_after` reads; not called here)
+        ("push a face back (welds)", &|m, ids, k| {
+            m.push_pull(grid_face(m, ids, 10 + 3 * k, 60), -0.01).unwrap();
         }),
         ("draw a line across a face", &|m, _, k| {
             let (a, b) = (grid_point(10 + 3 * k, 100), grid_point(10 + 3 * k, 101));

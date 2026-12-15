@@ -612,7 +612,8 @@ impl Mesh {
 
     /// Like [`Mesh::append`], but a vertex of `other` within `tol` of one already here becomes that vertex, so the two
     /// share their touching corners and edges. A line of `other` that lands on an edge already here is not added again.
-    pub fn append_welded(&mut self, other: &Mesh, tol: f64) {
+    /// Returns where each of `other`'s vertices went: its number here.
+    pub fn append_welded(&mut self, other: &Mesh, tol: f64) -> Vec<u32> {
         let key = |p: [f64; 3]| p.map(|c| (c / tol).round() as i64);
         let mut at: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
         for (i, &p) in self.positions.iter().enumerate() {
@@ -667,17 +668,22 @@ impl Mesh {
         for (i, h) in other.holes.iter().enumerate() {
             self.set_holes(faces_before + i, h.iter().map(|r| r.iter().map(|&v| map[v as usize]).collect()).collect());
         }
+        map
     }
 
     /// [`Mesh::append_welded`] (with `weld`'s tolerance) or [`Mesh::append`], for geometry moved here rather than copied
     /// (Explode, Mirror in place): the faces and vertices added keep their identities in `other`, each one this mesh does not
-    /// use already. A vertex welded onto one here is that vertex, with its identity.
-    pub fn append_moved(&mut self, other: &Mesh, weld: Option<f64>) {
-        let (faces_before, vertices_before) = (self.faces.len(), self.positions.len());
-        match weld {
+    /// use already. A vertex welded onto one here is that vertex, with its identity. Returns where each of `other`'s vertices
+    /// went: its number here.
+    pub fn append_moved(&mut self, other: &Mesh, weld: Option<f64>) -> Vec<u32> {
+        let (faces_before, vertices_before) = (self.faces.len(), self.positions.len() as u32);
+        let map = match weld {
             Some(tol) => self.append_welded(other, tol),
-            None => self.append(other),
-        }
+            None => {
+                self.append(other);
+                (vertices_before..self.positions.len() as u32).collect()
+            }
+        };
         let mut used: std::collections::HashSet<FaceId> = self.face_ids.iter().copied().collect();
         for f in 0..other.faces.len() {
             let id = other.face_id(f);
@@ -685,22 +691,15 @@ impl Mesh {
                 self.set_face_id(faces_before + f, id);
             }
         }
-        // a vertex added is where one of `other`'s is (welding keeps the point it adds): the first of those gives its identity
+        // a vertex added takes the identity of the first of `other`'s that went to it with one not in use here
         let mut used: std::collections::HashSet<VertexId> = self.vertex_ids.iter().copied().collect();
-        let mut by_place: std::collections::HashMap<[u64; 3], VertexId> = std::collections::HashMap::new();
-        for (v, p) in other.positions.iter().enumerate() {
+        for (v, &at) in map.iter().enumerate() {
             let id = other.vertex_id(v as u32);
-            if id != 0 && !used.contains(&id) {
-                by_place.entry(p.map(f64::to_bits)).or_insert(id);
+            if at >= vertices_before && self.vertex_id(at) == 0 && id != 0 && used.insert(id) {
+                self.set_vertex_id(at, id);
             }
         }
-        for v in vertices_before..self.positions.len() {
-            if let Some(&id) = by_place.get(&self.positions[v].map(f64::to_bits)) {
-                if used.insert(id) {
-                    self.set_vertex_id(v as u32, id);
-                }
-            }
-        }
+        map
     }
 
     /// Each face made of pieces joined by hidden seams (how a face with a hole was kept before faces had holes) becomes one

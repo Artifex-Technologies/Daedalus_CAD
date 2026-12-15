@@ -23,6 +23,8 @@ pub(crate) struct Part {
     placed: Vec<usize>,
     /// The box in which every corner of the mesh has all its faces and lines in the part.
     round: Bounds,
+    /// The identities the part gave the corners that had none (see `Taken::ids`), sorted.
+    given: Vec<VertexId>,
 }
 
 impl Part {
@@ -40,6 +42,12 @@ impl Part {
     /// that stays in it goes as it would on the whole mesh.
     pub(crate) fn whole_within(&self) -> Bounds {
         self.round
+    }
+
+    /// Whether `id` is one the part gave a corner that had none: on the whole mesh that corner is known by none while it is
+    /// edited, so what an edit says of it by identity (a push's welds) is left out, as there.
+    pub(crate) fn gave(&self, id: VertexId) -> bool {
+        self.given.binary_search(&id).is_ok()
     }
 }
 
@@ -140,7 +148,10 @@ impl HalfEdgeMesh {
             !inside
         });
         let around = bounds_of(rest.map(|(_, p)| p));
-        let mut info = Part { faces: taken.faces.clone(), placed: Vec::new(), round: taken.round };
+        let mut given: Vec<VertexId> =
+            taken.verts.iter().zip(&taken.ids).filter(|&(&v, _)| self.vertex_id(v) == 0).map(|(_, &id)| id).collect();
+        given.sort_unstable();
+        let mut info = Part { faces: taken.faces.clone(), placed: Vec::new(), round: taken.round, given };
         let done = with_around(around, || op(&mut part, &info))?;
         info.placed = self.put_back(&part, &taken)?;
         Some((done, info))
@@ -472,7 +483,11 @@ impl HalfEdgeMesh {
         // corners of the part the edit no longer uses, and nothing outside it either, go
         let gone: Vec<u32> = taken.verts.iter().zip(&kept).filter(|(_, k)| !**k).map(|(&v, _)| v).collect();
         if !gone.is_empty() {
-            let mut unused: HashSet<u32> = gone.iter().copied().collect();
+            // a flag per corner: the whole mesh is read once, with no lookup slower than an index
+            let mut unused = vec![false; self.positions.len()];
+            for &v in &gone {
+                unused[v as usize] = true;
+            }
             for v in self.half_edges.iter().map(|h| h.origin).chain(
                 self.lines
                     .iter()
@@ -482,11 +497,9 @@ impl HalfEdgeMesh {
                     .flatten()
                     .copied(),
             ) {
-                unused.remove(&v);
+                unused[v as usize] = false;
             }
-            let mut unused: Vec<u32> = unused.into_iter().collect();
-            unused.sort_unstable();
-            for &v in unused.iter().rev() {
+            for &v in gone.iter().rev().filter(|&&v| unused[v as usize]) {
                 self.drop_vertex(v);
             }
         }
@@ -755,15 +768,22 @@ mod tests {
         Polygon(Vec<[f64; 3]>),
     }
 
+    /// The corners a push welded, in order.
+    fn sorted(mut welded: crate::collapse::Welded) -> crate::collapse::Welded {
+        welded.sort_unstable();
+        welded
+    }
+
     /// Makes `steps` edits drawn by `next` on `start`, one after the other, each on a part of the mesh and on the whole of a
-    /// copy. After each made on a part, that mesh is valid, the same as the copy and the edit returned the same face; one not
-    /// made on a part left the mesh as it was, and goes on from the copy. Most are made on a part.
+    /// copy. After each made on a part, that mesh is valid, the same as the copy and the edit returned the same face (a push
+    /// the same corners welded, by identity); one not made on a part left the mesh as it was, and goes on from the copy. Most
+    /// are made on a part, and some pushes made there weld.
     fn same_on_a_part_as_whole(start: HalfEdgeMesh, seed: u64, steps: usize, mut next: impl FnMut(&mut Draw) -> Edit) {
         let mut near = start;
         let mut draw = Draw(seed);
         // the face pushed last, by its identity, and how far
         let mut last: Option<(FaceId, f64)> = None;
-        let (mut on_part, mut made) = (0, 0);
+        let (mut on_part, mut made, mut welding) = (0, 0, 0);
         for step in 0..steps {
             let before = near.clone();
             let mut whole = before.clone();
@@ -792,7 +812,12 @@ mod tests {
                             let part = push_near(&mut near, face, d);
                             let done = pushed_whole(&mut whole, face, d);
                             assert!(part.is_none() || done.is_ok(), "{what}: a push on a part that fails on the whole mesh");
-                            let done = done.ok().flatten();
+                            let (done, welded) = done.unwrap_or_default();
+                            let part = part.map(|(f, got)| {
+                                assert_eq!(sorted(got.clone()), sorted(welded.clone()), "{what}: the corners welded");
+                                welding += !got.is_empty() as usize;
+                                f
+                            });
                             last = done.map(|w| (part.flatten().map_or(whole.face_id(w), |f| near.face_id(f)), d));
                             (part, done)
                         }
@@ -820,6 +845,7 @@ mod tests {
             }
         }
         assert!(on_part * 3 > made * 2, "most edits were made on a part: {on_part} of {made}");
+        assert!(welding > 0, "a push made on a part welded corners");
     }
 
     /// The lines from each of `points` to the next (and from the last to the first when `closed`) drawn on the whole mesh, as
@@ -979,25 +1005,47 @@ mod tests {
         assert_eq!(got.map(|f| face_of(&m, f, &ids)), made.map(|f| face_of(&whole, f, &ids)), "the face made");
     }
 
-    #[test]
-    fn a_push_landing_beside_faces_lying_back_to_back_takes_them_apart_as_on_the_whole_mesh() {
-        // a block standing on the sheet, its bottom lying back to back on two cells, away from the cell pushed
+    /// [`sheet`] with a block standing on it, its bottom lying back to back on two cells, and the cell two cells along pulled
+    /// up: the face pulled up, which pushed back flush lands its corners on the corners of the cells round it.
+    fn block_and_cell_pulled_up() -> (HalfEdgeMesh, usize) {
         let mut m = sheet();
         let foot = m.add_polygon_whole(&[[9.5, 11.25, 0.0], [10.5, 11.25, 0.0], [10.5, 11.75, 0.0], [9.5, 11.75, 0.0]]).unwrap();
         pushed_whole(&mut m, foot, 1.0).unwrap();
-        // the cell two cells along pulled up, then pushed back flush: its corners land on the corners of the cells round it,
-        // and the cell between lies under the block
         let cell = below(&m, 8.5, 11.5).unwrap();
-        let up = pushed_whole(&mut m, cell, 0.5).unwrap().expect("the cell pulled up");
+        let up = pushed_whole(&mut m, cell, 0.5).unwrap().0.expect("the cell pulled up");
+        (m, up)
+    }
+
+    #[test]
+    fn a_push_landing_beside_faces_lying_back_to_back_takes_them_apart_as_on_the_whole_mesh() {
+        // the cell pulled up pushed back flush, and the cell between it and the block lies under the block
+        let (mut m, up) = block_and_cell_pulled_up();
         let (ids, vids) = (Ids::of(&m.face_ids), Ids::of(&m.vertex_ids));
         let mut whole = m.clone();
-        let got = push_near(&mut m, up, -0.5).expect("made on a part");
-        let made = pushed_whole(&mut whole, up, -0.5).unwrap();
+        let (got, welded) = push_near(&mut m, up, -0.5).expect("made on a part");
+        let (made, welded_whole) = pushed_whole(&mut whole, up, -0.5).unwrap();
         check(&m);
         same(&canon(&m, &ids, &vids), &canon(&whole, &ids, &vids), "the push back");
         assert_eq!(got.map(|f| face_of(&m, f, &ids)), made.map(|f| face_of(&whole, f, &ids)), "the face pushed");
+        assert_eq!(welded.len(), 4, "its corners welded onto the corners round it");
+        assert_eq!(sorted(welded), sorted(welded_whole), "the same, by identity");
         // where the block's bottom lay on the cell both are gone: looking up from under the sheet, the block's top is first
         let up_from_under = |m: &HalfEdgeMesh| m.pick_face([9.75, 11.5, -50.0], [0.0, 0.0, 1.0]).map(|(_, t)| t);
         assert_eq!(up_from_under(&m), Some(51.0));
+    }
+
+    #[test]
+    fn a_corner_with_no_identity_a_push_on_a_part_welds_onto_is_left_out_of_the_welds_as_on_the_whole_mesh() {
+        // a corner the cell lands on known by none: the part gives it an identity, which it keeps, but the whole mesh
+        // records no weld onto it, and nor does the part
+        let (mut m, up) = block_and_cell_pulled_up();
+        let corner = m.positions.iter().position(|&p| p == [8.0, 11.0, 0.0]).expect("a corner of the cell's");
+        m.vertex_ids[corner] = 0;
+        let mut whole = m.clone();
+        let (_, welded) = push_near(&mut m, up, -0.5).expect("made on a part");
+        let (_, welded_whole) = pushed_whole(&mut whole, up, -0.5).unwrap();
+        assert_ne!(m.vertex_id(corner as u32), 0, "the corner has the identity the part gave it");
+        assert_eq!(welded.len(), 3, "the other three corners welded");
+        assert_eq!(sorted(welded), sorted(welded_whole), "as on the whole mesh");
     }
 }

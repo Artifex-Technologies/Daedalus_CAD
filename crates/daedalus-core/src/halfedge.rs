@@ -854,11 +854,16 @@ impl HalfEdgeMesh {
     /// Face indices are not stable across this call; the new far face is returned (face 0 when it is gone: pushed flat onto
     /// a face with the same corners, the solid between them gone).
     pub fn push_pull(&mut self, face: usize, distance: f64) -> Result<usize, TopologyError> {
-        Ok(self.push_pull_to(face, distance)?.unwrap_or(0))
+        Ok(self.push_pull_welding(face, distance)?.0.unwrap_or(0))
     }
 
-    /// [`HalfEdgeMesh::push_pull`]: where the face pushed went, None when it is gone.
-    pub(crate) fn push_pull_to(&mut self, face: usize, distance: f64) -> Result<Option<usize>, TopologyError> {
+    /// [`HalfEdgeMesh::push_pull`]: where the face pushed went (None when it is gone), and the corners it welded onto corners
+    /// already there (a face landed on another), by identity (see [`crate::collapse::Welded`]).
+    pub(crate) fn push_pull_welding(
+        &mut self,
+        face: usize,
+        distance: f64,
+    ) -> Result<(Option<usize>, crate::collapse::Welded), TopologyError> {
         if face >= self.faces.len() {
             return Err(TopologyError::FaceOutOfRange(face));
         }
@@ -938,24 +943,29 @@ impl HalfEdgeMesh {
         put(&mut m, far, color, id);
 
         // a pocket whose floor lands on the face opposite, or flush with a face around it, is closed up (SketchUp)
-        let at = if attached {
+        let (at, welded) = if attached {
             let new: Vec<u32> = (first_new..m.positions.len() as u32).collect();
             let last = m.faces.len() - 1;
             // the moved corners are new ones (the walls' and the far face's): no face had them before the push
             crate::collapse::settle(&mut m, &new, last, &HashMap::new())?
         } else {
-            Some(m.faces.len() - 1)
+            (Some(m.faces.len() - 1), Vec::new())
         };
         *self = Self::landed(&m)?;
-        Ok(at.map(|f| f.min(self.face_count().saturating_sub(1))))
+        Ok((at.map(|f| f.min(self.face_count().saturating_sub(1))), welded))
     }
 
     /// Push/Pull of a face whose every edge borders another face, all of them at right angles to it: the face just moves and
     /// those faces stretch (or shrink) to follow, as in SketchUp, with no walls stacked over the old ones. A face that comes
     /// to lie on another one (flush with the surface it was raised from, or on the far side of the solid) merges with it and
-    /// the walls that shrank to nothing go. None when the face is not of that kind (the walls are built instead), else where
-    /// the face went (None when it is gone).
-    fn push_pull_by_moving(&mut self, face: usize, n: [f64; 3], distance: f64) -> Result<Option<Option<usize>>, TopologyError> {
+    /// the walls that shrank to nothing go. None when the face is not of that kind (the walls are built instead); else where
+    /// the face went (None when it is gone) and the corners welded (see [`HalfEdgeMesh::push_pull_welding`]).
+    fn push_pull_by_moving(
+        &mut self,
+        face: usize,
+        n: [f64; 3],
+        distance: f64,
+    ) -> Result<Option<(Option<usize>, crate::collapse::Welded)>, TopologyError> {
         let loops = self.all_loops(face);
         if loops.iter().flatten().any(|&h| self.half_edges[h as usize].twin == NONE) {
             return Ok(None);
@@ -1005,9 +1015,9 @@ impl HalfEdgeMesh {
             facing.values_mut().for_each(|w| *w = w.map(|c| -c));
         }
         let moved: Vec<u32> = moved.into_iter().collect();
-        let at = crate::collapse::settle(&mut m, &moved, face, &facing)?;
+        let (at, welded) = crate::collapse::settle(&mut m, &moved, face, &facing)?;
         *self = Self::landed(&m)?;
-        Ok(Some(at.map(|f| f.min(self.face_count().saturating_sub(1)))))
+        Ok(Some((at.map(|f| f.min(self.face_count().saturating_sub(1))), welded)))
     }
 
     /// The half-edge mesh of what a push left: faces meeting more than two at an edge (two blocks pushed to touch along an

@@ -4,6 +4,7 @@
 //! chunks.
 
 use super::HalfEdgeMesh;
+use crate::VertexId;
 use std::sync::Arc;
 
 /// How many items a chunk holds.
@@ -60,6 +61,21 @@ impl<T: Clone + PartialEq> Chunks<T> {
             v.extend_from_slice(p);
         }
         v
+    }
+
+    /// Item `i`, if the list is that long.
+    fn get(&self, i: usize) -> Option<&T> {
+        self.parts.get(i / CHUNK)?.get(i % CHUNK)
+    }
+
+    /// Item `i` (as `list[i]`).
+    fn item(&self, i: usize) -> &T {
+        &self.parts[i / CHUNK][i % CHUNK]
+    }
+
+    /// The items in order, read where they are kept.
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.parts.iter().flat_map(|p| p.iter())
     }
 
     /// The chunks not shared with `other` (for the tests: what a step copies).
@@ -137,6 +153,41 @@ impl KeptMesh {
         each_list!(put);
     }
 
+    /// The edges of the faces and the loose lines with an end whose identity is one of `ids` (sorted), each by its ends'
+    /// identities, the lower first (as [`HalfEdgeMesh::edge_id`] knows it), sorted, each once. Read where the chunks keep
+    /// them, in one pass over the corners, the half-edges and the lines (the mesh has no list of the half-edges at a
+    /// corner): the mesh is not made again.
+    pub(crate) fn edges_at(&self, ids: &[VertexId]) -> Vec<[VertexId; 2]> {
+        let mut at = vec![false; self.positions.len];
+        for (a, id) in at.iter_mut().zip(self.vertex_ids.iter()) {
+            *a = ids.binary_search(id).is_ok();
+        }
+        let is_at = |v: u32| at.get(v as usize).copied().unwrap_or(false);
+        let he = |h: u32| self.half_edges.item(h as usize);
+        let mut ends: Vec<[u32; 2]> = self.lines.iter().copied().filter(|l| l.iter().any(|&v| is_at(v))).collect();
+        for (h, e) in self.half_edges.iter().enumerate().filter(|(_, e)| is_at(e.origin)) {
+            // the edge from the corner and the one into it, the half-edge before round its loop (an edge of one face alone
+            // has a half-edge from one of its ends only)
+            let h = h as u32;
+            let mut before = h;
+            while he(before).next != h {
+                before = he(before).next;
+            }
+            ends.extend([[e.origin, he(e.next).origin], [he(before).origin, e.origin]]);
+        }
+        let id = |v: u32| self.vertex_ids.get(v as usize).copied().unwrap_or(0);
+        let mut edges: Vec<[VertexId; 2]> = ends
+            .into_iter()
+            .map(|[a, b]| {
+                let (x, y) = (id(a), id(b));
+                [x.min(y), x.max(y)]
+            })
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
     /// The mesh kept, as a mesh of its own.
     pub(crate) fn mesh(&self) -> HalfEdgeMesh {
         macro_rules! whole {
@@ -180,6 +231,36 @@ mod tests {
         second.put(&mut live);
         assert_eq!(live, b);
         assert_eq!(second.to_vec(), b);
+    }
+
+    #[test]
+    fn the_edges_at_some_corners_are_read_from_the_chunks_as_the_mesh_has_them() {
+        // a strip of 600 squares (its lists run over several chunks) and a loose line from its last corner
+        let mut m = crate::Mesh::new();
+        for i in 0..=600 {
+            m.add_vertex([i as f64, 0.0, 0.0]);
+            m.add_vertex([i as f64, 1.0, 0.0]);
+        }
+        for i in 0..600 {
+            m.add_face(vec![2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1]);
+        }
+        let end = m.add_vertex([601.0, 2.0, 0.0]);
+        m.lines.push([1201, end]);
+        let mesh = HalfEdgeMesh::from_mesh(&m).unwrap();
+        let kept = KeptMesh::keep(&mesh, None);
+        // a corner on the strip's end, one in its middle, the line's end on it, and one that is no corner of it
+        let mut ids: Vec<VertexId> = [0, 600, 1201].iter().map(|&v| mesh.vertex_id(v)).chain([VertexId::MAX]).collect();
+        ids.sort_unstable();
+        let mut edges: Vec<[VertexId; 2]> = mesh
+            .to_mesh()
+            .all_edges()
+            .into_iter()
+            .map(|(a, b)| mesh.edge_id([a, b]))
+            .filter(|e| e.iter().any(|id| ids.contains(id)))
+            .collect();
+        edges.sort_unstable();
+        assert_eq!(edges.len(), 2 + 3 + 3);
+        assert_eq!(kept.edges_at(&ids), edges);
     }
 
     #[test]
