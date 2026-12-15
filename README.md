@@ -114,11 +114,13 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 
 ## Solid inspector
 Checks whether a model is a valid solid (open borders, non-manifold edges, flipped or inverted
-faces, duplicate and zero-area faces, short edges, stray vertices, stray lines) and repairs what it can: welds
+faces, duplicate and zero-area faces, tangled faces (a face crossing or folding back on itself, or an opening crossing or
+outside its outline or inside another opening; a sliver thinner than the tolerance is not one), short edges, stray
+vertices, stray lines) and repairs what it can: welds
 vertices within the tolerance, fills holes (including two holes meeting at a corner and holes that are not flat),
 takes out fins and internal faces that make an edge non-manifold, and keeps loose lines (they may be a drawing not finished
 yet), paint, hidden faces and layers. Where only real solid faces meet at an edge (two solids touching along it) nothing is
-guessed away: the inspector reports it.
+guessed away: the inspector reports it. A tangled face is left as it is too (no fix is clear), and reported.
 ```sh
 cargo run -p daedalus-app -- inspect model.stl                 # report; exit code 1 if not a solid
 cargo run -p daedalus-app -- inspect model.stl --fix fixed.stl # repair and write
@@ -214,7 +216,11 @@ highest stress is at the foot of the upright, and the bend is drawn larger so it
 As in SketchUp, neighbouring faces that lie in one plane are one face: pushing a face of a solid again leaves no seam, and
 Repair (Tools > Repair Solid) turns an imported mesh's triangle pairs back into the faces they were drawn as; a face that was
 hidden, painted or on a layer stays so. Tools > Merge Coplanar Faces does
-it by hand. A group whose outline would have a hole is left as it is until faces with holes are supported.
+it by hand. Faces that together go round an opening become one face with that opening (a block's wall pushed out past the
+slab's edge and back again leaves the slab's top one face round the block's foot). Faces of different paint, Hide or layer
+stay apart, and a group whose border passes a corner twice is left as it is. Erasing the edge between two faces in one
+plane joins them, as in SketchUp, round any opening the two make together and whatever their paint, Hide or layer (the
+joined face keeps one face's).
 
 ## Toolbar
 Icons in SketchUp's manner (a pencil for Line, a red box with an arrow for Push/Pull, the red and green orbit arrows), each

@@ -33,6 +33,10 @@ pub enum IssueKind {
     CoincidentVertices,
     /// A drawn line that is not an edge of any face.
     StrayEdge,
+    /// A face that is not one a solid can have, though its edges are: its loops cross or touch each other or themselves (a
+    /// corner twice in a loop, an edge folding back along the one before it, an opening along the outline), or an opening
+    /// lies outside its outline or inside another opening, or runs the outline's way round.
+    TangledFace,
 }
 
 impl IssueKind {
@@ -48,6 +52,7 @@ impl IssueKind {
             IssueKind::UnusedVertex => "unused vertex",
             IssueKind::CoincidentVertices => "coincident vertices",
             IssueKind::StrayEdge => "stray edge (line not on a face)",
+            IssueKind::TangledFace => "tangled face (crossing itself, or an opening outside it)",
         }
     }
 
@@ -58,7 +63,7 @@ impl IssueKind {
     }
 }
 
-pub const ALL_KINDS: [IssueKind; 10] = [
+pub const ALL_KINDS: [IssueKind; 11] = [
     IssueKind::SurfaceBorder,
     IssueKind::NonManifoldEdge,
     IssueKind::InconsistentWinding,
@@ -69,6 +74,7 @@ pub const ALL_KINDS: [IssueKind; 10] = [
     IssueKind::UnusedVertex,
     IssueKind::CoincidentVertices,
     IssueKind::StrayEdge,
+    IssueKind::TangledFace,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -202,6 +208,187 @@ pub fn signed_volume(mesh: &Mesh) -> f64 {
     (0..mesh.faces.len()).flat_map(|f| mesh.loops(f)).map(|r| face_volume(&mesh.positions, r)).sum()
 }
 
+type P2 = [f64; 2];
+
+fn sub2(a: P2, b: P2) -> P2 {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+fn cross2(a: P2, b: P2) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+/// How far point `p` is from the segment `a`-`b`.
+fn to_segment(p: P2, a: P2, b: P2) -> f64 {
+    let (d, e) = (sub2(b, a), sub2(p, a));
+    let t = ((e[0] * d[0] + e[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-300)).clamp(0.0, 1.0);
+    let q = sub2(e, [d[0] * t, d[1] * t]);
+    (q[0] * q[0] + q[1] * q[1]).sqrt()
+}
+
+/// Twice the area of the ring, positive when it runs counter-clockwise.
+fn area2(ring: &[P2]) -> f64 {
+    (0..ring.len()).map(|i| cross2(ring[i], ring[(i + 1) % ring.len()])).sum()
+}
+
+/// The middle of each edge of the ring.
+fn mids(ring: &[P2]) -> impl Iterator<Item = P2> + '_ {
+    (0..ring.len()).map(|i| {
+        let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+        [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0]
+    })
+}
+
+/// Whether `p` lies inside the ring (even-odd).
+fn inside2(ring: &[P2], p: P2) -> bool {
+    let mut inside = false;
+    for i in 0..ring.len() {
+        let (u, v) = (ring[i], ring[(i + 1) % ring.len()]);
+        if (u[1] > p[1]) != (v[1] > p[1]) && p[0] < u[0] + (p[1] - u[1]) * (v[0] - u[0]) / (v[1] - u[1]) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// The smallest and largest x and y of the points.
+fn bounds2(pts: &[P2]) -> (P2, P2) {
+    pts.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), p| {
+        ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
+    })
+}
+
+/// What makes face `f` tangled ([`IssueKind::TangledFace`]), as the corners involved, or None when it is a face a solid can
+/// have: no corner twice in a loop; no two edges of its loops crossing or touching, but where they meet at a corner they
+/// share (or two corners at one point), and there not running along each other (as an edge folding back along the one
+/// before it does: a needle); its openings running the other way round from the outline, inside it and outside each other.
+/// Edges touch when they come within a thousandth of `tol` of each other, about as near as points computed to be one come,
+/// so a face thinner than `tol` is a face all the same, whatever its corners (a sliver). Called for faces with an area only.
+fn tangled(mesh: &Mesh, f: usize, tol: f64) -> Option<Vec<u32>> {
+    let touch = tol * 1e-3;
+    let (outline, holes) = (&mesh.faces[f], mesh.holes_of(f));
+    let mut n = [0.0f64; 3];
+    for (a, b) in ring_edges(outline) {
+        let (a, b) = (mesh.positions[a as usize], mesh.positions[b as usize]);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let l = dot(n, n).sqrt();
+    if l <= 1e-300 {
+        return None;
+    }
+    let n = n.map(|c| c / l);
+    // the face's plane in 2D, seen from the side it faces
+    let u = cross(n, if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] });
+    let u = u.map(|c| c / dot(u, u).sqrt());
+    let v = cross(n, u);
+    let flat = |i: u32| {
+        let p = mesh.positions[i as usize];
+        [dot(p, u), dot(p, v)]
+    };
+    let near = |x: P2, y: P2| {
+        let d = sub2(x, y);
+        d[0] * d[0] + d[1] * d[1] <= touch * touch
+    };
+    // from the corner at `o`, the edges to `p` and `q` run along each other: the end of one lies on the other. An edge with
+    // its ends at one point runs along nothing (the edges either side of it meet there)
+    let along = |o: P2, p: P2, q: P2| {
+        let (dp, dq) = (sub2(p, o), sub2(q, o));
+        !near(o, p) && !near(o, q) && dp[0] * dq[0] + dp[1] * dq[1] > 0.0 && (to_segment(q, o, p) <= touch || to_segment(p, o, q) <= touch)
+    };
+    if let (&[a, b, c], []) = (&outline[..], holes) {
+        // a triangle's edges all meet one after the other, so it can only fold back at a corner: looked at on its own, as a
+        // mesh read from STL is all triangles
+        let [pa, pb, pc] = [a, b, c].map(flat);
+        return (along(pa, pc, pb) || along(pb, pa, pc) || along(pc, pb, pa)).then(|| vec![a, b, c]);
+    }
+    let loops: Vec<&Vec<u32>> = mesh.loops(f).collect();
+    for r in &loops {
+        let mut corners = r.to_vec();
+        corners.sort_unstable();
+        if let Some(twice) = corners.windows(2).find(|w| w[0] == w[1]) {
+            return Some(vec![twice[0]]);
+        }
+    }
+    let rings: Vec<Vec<P2>> = loops.iter().map(|r| r.iter().map(|&i| flat(i)).collect()).collect();
+    // two edges one after the other in a loop, which meet at their corner only unless one folds back along the other
+    for (k, r) in rings.iter().enumerate() {
+        let len = r.len();
+        if let Some(i) = (0..len).find(|&i| along(r[i], r[(i + len - 1) % len], r[(i + 1) % len])) {
+            return Some([i + len - 1, i, i + 1].map(|j| loops[k][j % len]).to_vec());
+        }
+    }
+    // any other two, each as (its loop, its place in it) with its box, swept across in x: only edges whose boxes meet are
+    // compared
+    let ends = |(k, i): (usize, usize)| {
+        let next = (i + 1) % loops[k].len();
+        ((loops[k][i], rings[k][i]), (loops[k][next], rings[k][next]))
+    };
+    let mut edges: Vec<((usize, usize), (P2, P2))> = (0..loops.len())
+        .flat_map(|k| (0..loops[k].len()).map(move |i| (k, i)))
+        .map(|e| {
+            let ((_, p), (_, q)) = ends(e);
+            (e, bounds2(&[p, q]))
+        })
+        .collect();
+    edges.sort_by(|(_, (p, _)), (_, (q, _))| p[0].total_cmp(&q[0]));
+    for (s, &(e, (lo, hi))) in edges.iter().enumerate() {
+        let ((a, pa), (b, pb)) = ends(e);
+        for &(g, (glo, ghi)) in edges[s + 1..].iter().take_while(|(_, (glo, _))| glo[0] <= hi[0] + touch) {
+            if ghi[1] < lo[1] - touch || glo[1] > hi[1] + touch {
+                continue;
+            }
+            let ((c, pc), (d, pd)) = ends(g);
+            let len = loops[e.0].len();
+            if e.0 == g.0 && (e.1.abs_diff(g.1) == 1 || e.1.abs_diff(g.1) == len - 1) {
+                continue; // one after the other in a loop: looked at above
+            }
+            // a corner they share, or two at one point (corners not welded): there they may meet, but not run along each
+            // other (one edge twice runs along itself)
+            let corner =
+                [(pa, pb, pc, pd), (pa, pb, pd, pc), (pb, pa, pc, pd), (pb, pa, pd, pc)].into_iter().find(|&(o, _, x, _)| near(o, x));
+            let wrong = match corner {
+                Some((o, p, _, q)) => along(o, p, q),
+                None => {
+                    let side = |p: P2, q: P2, r: P2| cross2(sub2(q, p), sub2(r, p));
+                    let crossed = side(pa, pb, pc) * side(pa, pb, pd) < 0.0 && side(pc, pd, pa) * side(pc, pd, pb) < 0.0;
+                    crossed
+                        || [to_segment(pc, pa, pb), to_segment(pd, pa, pb), to_segment(pa, pc, pd), to_segment(pb, pc, pd)]
+                            .iter()
+                            .any(|&gap| gap <= touch)
+                }
+            };
+            if wrong {
+                return Some(vec![a, b, c, d]);
+            }
+        }
+    }
+    // with no edges crossing or touching, each opening lies wholly inside or outside another loop: the middle of any of its
+    // edges tells which
+    for (k, h) in rings.iter().enumerate().skip(1) {
+        if area2(h) >= -(tol * tol) || !mids(h).all(|m| inside2(&rings[0], m)) {
+            return Some(loops[k].clone());
+        }
+    }
+    // an opening inside another: only openings whose boxes meet are compared, swept across in x as the edges were
+    let boxes: Vec<(P2, P2)> = rings.iter().map(|r| bounds2(r)).collect();
+    let mut order: Vec<usize> = (1..rings.len()).collect();
+    order.sort_by(|&x, &y| boxes[x].0[0].total_cmp(&boxes[y].0[0]));
+    for (s, &k) in order.iter().enumerate() {
+        let (lo, hi) = boxes[k];
+        for &j in order[s + 1..].iter().take_while(|&&j| boxes[j].0[0] <= hi[0]) {
+            if boxes[j].1[1] < lo[1] || boxes[j].0[1] > hi[1] {
+                continue;
+            }
+            if let Some((inner, _)) = [(k, j), (j, k)].into_iter().find(|&(h, o)| mids(&rings[h]).any(|m| inside2(&rings[o], m))) {
+                return Some(loops[inner].clone());
+            }
+        }
+    }
+    None
+}
+
 pub fn inspect(mesh: &Mesh, tol: f64) -> Report {
     let mut issues = Vec::new();
 
@@ -241,9 +428,11 @@ pub fn inspect(mesh: &Mesh, tol: f64) -> Report {
     }
 
     let mut by_vertices: HashMap<Vec<u32>, Vec<usize>> = HashMap::new();
+    let mut no_area = vec![false; mesh.faces.len()];
     for (fi, f) in mesh.faces.iter().enumerate() {
         let repeated = ring_edges(f).any(|(a, b)| a == b);
         if repeated || f.len() < 3 || area(&mesh.positions, f) < tol * tol {
+            no_area[fi] = true;
             issues.push(Issue { kind: IssueKind::ZeroAreaFace, faces: vec![fi], vertices: f.clone() });
         }
         let mut k = f.clone();
@@ -254,6 +443,12 @@ pub fn inspect(mesh: &Mesh, tol: f64) -> Report {
     dupes.sort();
     for faces in dupes {
         issues.push(Issue { kind: IssueKind::DuplicateFace, faces, vertices: vec![] });
+    }
+    // a face with no area is reported as that: its edges all run along each other, and tangled says nothing more
+    for fi in (0..mesh.faces.len()).filter(|&fi| !no_area[fi]) {
+        if let Some(vertices) = tangled(mesh, fi, tol) {
+            issues.push(Issue { kind: IssueKind::TangledFace, faces: vec![fi], vertices });
+        }
     }
 
     let mut used = vec![false; mesh.positions.len()];
@@ -326,7 +521,8 @@ impl RepairSummary {
 /// degenerate and duplicate faces and unused vertices, makes winding
 /// consistent, fills holes, takes out the faces that make an edge non-manifold (a fin or an internal face), and flips
 /// inverted closed solids. Loose lines stay (they may be a drawing not finished yet); only a line that welds to a point, or
-/// repeats another, goes. A non-manifold edge between real solid faces has no right answer, so those faces stay: run [`inspect`] on the result.
+/// repeats another, goes. A non-manifold edge between real solid faces has no right answer, so those faces stay, as does a
+/// tangled face ([`IssueKind::TangledFace`]: no fix is clear): run [`inspect`] on the result.
 /// The faces kept keep their identity, paint, Hide flag and layer; edges keep theirs, and vertices their identity.
 pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     let mut s = RepairSummary::default();
@@ -1052,6 +1248,113 @@ mod tests {
         let r = inspect(&fixed, TOL);
         assert!(r.is_solid(), "{:?}", r.issues);
         assert!((r.volume.unwrap() - 2.0).abs() < 1e-9);
+    }
+
+    /// A 4 x 4 square in z = 0 facing up, with openings given by their corners (each a vertex of its own).
+    fn square_with(holes: &[&[[f64; 2]]]) -> Mesh {
+        let mut m = Mesh::new();
+        for [x, y] in [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]] {
+            m.add_vertex([x, y, 0.0]);
+        }
+        m.add_face(vec![0, 1, 2, 3]);
+        let hs = holes.iter().map(|h| h.iter().map(|&[x, y]| m.add_vertex([x, y, 0.0])).collect()).collect();
+        m.set_holes(0, hs);
+        m
+    }
+
+    #[test]
+    fn a_face_whose_opening_crosses_or_lies_outside_its_outline_is_tangled() {
+        // DAE-97: each opening wound clockwise (against the outline) unless said
+        let inside: &[[f64; 2]] = &[[1.0, 1.0], [1.0, 2.0], [2.0, 2.0], [2.0, 1.0]];
+        assert_eq!(inspect(&square_with(&[inside]), TOL).count(IssueKind::TangledFace), 0, "an opening inside it");
+        let cases: [(&str, &[&[[f64; 2]]]); 7] = [
+            ("an opening across the outline", &[&[[3.0, 1.0], [3.0, 2.0], [5.0, 2.0], [5.0, 1.0]]]),
+            ("an opening outside it", &[&[[5.0, 1.0], [5.0, 2.0], [6.0, 2.0], [6.0, 1.0]]]),
+            ("an opening along an edge of the outline", &[&[[1.0, 0.0], [1.0, 1.0], [2.0, 1.0], [2.0, 0.0]]]),
+            ("an opening wound the outline's way", &[&[[1.0, 1.0], [2.0, 1.0], [2.0, 2.0], [1.0, 2.0]]]),
+            ("two openings overlapping", &[inside, &[[1.5, 1.5], [1.5, 2.5], [2.5, 2.5], [2.5, 1.5]]]),
+            (
+                "an opening inside another",
+                &[&[[1.0, 1.0], [1.0, 3.0], [3.0, 3.0], [3.0, 1.0]], &[[1.5, 1.5], [1.5, 2.0], [2.0, 2.0], [2.0, 1.5]]],
+            ),
+            (
+                "an opening inside another, given first, past one beside them",
+                &[
+                    &[[2.0, 2.0], [2.0, 2.5], [2.5, 2.5], [2.5, 2.0]],
+                    &[[0.5, 0.5], [0.5, 1.0], [1.0, 1.0], [1.0, 0.5]],
+                    &[[1.5, 1.5], [1.5, 3.5], [3.5, 3.5], [3.5, 1.5]],
+                ],
+            ),
+        ];
+        for (what, holes) in cases {
+            let m = square_with(holes);
+            let r = inspect(&m, TOL);
+            assert_eq!(r.count(IssueKind::TangledFace), 1, "{what}");
+            assert!(!r.is_solid() && r.flagged_faces() == vec![0], "{what} breaks the solid: {:?}", r.issues);
+            assert!(r.summary().contains(IssueKind::TangledFace.label()), "{what}: {}", r.summary());
+            // no fix is clear: repair leaves it for the inspector to report
+            assert_eq!(inspect(&repair(&m, TOL).0, TOL).count(IssueKind::TangledFace), 1, "{what}, repaired");
+        }
+    }
+
+    #[test]
+    fn openings_touching_each_other_or_the_outline_at_a_corner_they_share_are_not_tangled() {
+        let mut m = square_with(&[&[[1.0, 1.0], [1.0, 2.0], [2.0, 2.0], [2.0, 1.0]]]);
+        // a triangle on the first opening's corner (2, 2), and one on the outline's corner (4, 0)
+        let (a, b) = (m.add_vertex([3.0, 3.0, 0.0]), m.add_vertex([3.0, 2.0, 0.0]));
+        let (c, d) = (m.add_vertex([3.5, 0.2, 0.0]), m.add_vertex([3.8, 0.5, 0.0]));
+        let mut holes = m.holes_of(0).to_vec();
+        holes.push(vec![6, a, b]);
+        holes.push(vec![1, c, d]);
+        m.set_holes(0, holes);
+        let r = inspect(&m, TOL);
+        assert_eq!(r.count(IssueKind::TangledFace), 0, "{:?}", r.issues);
+    }
+
+    /// How many tangled faces inspect finds in one face in z = 0, its outline the corners `ring` of `pts`.
+    fn tangled_in(pts: &[[f64; 2]], ring: Vec<u32>) -> usize {
+        let mut m = Mesh::new();
+        for &[x, y] in pts {
+            m.add_vertex([x, y, 0.0]);
+        }
+        m.add_face(ring);
+        let r = inspect(&m, TOL);
+        assert_eq!(r.count(IssueKind::ZeroAreaFace), 0, "a face with an area: {:?}", r.issues);
+        r.count(IssueKind::TangledFace)
+    }
+
+    #[test]
+    fn a_face_crossing_itself_folding_back_or_passing_a_corner_twice_is_tangled() {
+        assert_eq!(tangled_in(&[[0.0, 0.0], [4.0, 0.0], [0.0, 3.0], [1.0, 4.0]], vec![0, 1, 2, 3]), 1, "an outline crossing itself");
+        let eight = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0], [0.0, 2.0]];
+        assert_eq!(tangled_in(&eight, vec![0, 1, 2, 3, 4, 5, 2, 6]), 1, "an outline through one corner twice");
+        // DAE-97 review: out from the square's top along a line and straight back, to a corner of its own at the same point
+        let needle = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [2.0, 4.0], [2.0, 6.0], [2.0, 4.0], [0.0, 4.0]];
+        assert_eq!(tangled_in(&needle, (0..7).collect()), 1, "a needle");
+        // the same into the square, its tip two corners at one point
+        let slit = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [2.0, 4.0], [2.0, 2.0], [2.0, 2.0], [2.0, 4.0], [0.0, 4.0]];
+        assert_eq!(tangled_in(&slit, (0..8).collect()), 1, "a needle with a blunt tip");
+        assert_eq!(tangled_in(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], vec![0, 1, 2, 3]), 0, "a square");
+        // a corner a short edge away from the next: a short edge, not a tangle
+        let short = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 4.0 - 0.5 * TOL]];
+        assert_eq!(tangled_in(&short, vec![0, 1, 2, 3, 4]), 0, "a short edge");
+        // nor two corners at one point, the edge between them of no length and its way any at all (here back up the side)
+        let d = 0.5e-3 * TOL;
+        let one_point = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [d, 4.0 + d]];
+        assert_eq!(tangled_in(&one_point, vec![0, 1, 2, 3, 4]), 0, "two corners at one point");
+    }
+
+    #[test]
+    fn a_face_thinner_than_the_tolerance_is_a_face_all_the_same_whatever_its_corners() {
+        // DAE-97 review: slivers, their sides less than the tolerance apart but not touching
+        let h = 0.5 * TOL;
+        assert_eq!(tangled_in(&[[0.0, 0.0], [10.0, 0.0], [5.0, h]], vec![0, 1, 2]), 0, "a sliver of three corners");
+        assert_eq!(tangled_in(&[[0.0, 0.0], [10.0, 0.0], [10.0, h], [0.0, h]], vec![0, 1, 2, 3]), 0, "a sliver of four");
+        assert_eq!(tangled_in(&[[0.0, 0.0], [10.0, 0.0], [11.0, h], [1.0, h]], vec![0, 1, 2, 3]), 0, "a sliver of four, leaning");
+        // under a thousandth of the tolerance apart, its sides touch: a needle, of three corners or four
+        let h = 0.5e-3 * TOL;
+        assert_eq!(tangled_in(&[[0.0, 0.0], [10.0, 0.0], [5.0, h]], vec![0, 1, 2]), 1, "a needle of three corners");
+        assert_eq!(tangled_in(&[[0.0, 0.0], [10.0, 0.0], [11.0, h], [1.0, h]], vec![0, 1, 2, 3]), 1, "a needle of four");
     }
 
     #[test]
