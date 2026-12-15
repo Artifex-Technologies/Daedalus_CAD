@@ -1,7 +1,7 @@
 //! The DXF shapes that take more than a few lines to read: splines, ellipses, hatch boundaries and the text in TEXT and
 //! MTEXT entities. Layouts follow the public DXF reference.
 
-use super::{arc_points, bulge_points, Ent, CIRCLE_SEGMENTS};
+use super::{arc_points, bulge_points, norm, scale, sub, Ent, CIRCLE_SEGMENTS};
 use std::f64::consts::TAU;
 
 /// The most points one spline is drawn with, however many spans it has.
@@ -36,6 +36,33 @@ impl Nurbs {
             && self.knots[n] > self.knots[p]
             && self.weights.len() == n
             && self.weights.iter().all(|w| w.is_finite() && *w > 0.0)
+    }
+
+    /// The knot span `t` lies in: the last `k` from the degree to the last control point with knots[k] <= t.
+    fn span(&self, t: f64) -> usize {
+        let k = self.knots.partition_point(|&u| u <= t).saturating_sub(1);
+        k.clamp(self.degree, self.ctrl.len() - 1)
+    }
+
+    /// The values at `t` (in knot span `k`) of the basis functions of control points `k - degree` to `k` (The NURBS Book,
+    /// algorithm A2.2).
+    fn basis(&self, k: usize, t: f64) -> Vec<f64> {
+        let (p, u) = (self.degree, &self.knots);
+        let mut n = vec![0.0; p + 1];
+        let (mut left, mut right) = (vec![0.0; p + 1], vec![0.0; p + 1]);
+        n[0] = 1.0;
+        for j in 1..=p {
+            left[j] = t - u[k + 1 - j];
+            right[j] = u[k + j] - t;
+            let mut saved = 0.0;
+            for r in 0..j {
+                let temp = n[r] / (right[r + 1] + left[j - r]);
+                n[r] = saved + right[r + 1] * temp;
+                saved = left[j - r] * temp;
+            }
+            n[j] = saved;
+        }
+        n
     }
 
     /// The point at parameter `t` in knot span `k` (knots[k] <= t <= knots[k + 1]), by de Boor's algorithm on the weighted
@@ -78,10 +105,13 @@ impl Nurbs {
     }
 }
 
-/// Points through `fit` points (a spline given only by the points it passes through): a centripetal Catmull-Rom curve, which
-/// passes through each of them without loops or cusps. AutoCAD fits its own cubic through them, so the two can differ a little
-/// between the points.
-pub(super) fn through(fit: &[[f64; 3]], closed: bool) -> Vec<[f64; 3]> {
+/// Points along the cubic through `fit` points (a spline given only by the points it passes through), as CAD programs draw it
+/// whatever degree the entity names: parameters by the length of the chords between the points, and the knots at them (the
+/// C2 cubic spline, The NURBS Book section 9.2.3); it starts and ends along the end `tangents` when both are given, each as
+/// long as all the chords, else without a bend at either end (second derivative 0, a natural spline). Closed, the periodic
+/// cubic through them, its knots at their parameters. Two points and no tangents make the line between them. `None` when the
+/// numbers make no curve.
+pub(super) fn through(fit: &[[f64; 3]], closed: bool, tangents: Option<([f64; 3], [f64; 3])>) -> Option<Vec<[f64; 3]>> {
     let mut pts: Vec<[f64; 3]> = Vec::new();
     for &p in fit {
         if pts.last() != Some(&p) {
@@ -91,62 +121,202 @@ pub(super) fn through(fit: &[[f64; 3]], closed: bool) -> Vec<[f64; 3]> {
     if closed && pts.len() > 2 && pts.first() == pts.last() {
         pts.pop();
     }
-    let n = pts.len();
-    if n < 3 {
-        return pts;
+    if pts.len() < 2 {
+        return Some(pts);
     }
-    let get = |i: isize| -> [f64; 3] {
-        if closed {
-            pts[i.rem_euclid(n as isize) as usize]
-        } else if i < 0 {
-            // one point before the first, mirrored from the second
-            [0, 1, 2].map(|k| 2.0 * pts[0][k] - pts[1][k])
-        } else if i as usize >= n {
-            [0, 1, 2].map(|k| 2.0 * pts[n - 1][k] - pts[n - 2][k])
-        } else {
-            pts[i as usize]
+    let (curve, params) = if closed && pts.len() >= 3 { periodic(&pts)? } else { open(&pts, tangents)? };
+    Some(sample(&curve, &pts, &params))
+}
+
+/// Each point's parameter by the length of the chords up to it, from 0 to 1, and the length of them all.
+fn chord_params(pts: &[[f64; 3]]) -> (Vec<f64>, f64) {
+    let mut t = vec![0.0];
+    for w in pts.windows(2) {
+        t.push(t[t.len() - 1] + norm(sub(w[1], w[0])));
+    }
+    let whole = t[t.len() - 1];
+    (t.into_iter().map(|x| x / whole).collect(), whole)
+}
+
+/// The open curve through `q` (at least two points) and their parameters on it (see [`through`]): a cubic of `q.len() + 2`
+/// control points, from the system of its values at the parameters and its first or second derivatives at its ends.
+fn open(q: &[[f64; 3]], tangents: Option<([f64; 3], [f64; 3])>) -> Option<(Nurbs, Vec<f64>)> {
+    let n = q.len() - 1;
+    let (t, whole) = chord_params(q);
+    // the tangents as derivatives along parameters that run from 0 to 1: as long as all the chords
+    let ends = tangents.and_then(|(a, b)| {
+        let (la, lb) = (norm(a), norm(b));
+        (la > 0.0 && lb > 0.0 && la.is_finite() && lb.is_finite()).then(|| (scale(a, whole / la), scale(b, whole / lb)))
+    });
+    if n == 1 && ends.is_none() {
+        return Some((Nurbs { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: q.to_vec(), weights: vec![1.0; 2] }, t));
+    }
+    let count = n + 3;
+    let mut knots = vec![0.0; 4];
+    knots.extend(&t[1..n]);
+    knots.extend([1.0; 4]);
+    let mut curve = Nurbs { degree: 3, knots, ctrl: vec![[0.0; 3]; count], weights: vec![1.0; count] };
+    // the lengths of the first span and the last: the first derivative at the start is 3 (P1 - P0) / first, and the second is
+    // 0 where (P2 - P1) / two = (P1 - P0) / first, `two` the length of the first two spans; alike at the end
+    let (first, last) = (t[1], 1.0 - t[n - 1]);
+    let mut rows = vec![(0, vec![1.0])];
+    let mut rhs = vec![q[0]];
+    match ends {
+        Some((d0, _)) => {
+            rows.push((0, vec![-1.0, 1.0]));
+            rhs.push(scale(d0, first / 3.0));
         }
+        None => {
+            let two = t[2];
+            rows.push((0, vec![two, -(first + two), first]));
+            rhs.push([0.0; 3]);
+        }
+    }
+    for k in 1..n {
+        let span = curve.span(t[k]);
+        rows.push((span - 3, curve.basis(span, t[k])));
+        rhs.push(q[k]);
+    }
+    match ends {
+        Some((_, d1)) => {
+            rows.push((n + 1, vec![-1.0, 1.0]));
+            rhs.push(scale(d1, last / 3.0));
+        }
+        None => {
+            let two = 1.0 - t[n - 2];
+            rows.push((n, vec![last, -(last + two), two]));
+            rhs.push([0.0; 3]);
+        }
+    }
+    rows.push((n + 2, vec![1.0]));
+    rhs.push(q[n]);
+    curve.ctrl = solve_banded(3, rows, rhs)?;
+    Some((curve, t))
+}
+
+/// The closed cubic through `q` (at least three points) and their parameters on it, the last back at the first: a periodic
+/// cubic B-spline whose knots are the parameters, from the system of its values at them, which wraps round.
+fn periodic(q: &[[f64; 3]]) -> Option<(Nurbs, Vec<f64>)> {
+    let n = q.len();
+    let ring: Vec<[f64; 3]> = q.iter().chain(&q[..1]).copied().collect();
+    let (t, _) = chord_params(&ring);
+    // knot i + 3 is parameter i, on round the loop past both ends (a period of 1)
+    let knots: Vec<f64> = (-3..=n as isize + 3).map(|i| t[i.rem_euclid(n as isize) as usize] + i.div_euclid(n as isize) as f64).collect();
+    let mut curve = Nurbs { degree: 3, knots, ctrl: vec![[0.0; 3]; n + 3], weights: vec![1.0; n + 3] };
+    // at parameter k three control points count, numbered so that x[k] is the middle one: x[k - 1], x[k], x[k + 1]
+    let (mut a, mut b, mut c) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    for k in 0..n {
+        let v = curve.basis(k + 3, t[k]);
+        (a[k], b[k], c[k]) = (v[0], v[1], v[2]);
+    }
+    let x = cyclic(&a, &b, &c, q)?;
+    curve.ctrl = (0..n + 3).map(|j| x[(j + n - 1) % n]).collect();
+    Some((curve, t))
+}
+
+/// Solves for `x` with `rows` (each its first column and its values) times `x` = `rhs`, the rows non-zero only within `w` of
+/// the diagonal, by elimination without pivoting, as the systems here allow (the values of B-splines at rising parameters, a
+/// totally positive matrix, with a spline's end rows, which leave every pivot away from zero). `None` if a pivot is zero or a
+/// row reaches past the band.
+fn solve_banded(w: usize, rows: Vec<(usize, Vec<f64>)>, rhs: Vec<[f64; 3]>) -> Option<Vec<[f64; 3]>> {
+    let n = rows.len();
+    let width = 2 * w + 1;
+    // element (i, j) at i * width + j + w - i
+    let mut a = vec![0.0; n * width];
+    for (i, (first, values)) in rows.into_iter().enumerate() {
+        for (k, v) in values.into_iter().enumerate() {
+            let j = first + k;
+            if j >= n || j + w < i || j > i + w {
+                return None;
+            }
+            a[i * width + j + w - i] = v;
+        }
+    }
+    let mut b = rhs;
+    for k in 0..n {
+        let pivot = a[k * width + w];
+        if pivot == 0.0 || !pivot.is_finite() {
+            return None;
+        }
+        for i in k + 1..(k + w + 1).min(n) {
+            let f = a[i * width + k + w - i] / pivot;
+            if f == 0.0 {
+                continue;
+            }
+            for j in k..(k + w + 1).min(n) {
+                a[i * width + j + w - i] -= f * a[k * width + j + w - k];
+            }
+            b[i] = [0, 1, 2].map(|c| b[i][c] - f * b[k][c]);
+        }
+    }
+    let mut x = vec![[0.0; 3]; n];
+    for k in (0..n).rev() {
+        let mut v = b[k];
+        for j in k + 1..(k + w + 1).min(n) {
+            v = [0, 1, 2].map(|c| v[c] - a[k * width + j + w - k] * x[j][c]);
+        }
+        x[k] = v.map(|c| c / a[k * width + w]);
+    }
+    Some(x)
+}
+
+/// Solves a[k] x[k - 1] + b[k] x[k] + c[k] x[k + 1] = r[k], the indices round a ring of at least three, by the
+/// Sherman-Morrison formula on the system without its two corners.
+fn cyclic(a: &[f64], b: &[f64], c: &[f64], r: &[[f64; 3]]) -> Option<Vec<[f64; 3]>> {
+    let n = r.len();
+    // the corners: row 0's x[n - 1] and row n - 1's x[0]
+    let (top, bottom) = (a[0], c[n - 1]);
+    let gamma = -b[0];
+    let mut bb = b.to_vec();
+    bb[0] -= gamma;
+    bb[n - 1] -= bottom * top / gamma;
+    let rows = || -> Vec<(usize, Vec<f64>)> {
+        (0..n)
+            .map(|k| match k {
+                0 => (0, vec![bb[0], c[0]]),
+                _ if k == n - 1 => (k - 1, vec![a[k], bb[k]]),
+                _ => (k - 1, vec![a[k], bb[k], c[k]]),
+            })
+            .collect()
     };
-    let segments = if closed { n } else { n - 1 };
-    let per = (MAX_SPLINE_POINTS / segments).clamp(1, SPAN_SEGMENTS);
+    let x = solve_banded(1, rows(), r.to_vec())?;
+    let mut u = vec![[0.0; 3]; n];
+    (u[0][0], u[n - 1][0]) = (gamma, bottom);
+    let z: Vec<f64> = solve_banded(1, rows(), u)?.iter().map(|v| v[0]).collect();
+    let den = 1.0 + z[0] + top * z[n - 1] / gamma;
+    if den == 0.0 || !den.is_finite() {
+        return None;
+    }
+    let f = [0, 1, 2].map(|i| (x[0][i] + top * x[n - 1][i] / gamma) / den);
+    Some(x.iter().zip(&z).map(|(v, &zi)| [0, 1, 2].map(|i| v[i] - f[i] * zi)).collect())
+}
+
+/// Points along `curve` from each of the points `pts` it passes through (at `params`, the last back at the first when it
+/// closes) to the next: `SPAN_SEGMENTS` segments each (fewer when there are many), the points themselves as given.
+fn sample(curve: &Nurbs, pts: &[[f64; 3]], params: &[f64]) -> Vec<[f64; 3]> {
+    let spans = params.len() - 1;
+    let per = if curve.degree == 1 { 1 } else { (MAX_SPLINE_POINTS / spans).clamp(1, SPAN_SEGMENTS) };
     let mut out = vec![pts[0]];
-    for s in 0..segments {
-        let i = s as isize;
-        let q = [get(i - 1), get(i), get(i + 1), get(i + 2)];
-        for k in 1..=per {
-            out.push(catmull_rom(q, k as f64 / per as f64));
+    for k in 0..spans {
+        let (a, b) = (params[k], params[k + 1]);
+        for s in 1..per {
+            let u = a + (b - a) * s as f64 / per as f64;
+            out.push(curve.at(curve.span(u), u));
         }
+        out.push(pts[(k + 1) % pts.len()]);
     }
     out
 }
 
-/// The centripetal Catmull-Rom point a fraction `s` of the way from `q[1]` to `q[2]` (Barry and Goldman's form).
-fn catmull_rom(q: [[f64; 3]; 4], s: f64) -> [f64; 3] {
-    let dist = |a: [f64; 3], b: [f64; 3]| ((0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>()).sqrt().sqrt().max(1e-12);
-    let t0 = 0.0;
-    let t1 = t0 + dist(q[0], q[1]);
-    let t2 = t1 + dist(q[1], q[2]);
-    let t3 = t2 + dist(q[2], q[3]);
-    let t = t1 + (t2 - t1) * s;
-    let mix = |a: [f64; 3], b: [f64; 3], ta: f64, tb: f64| -> [f64; 3] {
-        let (u, v) = ((tb - t) / (tb - ta), (t - ta) / (tb - ta));
-        [0, 1, 2].map(|k| a[k] * u + b[k] * v)
-    };
-    let a1 = mix(q[0], q[1], t0, t1);
-    let a2 = mix(q[1], q[2], t1, t2);
-    let a3 = mix(q[2], q[3], t2, t3);
-    let b1 = mix(a1, a2, t0, t2);
-    let b2 = mix(a2, a3, t1, t3);
-    mix(b1, b2, t1, t2)
-}
-
 /// A SPLINE entity's points (in world coordinates) and whether it closes: from its control points, knots and weights, or,
-/// when it has none that make a curve, through its fit points. `None` when neither gives a curve.
+/// when it has none that make a curve, through its fit points (with its start and end tangents, 12 and 13, when it has both).
+/// `None` when neither gives a curve.
 pub(super) fn spline(e: &Ent) -> Option<(Vec<[f64; 3]>, bool)> {
     let mut knots = Vec::new();
     let mut weights = Vec::new();
     let mut ctrl: Vec<[f64; 3]> = Vec::new();
     let mut fit: Vec<[f64; 3]> = Vec::new();
+    let mut tangents: [Option<[f64; 3]>; 2] = [None; 2];
     for (code, v) in &e.data {
         let Ok(x) = v.trim().parse::<f64>() else { continue };
         match code {
@@ -164,6 +334,12 @@ pub(super) fn spline(e: &Ent) -> Option<(Vec<[f64; 3]>, bool)> {
                     c[(code / 10 - 1) as usize] = x;
                 }
             }
+            12 | 13 => tangents[(code - 12) as usize] = Some([x, 0.0, 0.0]),
+            22 | 23 | 32 | 33 => {
+                if let Some(t) = tangents[(code % 10 - 2) as usize].as_mut() {
+                    t[(code / 10 - 1) as usize] = x;
+                }
+            }
             _ => {}
         }
     }
@@ -176,7 +352,14 @@ pub(super) fn spline(e: &Ent) -> Option<(Vec<[f64; 3]>, bool)> {
     if let Some(pts) = (Nurbs { degree, knots, ctrl, weights }).points() {
         return Some((pts, closed));
     }
-    (fit.len() >= 2).then(|| (through(&fit, closed), closed))
+    if fit.len() < 2 {
+        return None;
+    }
+    let ends = match tangents {
+        [Some(start), Some(end)] => Some((start, end)),
+        _ => None,
+    };
+    Some((through(&fit, closed, ends)?, closed))
 }
 
 /// Points along an ellipse round `centre` with the major axis `major` (from the centre to its end) and the minor axis
@@ -328,10 +511,13 @@ fn hatch_edge(c: &mut Cursor) -> Option<Vec<[f64; 3]>> {
                 }
             }
             // start and end tangents, when written
-            let _ = (c.point2(12), c.point2(13));
+            let tangents = match (c.point2(12), c.point2(13)) {
+                (Some(start), Some(end)) => Some((start, end)),
+                _ => None,
+            };
             match (Nurbs { degree, knots, ctrl, weights }).points() {
                 Some(p) => Some(p),
-                None if fit.len() >= 2 => Some(through(&fit, false)),
+                None if fit.len() >= 2 => through(&fit, false, tangents),
                 None => None,
             }
         }

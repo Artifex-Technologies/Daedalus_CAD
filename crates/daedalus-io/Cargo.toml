@@ -9,7 +9,7 @@ daedalus-core.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "bmp"] }
 psd = "0.3.5"
 roxmltree = "0.21.1"
-# FBX (meshes only): off by default so the plain build stays lean (MIT or Apache-2.0)
+# FBX (meshes placed by their models): off by default so the plain build stays lean (MIT or Apache-2.0)
 fbxcel = { version = "0.9", default-features = false, features = ["tree"], optional = true }
 
 [features]

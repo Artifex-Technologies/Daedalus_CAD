@@ -115,7 +115,8 @@ impl Xform {
 pub struct Instance {
     pub def: usize,
     pub xf: Xform,
-    /// Hidden (Hide on a group or component): not drawn, picked, exported or counted by the solid tools.
+    /// Hidden (Hide on a group or component): not drawn, picked or exported, and refused by the Solid Tools (they still count
+    /// a face hidden inside a solid).
     pub hidden: bool,
     /// The layer it is on (an index into `Scene::layers`); a layer switched off hides it like Hide does.
     pub layer: u16,
@@ -268,15 +269,46 @@ impl Notes {
     }
 }
 
-/// A layer (SketchUp's tag): a name and whether what is on it is shown.
+/// A layer (SketchUp's tag): a name, whether what is on it is shown, and the colour View > Colour by Layer draws it in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
     pub name: String,
     pub visible: bool,
+    pub color: [u8; 3],
+}
+
+impl Layer {
+    /// Layer number `i` named `name`, in the colour a layer made there is given ([`layer_color`]).
+    pub fn new(name: impl Into<String>, visible: bool, i: usize) -> Layer {
+        Layer { name: name.into(), visible, color: layer_color(i) }
+    }
 }
 
 /// What Layer0 is called: the first layer, which everything is on until it is moved, and which cannot be renamed or deleted.
 pub const LAYER0: &str = "Layer0";
+
+/// The colours layers are given as they are made, in turn (Layer0 the first), until one is changed or deleted (see
+/// [`Scene::new_layer_color`]): muted, and far enough apart to tell neighbours apart with View > Colour by Layer.
+pub const LAYER_COLORS: [[u8; 3]; 12] = [
+    [214, 214, 208],
+    [196, 92, 64],
+    [70, 110, 190],
+    [120, 170, 80],
+    [214, 150, 60],
+    [120, 90, 170],
+    [70, 150, 170],
+    [170, 90, 130],
+    [140, 100, 70],
+    [230, 200, 90],
+    [60, 130, 90],
+    [100, 100, 104],
+];
+
+/// The colour of layer number `i` in a model whose layers were made in turn and kept their colours (and of one a file
+/// gives none).
+pub fn layer_color(i: usize) -> [u8; 3] {
+    LAYER_COLORS[i % LAYER_COLORS.len()]
+}
 
 /// Where the camera of a saved scene stands (what the viewer's orbit camera is made of).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -329,7 +361,7 @@ impl Default for Scene {
             defs: Vec::new(),
             notes: Notes::default(),
             textures: Vec::new(),
-            layers: vec![Layer { name: LAYER0.into(), visible: true }],
+            layers: vec![Layer::new(LAYER0, true, 0)],
             pages: Vec::new(),
         }
     }
@@ -345,8 +377,8 @@ pub struct Texture {
 }
 
 /// One context's own geometry as it is placed in the model ([`Scene::flatten`] and [`Scene::parts`] are made of these): a
-/// definition's mesh (or a level's loose geometry outside an open group), where it goes, and the Material that paints its
-/// unpainted faces (Dynamic Components).
+/// definition's mesh (or a level's loose geometry outside an open group), where it goes, the Material that paints its
+/// unpainted faces (Dynamic Components), and the layer its faces on Layer0 show in View > Colour by Layer.
 #[derive(Debug, Clone, Copy)]
 pub struct Piece<'a> {
     /// In its own coordinates.
@@ -354,15 +386,44 @@ pub struct Piece<'a> {
     /// Its coordinates to the model's.
     pub xf: Xform,
     pub paint: Option<crate::Paint>,
+    /// The layer of the nearest group or component around it that is on one besides Layer0 (0: none): as SketchUp colours
+    /// by tag, geometry on Layer0 inside a group shows the group's layer.
+    pub layer: u16,
+}
+
+/// What a piece takes from the groups and components around it: a Material, and a layer (see [`Piece::layer`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Around {
+    paint: Option<crate::Paint>,
+    layer: u16,
+}
+
+impl Around {
+    /// What the inside of instance `inst` takes: its own layer, unless it is on Layer0.
+    fn inside(self, inst: &Instance) -> Around {
+        Around { layer: if inst.layer != 0 { inst.layer } else { self.layer }, ..self }
+    }
 }
 
 impl Piece<'_> {
     /// The geometry in the model, painted: what is added to a flattened model for this piece.
     pub fn placed(&self) -> Mesh {
         // what is hidden in it is left out
-        let mut m = if self.mesh.has_hidden() { self.mesh.without_hidden().transformed(&self.xf) } else { self.mesh.transformed(&self.xf) };
+        self.painted(if self.mesh.has_hidden() {
+            self.mesh.without_hidden().transformed(&self.xf)
+        } else {
+            self.mesh.transformed(&self.xf)
+        })
+    }
+
+    /// [`Piece::placed`] with what is hidden in it kept, its Hide flags and layers as they are.
+    pub fn placed_whole(&self) -> Mesh {
+        self.painted(self.mesh.transformed(&self.xf))
+    }
+
+    /// `m` with this piece's Material on its unpainted faces, as SketchUp's default material paints them.
+    fn painted(&self, mut m: Mesh) -> Mesh {
         if let Some(p) = self.paint {
-            // a Material paints what is left unpainted, as SketchUp's default material does
             for f in 0..m.faces.len() {
                 if m.color_of(f).is_none() {
                     m.set_color(f, Some(p));
@@ -399,6 +460,13 @@ impl Scene {
     /// Whether layer `id` is switched off.
     pub fn layer_off(&self, id: u16) -> bool {
         self.layers.get(id as usize).is_some_and(|l| !l.visible)
+    }
+
+    /// The colour a layer made now is given: the first of [`LAYER_COLORS`] no layer has (after a layer is deleted, its
+    /// colour is free again), so it looks like no other while there are colours to spare; then [`layer_color`] of its place.
+    pub fn new_layer_color(&self) -> [u8; 3] {
+        let taken = |c: &[u8; 3]| self.layers.iter().any(|l| l.color == *c);
+        LAYER_COLORS.into_iter().find(|c| !taken(c)).unwrap_or(layer_color(self.layers.len()))
     }
 
     /// The layers that are switched off, by number.
@@ -478,22 +546,29 @@ impl Scene {
     /// Adds instance `inst`'s geometry (and everything nested in it), placed by `parent` then its own transform, to `out`, as
     /// its Dynamic Component attributes draw it (Hidden, Copies, Material; `crate::model::dc_view`).
     pub fn flatten_instance(&self, inst: &Instance, parent: &Xform, out: &mut Mesh) {
-        self.place(inst, parent, 0, None, &HashMap::new(), &mut |p| out.append(&p.placed()));
+        self.place(inst, parent, 0, Around::default(), &HashMap::new(), &mut |p| out.append(&p.placed()));
+    }
+
+    /// [`Scene::flatten_instance`] with what is hidden in the geometry kept, its Hide flags and layers as they are: a face
+    /// hidden, or on a layer that is off, is still part of the solid it closes (the Solid Tools work on this, as SketchUp's
+    /// do). A hidden group or component inside it stays out, as it does there.
+    pub fn flatten_instance_whole(&self, inst: &Instance, parent: &Xform, out: &mut Mesh) {
+        self.place(inst, parent, 0, Around::default(), &HashMap::new(), &mut |p| out.append(&p.placed_whole()));
     }
 
     /// Definition `def`'s own content (its geometry and what is placed in it), in its own coordinates.
     pub fn flatten_contents(&self, def: usize, out: &mut Mesh) {
-        self.walk_def(def, &Xform::IDENTITY, 0, None, &HashMap::new(), &mut |p| out.append(&p.placed()));
+        self.walk_def(def, &Xform::IDENTITY, 0, Around::default(), &HashMap::new(), &mut |p| out.append(&p.placed()));
     }
 
-    /// One instance and the copies its attributes add, each its definition placed, piece by piece into `out`; `paint` is the
-    /// material inherited from around it, `parent` the values of the component it sits in.
+    /// One instance and the copies its attributes add, each its definition placed, piece by piece into `out`; `around` is
+    /// what it takes from around it (a material, a layer), `parent` the values of the component it sits in.
     fn place<'a>(
         &'a self,
         inst: &Instance,
         parent_xf: &Xform,
         depth: usize,
-        paint: Option<crate::Paint>,
+        around: Around,
         parent: &HashMap<String, f64>,
         out: &mut dyn FnMut(Piece<'a>),
     ) {
@@ -501,9 +576,9 @@ impl Scene {
             return;
         }
         let Some(view) = crate::model::dc_view(self, inst, parent) else { return };
-        let paint = view.paint.or(paint);
+        let around = Around { paint: view.paint.or(around.paint), ..around.inside(inst) };
         for xf in &view.xfs {
-            self.walk_def(inst.def, &parent_xf.after(xf), depth, paint, &view.values, out);
+            self.walk_def(inst.def, &parent_xf.after(xf), depth, around, &view.values, out);
         }
     }
 
@@ -512,7 +587,7 @@ impl Scene {
         def: usize,
         xf: &Xform,
         depth: usize,
-        paint: Option<crate::Paint>,
+        around: Around,
         values: &HashMap<String, f64>,
         out: &mut dyn FnMut(Piece<'a>),
     ) {
@@ -521,9 +596,9 @@ impl Scene {
         if depth > 64 {
             return;
         }
-        out(Piece { mesh: &d.ctx.mesh, xf: *xf, paint });
+        out(Piece { mesh: &d.ctx.mesh, xf: *xf, paint: around.paint, layer: around.layer });
         for i in &d.ctx.instances {
-            self.place(i, xf, depth + 1, paint, values, out);
+            self.place(i, xf, depth + 1, around, values, out);
         }
     }
 
@@ -578,6 +653,71 @@ impl Scene {
         s
     }
 
+    /// While the context at `path` is open: what Hide hid outside its own geometry, placed in the model, for View > Hidden
+    /// Geometry to draw faded (see [`Mesh::hidden_only`]): the hidden faces, edges and lines inside the groups and
+    /// components, closed ones too, and in the levels the open one sits in; and each hidden group or component whole. What
+    /// is on a layer that is off is not shown. Returns what is hidden inside each shown group or component of the open
+    /// context, by its number (a click on it is a click on that group), and the rest: the levels the open one sits in, and
+    /// the hidden groups and components whole.
+    pub fn hidden_geometry(&self, path: &[usize]) -> (Vec<(usize, Mesh)>, Mesh) {
+        let mut out = Mesh::new();
+        let mut c = &self.root;
+        let mut w = Xform::IDENTITY;
+        // the values of the component each level sits in, for its instances' Parent! references
+        let mut values = HashMap::new();
+        for &step in path {
+            out.append(&c.mesh.hidden_only().transformed(&w));
+            for (i, inst) in c.instances.iter().enumerate() {
+                if i != step {
+                    self.hidden_in(inst, &w, 0, &values, false, &mut out);
+                }
+            }
+            let Some(inst) = c.instances.get(step) else { break };
+            values = crate::model::dc_view(self, inst, &values).map(|v| v.values).unwrap_or_default();
+            w = w.after(&inst.xf);
+            c = &self.defs[inst.def].ctx;
+        }
+        let mut inside = Vec::new();
+        for (i, inst) in c.instances.iter().enumerate() {
+            if inst.hidden {
+                self.hidden_in(inst, &w, 0, &values, false, &mut out);
+                continue;
+            }
+            let mut m = Mesh::new();
+            self.hidden_in(inst, &w, 0, &values, false, &mut m);
+            if !m.positions.is_empty() {
+                inside.push((i, m));
+            }
+        }
+        (inside, out)
+    }
+
+    /// What is hidden in instance `inst` (all of it, when `all` or when it is hidden itself), placed by `parent_xf` then each
+    /// copy its Dynamic Component attributes draw, into `out`.
+    fn hidden_in(&self, inst: &Instance, parent_xf: &Xform, depth: usize, parent: &HashMap<String, f64>, all: bool, out: &mut Mesh) {
+        // a definition cannot hold itself, but a damaged file could say so
+        let Some(d) = self.defs.get(inst.def) else { return };
+        if depth > 64 || self.layer_off(inst.layer) {
+            return;
+        }
+        let Some(view) = crate::model::dc_view(self, inst, parent) else { return };
+        let all = all || inst.hidden;
+        let own = if all {
+            let mut m = d.ctx.mesh.clone();
+            m.show_all();
+            m.without_hidden()
+        } else {
+            d.ctx.mesh.hidden_only()
+        };
+        for xf in &view.xfs {
+            let xf = parent_xf.after(xf);
+            out.append(&own.transformed(&xf));
+            for i in &d.ctx.instances {
+                self.hidden_in(i, &xf, depth + 1, &view.values, all, out);
+            }
+        }
+    }
+
     /// Whether every point and every placement is a finite number. A file that held NaN or an infinity (some programs write
     /// them, and `1E400` reads as one) gives a model that cannot be drawn, measured or saved: the readers refuse it.
     pub fn is_finite(&self) -> bool {
@@ -628,17 +768,19 @@ impl Scene {
         let mut outside = Vec::new();
         let mut c = &self.root;
         let mut w = Xform::IDENTITY;
-        // the values of the component each level sits in, for its instances' Parent! references
+        // the values of the component each level sits in, for its instances' Parent! references, and the layer it takes
         let mut values = HashMap::new();
+        let mut around = Around::default();
         for &step in path {
-            outside.push(Piece { mesh: &c.mesh, xf: w, paint: None });
+            outside.push(Piece { mesh: &c.mesh, xf: w, paint: None, layer: around.layer });
             for (i, inst) in c.instances.iter().enumerate() {
                 if i != step {
-                    self.place(inst, &w, 0, None, &values, &mut |p| outside.push(p));
+                    self.place(inst, &w, 0, around, &values, &mut |p| outside.push(p));
                 }
             }
             let Some(inst) = c.instances.get(step) else { break };
             values = crate::model::dc_view(self, inst, &values).map(|v| v.values).unwrap_or_default();
+            around = around.inside(inst);
             w = w.after(&inst.xf);
             c = &self.defs[inst.def].ctx;
         }
@@ -648,11 +790,39 @@ impl Scene {
             .enumerate()
             .map(|(i, inst)| {
                 let mut pieces = Vec::new();
-                self.place(inst, &w, 0, None, &values, &mut |p| pieces.push(p));
+                self.place(inst, &w, 0, around, &values, &mut |p| pieces.push(p));
                 (i, pieces)
             })
             .collect();
         (inside, outside)
+    }
+
+    /// The layer the geometry of the context at `path` shows on Layer0 in View > Colour by Layer: that of the nearest
+    /// instance along the path on one besides Layer0 (see [`Piece::layer`]).
+    pub fn layer_around(&self, path: &[usize]) -> u16 {
+        let mut around = Around::default();
+        let mut c = &self.root;
+        for &step in path {
+            let Some(inst) = c.instances.get(step) else { break };
+            around = around.inside(inst);
+            let Some(d) = self.defs.get(inst.def) else { break };
+            c = &d.ctx;
+        }
+        around.layer
+    }
+
+    /// Whether the context at `path` lies inside an instance on a layer that is switched off (nothing in it is shown).
+    pub fn path_off(&self, path: &[usize]) -> bool {
+        let mut c = &self.root;
+        for &step in path {
+            let Some(inst) = c.instances.get(step) else { return false };
+            if self.layer_off(inst.layer) {
+                return true;
+            }
+            let Some(d) = self.defs.get(inst.def) else { return false };
+            c = &d.ctx;
+        }
+        false
     }
 
     /// How many instances of `def` are placed anywhere.
@@ -788,6 +958,42 @@ mod tests {
         s.root.instances.clear();
         s.purge();
         assert!(s.defs.is_empty());
+    }
+
+    /// DAE-46: with Colour by Layer, what is on Layer0 inside a group shows the layer of the nearest group or component
+    /// round it that is on another; a path through a group on a layer that is off is off.
+    #[test]
+    fn a_piece_inside_a_group_shows_the_layer_of_the_group_round_it() {
+        let mut s = Scene::default();
+        s.layers.push(Layer::new("A", true, 1));
+        s.layers.push(Layer::new("B", true, 2));
+        let def = |instances: Vec<Instance>| Definition {
+            name: "G".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: Mesh::new(), instances },
+        };
+        let inst = |def: usize, layer: u16| Instance { def, xf: Xform::IDENTITY, hidden: false, layer };
+        // the root holds group 0 (on A), which holds group 1 (on Layer0), which holds group 2 (on B)
+        s.defs.push(def(vec![inst(1, 0)]));
+        s.defs.push(def(vec![inst(2, 2)]));
+        s.defs.push(def(Vec::new()));
+        s.root.instances.push(inst(0, 1));
+        let (inside, outside) = s.part_pieces(&[]);
+        assert!(outside.is_empty());
+        assert_eq!(inside[0].1.iter().map(|p| p.layer).collect::<Vec<_>>(), [1, 1, 2], "the one on Layer0 takes A");
+        let (inside, outside) = s.part_pieces(&[0, 0]);
+        assert_eq!(outside.iter().map(|p| p.layer).collect::<Vec<_>>(), [0, 1], "the loose geometry, then group 0's");
+        assert_eq!(inside[0].1.iter().map(|p| p.layer).collect::<Vec<_>>(), [2]);
+        assert_eq!([&[][..], &[0], &[0, 0], &[0, 0, 0]].map(|p| s.layer_around(p)), [0, 1, 1, 2]);
+        assert!(![&[][..], &[0], &[0, 0], &[0, 0, 0]].iter().any(|p| s.path_off(p)), "every layer on");
+        s.layers[2].visible = false;
+        assert_eq!([&[][..], &[0], &[0, 0], &[0, 0, 0]].map(|p| s.path_off(p)), [false, false, false, true]);
+        s.layers[1].visible = false;
+        assert_eq!([&[][..], &[0], &[0, 0]].map(|p| s.path_off(p)), [false, true, true]);
     }
 
     #[test]

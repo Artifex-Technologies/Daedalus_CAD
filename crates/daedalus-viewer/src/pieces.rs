@@ -14,12 +14,14 @@ use std::rc::Rc;
 /// Each face's triangles.
 pub type Tris = Vec<Vec<[u32; 3]>>;
 
-/// A piece placed: its geometry in the model, each face's triangles and the edges to draw (`Mesh::visible_edges`).
+/// A piece placed: its geometry in the model, each face's triangles, the edges to draw (`Mesh::visible_edges`), and the
+/// layer its faces on Layer0 show with Colour by Layer (`Piece::layer`).
 #[derive(Debug)]
 pub struct Placed {
     pub mesh: Mesh,
     pub tris: Tris,
     pub edges: Vec<(u32, u32)>,
+    pub layer: u16,
 }
 
 /// The parts as drawn: each instance of the open context (its number and its pieces), then what lies outside it.
@@ -52,9 +54,9 @@ struct Seen {
     placed: HashMap<Spot, (Rc<Placed>, u64)>,
 }
 
-/// Where a piece goes, bit for bit: its transform, and the Material painting its unpainted faces.
+/// Where a piece goes, bit for bit: its transform, the Material painting its unpainted faces, and the layer it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Spot([u64; 12], Option<Paint>);
+struct Spot([u64; 12], Option<Paint>, u16);
 
 impl PieceCache {
     /// The parts drawn from the pieces `Model::with_part_pieces` hands over.
@@ -116,12 +118,12 @@ impl PieceCache {
         });
         let seen = &mut self.seen.get_mut(&hash).expect("found above")[k];
         let made = &mut self.made;
-        let (placed, used) = seen.placed.entry(Spot(bits(&p.xf), p.paint)).or_insert_with(|| {
+        let (placed, used) = seen.placed.entry(Spot(bits(&p.xf), p.paint, p.layer)).or_insert_with(|| {
             *made += 1;
             let mesh = p.placed();
             let tris = mesh.face_triangles();
             let edges = mesh.visible_edges();
-            (Rc::new(Placed { mesh, tris, edges }), build)
+            (Rc::new(Placed { mesh, tris, edges, layer: p.layer }), build)
         });
         *used = build;
         placed.clone()
@@ -129,8 +131,17 @@ impl PieceCache {
 }
 
 /// Adds piece `p` to what is drawn: its geometry (sent through `xf` first while it is being moved), its triangles and its
-/// edges, numbered on from what is there already.
-pub fn append(display: &mut Mesh, tris: &mut Tris, edges: &mut Vec<(u32, u32)>, p: &Placed, xf: Option<&Xform>) {
+/// edges, numbered on from what is there already, and to `shown` the layer each of its faces shows with Colour by Layer
+/// (its own, or the piece's for a face on Layer0).
+pub fn append(
+    display: &mut Mesh,
+    tris: &mut Tris,
+    edges: &mut Vec<(u32, u32)>,
+    shown: &mut Vec<Option<u16>>,
+    p: &Placed,
+    xf: Option<&Xform>,
+) {
+    shown.extend((0..p.mesh.faces.len()).map(|f| Some(Some(p.mesh.layer_of(f)).filter(|&l| l != 0).unwrap_or(p.layer))));
     let base = display.positions.len() as u32;
     tris.extend(p.tris.iter().map(|ts| ts.iter().map(|t| t.map(|v| v + base)).collect::<Vec<_>>()));
     edges.extend(p.edges.iter().map(|&(a, b)| (a + base, b + base)));
@@ -241,10 +252,11 @@ mod tests {
     /// The same from the cache.
     fn cached(model: &mut Model, cache: &mut PieceCache) -> (Mesh, Tris, Vec<(u32, u32)>) {
         let parts = model.with_part_pieces(|inside, outside| cache.build(inside, outside));
-        let (mut display, mut tris, mut edges) = (Mesh::new(), Tris::new(), Vec::new());
+        let (mut display, mut tris, mut edges, mut shown) = (Mesh::new(), Tris::new(), Vec::new(), Vec::new());
         for p in parts.inside.iter().flat_map(|(_, ps)| ps).chain(&parts.outside) {
-            append(&mut display, &mut tris, &mut edges, p, None);
+            append(&mut display, &mut tris, &mut edges, &mut shown, p, None);
         }
+        assert_eq!(shown.len(), display.faces.len());
         (display, tris, edges)
     }
 
@@ -469,5 +481,31 @@ mod tests {
             eprintln!("after: {name}");
             check(&mut m, &mut cache);
         }
+    }
+
+    /// DAE-46: with Colour by Layer a face on Layer0 shows the layer of the group round it, one on a layer its own; two
+    /// copies of one component in one place, on two layers, are kept apart.
+    #[test]
+    fn each_face_shows_its_own_layer_or_the_group_s_round_it() {
+        let mut s = Scene::default();
+        s.layers.push(daedalus_core::scene::Layer::new("A", true, 1));
+        s.layers.push(daedalus_core::scene::Layer::new("B", true, 2));
+        let mut chair = cube([0.0; 3], [0.5, 0.5, 0.9]);
+        chair.set_layer(0, 2);
+        s.defs.push(def("Chair", true, chair, vec![]));
+        s.root.instances = vec![Instance { layer: 1, ..at(0, [0.0; 3]) }, at(0, [0.0; 3])];
+        s.sync_layers();
+        let parts = PieceCache::default().build(s.part_pieces(&[]).0, Vec::new());
+        let (mut display, mut tris, mut edges, mut shown) = (Mesh::new(), Tris::new(), Vec::new(), Vec::new());
+        for (_, ps) in &parts.inside {
+            for p in ps {
+                append(&mut display, &mut tris, &mut edges, &mut shown, p, None);
+            }
+        }
+        assert_eq!(
+            shown,
+            [2, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0].map(Some),
+            "the first copy's faces on A, the second's on Layer0, face 0 on B"
+        );
     }
 }
