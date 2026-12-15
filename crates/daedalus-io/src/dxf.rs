@@ -1743,7 +1743,7 @@ fn circle_of(m: &Mesh, c: &daedalus_core::curve::Curve, anchor: Option<usize>) -
 
 /// Puts what is on Layer0 (faces and loose lines) on `layer`: the geometry of a group or component written out in what holds
 /// it goes with the instance's layer, as it is hidden with it.
-fn relayer(m: &mut Mesh, layer: u16) {
+pub(crate) fn relayer(m: &mut Mesh, layer: u16) {
     for f in 0..m.faces.len() {
         if m.layer_of(f) == 0 {
             m.set_layer(f, layer);

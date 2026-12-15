@@ -1522,8 +1522,8 @@ impl Model {
 
     /// Hide on a selection of the open context: `faces`, `edges` (vertex pairs) and `instances` (groups and components) are
     /// hidden, as one undo step. Hidden things are not drawn, picked, snapped to or exported; they are saved, and the Solid
-    /// Tools still count a hidden face or edge as part of the solid it is in, as SketchUp's do (the Stress Test works on what
-    /// is shown). Returns how many things were hidden.
+    /// Tools (and the Stress Test) still count a hidden face or edge as part of the solid it is in, as SketchUp's do. Returns
+    /// how many things were hidden.
     pub fn hide(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Result<usize, TopologyError> {
         self.set_hidden(faces, edges, instances, true)
     }
@@ -4646,5 +4646,20 @@ mod tests {
         assert!(m.mesh().is_closed());
         assert!(m.undo());
         assert_eq!(m.mesh().face_count(), faces);
+        // a painted block rounded at a corner: the strips and the corner's ball are painted too, and it is one step
+        let red = crate::Paint::from([200, 40, 40]);
+        m.paint(&(0..faces).collect::<Vec<_>>(), Some(red)).unwrap();
+        let corner = [at([0.0, 0.0, 1.0]), at([1.0, 0.0, 1.0]), at([1.0, 0.0, 0.0]), at([1.0, 1.0, 1.0])];
+        let three = [[corner[1], corner[0]], [corner[1], corner[2]], [corner[1], corner[3]]];
+        m.fillet(&three, 0.2, 4).unwrap();
+        let rounded = m.mesh().to_mesh();
+        assert_eq!(rounded.faces.len(), faces + 3 * 4 + 4 * 4);
+        assert!(crate::inspect::inspect(&rounded, 1e-9).is_solid());
+        assert!((0..rounded.faces.len()).all(|f| rounded.color_of(f) == Some(red)));
+        assert!(m.undo());
+        assert_eq!(m.mesh().face_count(), faces);
+        // two of them meet in a mitre
+        m.chamfer(&three[..2], 0.2).unwrap();
+        assert!((m.mesh().signed_volume() - (1.0 - (0.04 - 0.008 / 3.0))).abs() < 1e-12);
     }
 }
