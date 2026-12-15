@@ -923,12 +923,12 @@ mod tests {
         m.hide(&[top], &[], &[]).unwrap();
         let all: Vec<usize> = (0..m.mesh().face_count()).collect();
         let g = m.make_group(&all, &[], false).unwrap();
-        let err = read_part(&m, g).err().unwrap();
+        let err = read_part(&m, &[], g).err().unwrap();
         assert!(err.contains("hidden faces"), "{err}");
         m.open(g).unwrap();
         assert!(m.unhide_all());
         m.close_all();
-        assert!(read_part(&m, g).is_ok());
+        assert!(read_part(&m, &[], g).is_ok());
     }
 
     #[test]
