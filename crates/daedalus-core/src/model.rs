@@ -3496,7 +3496,7 @@ mod tests {
         check(&m, made[0]);
         // Outer Shell too
         assert!(m.undo());
-        let shell = m.outer_shell(&[ids[0], ids[1]]).unwrap();
+        let shell = m.solid_tool_all(&[ids[0], ids[1]], SolidTool::OuterShell).unwrap();
         check(&m, shell);
     }
 
