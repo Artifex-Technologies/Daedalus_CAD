@@ -6,7 +6,8 @@
 //! - a new model asks where, STEP chosen to start with (`.ddls` keeps everything);
 //! - a model opened from a format Daedalus does not write (SketchUp's `.skp`, a `.dskp`) asks too, starting beside it with its
 //!   name and `.step`: the file it came from is never written over. Once saved, Save goes to the file chosen;
-//! - so does a file Daedalus read only in part (a STEP file with curved faces), so what it did not read stays in that file.
+//! - so does a file Daedalus read only in part (a STEP file with curved faces, a DAE file with skins, animation or textures),
+//!   so what it did not read stays in that file.
 //!
 //! After a save to a format that cannot hold everything, the person is told what was left out ([`left_out`], and the lists
 //! [`crate::step::write`] and [`crate::dxf::write_scene`] make as they write).
@@ -268,7 +269,7 @@ mod tests {
     fn layers_and_scenes_are_left_out_of_every_format_but_ddls_and_dxf_keeps_the_layers() {
         use daedalus_core::scene::{Layer, Page, PageCamera};
         let mut s = Scene::from_mesh(square());
-        s.layers.push(Layer { name: "A".into(), visible: true });
+        s.layers.push(Layer::new("A", true, 1));
         s.root.mesh.set_layer(0, 1);
         s.pages.push(Page {
             name: "P".into(),
@@ -282,6 +283,38 @@ mod tests {
         assert!(obj.iter().any(|l| l.starts_with("layers (2 layers")) && obj.contains(&"1 scene".to_string()), "{obj:?}");
         let dxf = left_out(Format::Dxf, &s);
         assert!(!dxf.iter().any(|l| l.starts_with("layers")) && dxf.contains(&"1 scene".to_string()), "{dxf:?}");
+        // DAE-46: STEP says so too
+        let step = left_out(Format::Step, &s);
+        assert!(step.iter().any(|l| l.starts_with("layers (2 layers")) && step.contains(&"1 scene".to_string()), "{step:?}");
+        assert!(left_out(Format::Step, &Scene::from_mesh(square())).is_empty(), "no layers, no scenes: nothing said");
+    }
+
+    /// DAE-46: a STEP file holds no layers of the model: on saving, what is on a layer that is off is left out (as what
+    /// Hide hides is), and the message says only that the layers are written together.
+    #[test]
+    fn a_step_file_leaves_out_what_is_on_a_layer_that_is_off() {
+        use daedalus_core::scene::Layer;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("daedalus-step-layers-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // two squares apart, the second on layer A
+        let mut m = square();
+        for p in [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 1.0, 0.0], [2.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![4, 5, 6, 7]);
+        let mut s = Scene::from_mesh(m);
+        s.layers.push(Layer::new("A", true, 1));
+        s.root.mesh.set_layer(1, 1);
+        let p = dir.join("m.step");
+        for (on, faces) in [(true, 2), (false, 1)] {
+            s.layers[1].visible = on;
+            s.sync_layers();
+            let said = crate::save_scene_with(&s, &p, &crate::SaveOptions::default()).unwrap();
+            assert_eq!(said, ["layers (2 layers, everything is written together)"], "A on: {on}");
+            assert_eq!(crate::open_scene(&p).unwrap().root.mesh.faces.len(), faces, "A on: {on}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

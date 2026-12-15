@@ -1,6 +1,7 @@
 //! The Layers and Scenes panels (in the tray on the right), as SketchUp's Tags and Scenes: layers to switch on and off, one to
-//! draw on, and the selection to move onto one; saved scenes (camera, the layers that are on, the style) to go back to.
-//! A name typed here goes to the app through `UiView::text_out`, as `UiAction` carries no text.
+//! draw on, the selection to move onto one, and each one's colour (View > Colour by Layer); saved scenes (camera, the
+//! layers that are on, the style) to go back to, also as tabs along the top of the view. A name typed here goes to the app
+//! through `UiView::text_out`, as `UiAction` carries no text.
 
 use crate::ui::{panel_head, UiAction, UiView};
 use egui::RichText;
@@ -43,13 +44,21 @@ fn name_buttons(
 pub fn layers(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     ui.add_space(6.0);
     panel_head(ui, "Layers", UiAction::Layers, actions);
+    let mut by_layer = v.color_by_layer;
+    if ui.checkbox(&mut by_layer, "Colour by Layer").on_hover_text("Draw each face in its layer's colour").clicked() {
+        actions.push(UiAction::ColorByLayer);
+    }
     let row = picked(ui, "layer-row").filter(|&r| r < v.layers.len());
     egui::ScrollArea::vertical().id_salt("layers").max_height(220.0).show(ui, |ui| {
-        for (i, (name, visible)) in v.layers.iter().enumerate() {
+        for (i, (name, visible, color)) in v.layers.iter().enumerate() {
             ui.horizontal(|ui| {
                 let mut on = *visible;
                 if ui.checkbox(&mut on, "").on_hover_text("Visible").clicked() {
                     actions.push(UiAction::LayerVisible(i, on));
+                }
+                let mut rgb = *color;
+                if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).on_hover_text("Its colour with Colour by Layer").changed() {
+                    actions.push(UiAction::LayerColor(i, rgb));
                 }
                 let current = i == v.current_layer;
                 if ui.selectable_label(current, if current { "●" } else { "○" }).on_hover_text("New geometry goes on this layer").clicked()
@@ -81,6 +90,52 @@ pub fn layers(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
             actions.push(UiAction::LayerAssign(row.unwrap_or(0)));
         }
     });
+}
+
+/// The scene tabs along the top of the view, as SketchUp shows them: one a scene, the one last gone to marked. A click goes
+/// to it; its right-click menu updates it to the view now, or deletes it. None when there are no scenes.
+pub fn scene_tabs(ctx: &egui::Context, scenes: &[String], now: Option<usize>, actions: &mut Vec<UiAction>) {
+    if scenes.is_empty() {
+        return;
+    }
+    egui::TopBottomPanel::top("scene-tabs").show(ctx, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in scenes.iter().enumerate() {
+                let r = tab(ui, i, name, now == Some(i));
+                if r.clicked() {
+                    actions.push(UiAction::SceneGo(i));
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Update").on_hover_text("Save the view, the layers that are on and the style over it").clicked() {
+                        actions.push(UiAction::SceneUpdate(i));
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete").clicked() {
+                        actions.push(UiAction::SceneDelete(i));
+                        ui.close_menu();
+                    }
+                });
+            }
+        });
+    });
+}
+
+/// Scene tab `i`'s widget id.
+fn tab_id(i: usize) -> egui::Id {
+    egui::Id::new(("scene-tab", i))
+}
+
+/// One scene tab: its name on a button-like plate, filled in the selection colour when it is the scene last gone to.
+fn tab(ui: &mut egui::Ui, i: usize, name: &str, now: bool) -> egui::Response {
+    let text = if now { RichText::new(name).strong() } else { RichText::new(name) };
+    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+    let pad = ui.spacing().button_padding;
+    let (rect, _) = ui.allocate_exact_size(galley.size() + 2.0 * pad, egui::Sense::hover());
+    let r = ui.interact(rect, tab_id(i), egui::Sense::click());
+    let look = ui.style().interact_selectable(&r, now);
+    ui.painter().rect(rect, look.corner_radius, look.weak_bg_fill, look.bg_stroke, egui::StrokeKind::Inside);
+    ui.painter().galley(rect.min + pad, galley, look.text_color());
+    r
 }
 
 pub fn scenes(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
@@ -138,5 +193,34 @@ mod tests {
         });
         assert_eq!(*out.borrow(), "Walls");
         assert_eq!(actions.len(), 1);
+    }
+
+    /// DAE-46: the scenes show as tabs side by side over the view; a click on one goes to that scene. No scenes, no tabs.
+    #[test]
+    fn a_click_on_a_scene_tab_goes_to_that_scene() {
+        let scenes = ["Front", "Plan", "Back"].map(String::from);
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>, scenes: &[String]| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let _ = ctx.run(input, |ctx| scene_tabs(ctx, scenes, Some(0), &mut actions));
+            actions
+        };
+        assert!(frame(Vec::new(), &scenes).is_empty());
+        let [first, second, third] = [0, 1, 2].map(|i| ctx.read_response(tab_id(i)).expect("drawn").rect);
+        assert!(first.right() <= second.left() && second.right() <= third.left() && first.top() == second.top(), "in a row");
+        let at = second.center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        assert!(frame(vec![egui::Event::PointerMoved(at)], &scenes).is_empty());
+        assert!(frame(vec![button(true)], &scenes).is_empty());
+        assert_eq!(frame(vec![button(false)], &scenes), [UiAction::SceneGo(1)]);
+        frame(Vec::new(), &[]);
+        frame(Vec::new(), &[]);
+        assert!(ctx.read_response(tab_id(0)).is_none());
     }
 }

@@ -18,8 +18,10 @@
 //!                                   them gets new ones on opening)
 //! hf 2                              face 2 is hidden (version 8)
 //! he 0 1                            the edge or loose line between vertices 0 and 1 is hidden (version 8)
-//! layer "Walls" [off]               the top of the file: a layer after Layer0, and "off" when it is switched off (version 11);
-//!                                   the layers are numbered from 1 in the order they appear; "layer0 off" switches Layer0 off
+//! layer "Walls" [off] [R G B]       the top of the file: a layer after Layer0, and "off" when it is switched off (version 11);
+//!                                   the layers are numbered from 1 in the order they appear; "layer0 off" switches Layer0 off;
+//!                                   red, green, blue: its colour with Colour by Layer, written when it is not the one a layer
+//!                                   made in its place gets (version 13; "layer0 200 80 40" for Layer0's)
 //! lf 2 1                            face 2 is on layer 1 (version 11; faces not listed are on Layer0)
 //! le 0 1 1                          the edge or loose line between vertices 0 and 1 is on layer 1 (version 11)
 //!                                   an instance may end with "layer 1" after its "hidden" (version 11)
@@ -51,15 +53,16 @@
 
 use crate::{IoError, MeshExporter, MeshImporter};
 use daedalus_core::scene::{
-    Axes, Context, Definition, Dimension, Guide, Instance, Label, Layer, Page, PageCamera, Scene, ScreenText, Section, Texture, Xform,
+    layer_color, Axes, Context, Definition, Dimension, Guide, Instance, Label, Layer, Page, PageCamera, Scene, ScreenText, Section,
+    Texture, Xform,
 };
 use daedalus_core::units::Units;
 use daedalus_core::{Mesh, Paint};
 
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
 /// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`); 11 layers and saved
-/// scenes (`layer`, `lf`, `le`, `page`); 12 the faces' identities (`fid`).
-pub const VERSION: u32 = 12;
+/// scenes (`layer`, `lf`, `le`, `page`); 12 the faces' identities (`fid`); 13 the layers' colours.
+pub const VERSION: u32 = 13;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -136,6 +139,24 @@ fn indices(parts: &[String], what: &str, line: usize) -> Result<Vec<u32>, IoErro
 
 fn p3(c: &[f64]) -> [f64; 3] {
     [c[0], c[1], c[2]]
+}
+
+/// What a `layer` or `layer0` line says after the name: whether the layer is shown ("off" when not), and its colour (red,
+/// green, blue since version 13; the colour layer number `i` is given when the line has none).
+fn layer_words(rest: &[String], version: u32, i: usize, line: usize, what: &str) -> Result<(bool, [u8; 3]), IoError> {
+    let (visible, rgb) = match rest.split_first() {
+        Some((w, more)) if w == "off" => (false, more),
+        _ => (true, rest),
+    };
+    let color = match rgb {
+        [] => layer_color(i),
+        [_, _, _] if version >= 13 => match indices(rgb, what, line)?[..] {
+            [r, g, b] if r.max(g).max(b) <= 255 => [r as u8, g as u8, b as u8],
+            _ => return Err(IoError::Parse(format!("line {line}: a colour is over 255"))),
+        },
+        _ => return Err(IoError::Parse(format!("line {line}: {what}"))),
+    };
+    Ok((visible, color))
 }
 
 /// Reads a whole `.daedalus` file: geometry, groups and components, notes.
@@ -258,19 +279,18 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 mesh.set_edge_hidden(a, b, true);
             }
             "layer" if version >= 11 && block.is_none() => {
-                let name = rest.first().cloned().ok_or_else(|| IoError::Parse(format!("line {n}: a layer needs a name")))?;
-                let visible = match rest.get(1).map(String::as_str) {
-                    None => true,
-                    Some("off") if rest.len() == 2 => false,
-                    _ => return Err(IoError::Parse(format!("line {n}: a layer is a name, and \"off\" when it is switched off"))),
-                };
-                scene.layers.push(Layer { name, visible });
+                let (name, more) = rest.split_first().ok_or_else(|| IoError::Parse(format!("line {n}: a layer needs a name")))?;
+                let what = "a layer is a name, \"off\" when it is switched off, and its colour";
+                let (visible, color) = layer_words(more, version, scene.layers.len(), n, what)?;
+                scene.layers.push(Layer { name: name.clone(), visible, color });
             }
             "layer0" if version >= 11 && block.is_none() => {
-                if rest != ["off"] {
-                    return Err(IoError::Parse(format!("line {n}: layer0 can only be \"off\"")));
+                if rest.is_empty() {
+                    return Err(IoError::Parse(format!("line {n}: layer0 is \"off\", its colour, or both")));
                 }
-                scene.layers[0].visible = false;
+                let (visible, color) = layer_words(rest, version, 0, n, "layer0 is \"off\", its colour, or both")?;
+                scene.layers[0].visible = visible;
+                scene.layers[0].color = color;
             }
             "lf" if version >= 11 => {
                 let idx = indices(rest, "a face's layer is a face number and a layer number", n)?;
@@ -609,7 +629,10 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
         .any(|c| c.mesh.has_hide_flags() || c.instances.iter().any(|i| i.hidden));
     let identities =
         std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| c.mesh.face_ids.iter().any(|&id| id != 0));
-    let version = if identities {
+    let colors = scene.layers.iter().enumerate().any(|(i, l)| l.color != layer_color(i));
+    let version = if colors {
+        13
+    } else if identities {
         12
     } else if scene.has_layers() || !scene.pages.is_empty() {
         11
@@ -640,11 +663,21 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     if units != Units::Metres {
         s.push_str(&format!("units {}\n", units.key()));
     }
-    if !scene.layers.first().is_none_or(|l| l.visible) {
-        s.push_str("layer0 off\n");
+    // "off" when a layer is, and its colour when it is not the one it would be given
+    let said = |i: usize, l: &Layer| {
+        let off = if l.visible { "" } else { " off" };
+        let [r, g, b] = l.color;
+        if l.color == layer_color(i) {
+            off.to_string()
+        } else {
+            format!("{off} {r} {g} {b}")
+        }
+    };
+    if let Some(l) = scene.layers.first().filter(|l| !said(0, l).is_empty()) {
+        s.push_str(&format!("layer0{}\n", said(0, l)));
     }
-    for l in scene.layers.iter().skip(1) {
-        s.push_str(&format!("layer {}{}\n", quote(&l.name), if l.visible { "" } else { " off" }));
+    for (i, l) in scene.layers.iter().enumerate().skip(1) {
+        s.push_str(&format!("layer {}{}\n", quote(&l.name), said(i, l)));
     }
     write_mesh(&mut s, &scene.root.mesh, scene.layers.len(), scene.textures.len());
     write_instances(&mut s, &scene.root.instances, scene.layers.len());
@@ -909,7 +942,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 13\n").contains("newer Daedalus"), "{}", e("daedalus 13\n"));
+        assert!(e("daedalus 14\n").contains("newer Daedalus"), "{}", e("daedalus 14\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -985,8 +1018,8 @@ mod tests {
     #[test]
     fn layers_and_scenes_are_saved_as_version_11_and_read_back() {
         let mut s = Scene::from_mesh(cube());
-        s.layers.push(Layer { name: "Walls \"outer\"".into(), visible: true });
-        s.layers.push(Layer { name: "Roof".into(), visible: false });
+        s.layers.push(Layer::new("Walls \"outer\"", true, 1));
+        s.layers.push(Layer::new("Roof", false, 2));
         s.root.mesh.set_layer(1, 1);
         s.root.mesh.set_layer(4, 2);
         s.root.mesh.set_edge_layer(0, 1, 2);
@@ -1042,6 +1075,33 @@ mod tests {
             write_scene(&h)
         };
         assert!(String::from_utf8(hidden_only).unwrap().starts_with("daedalus 8\n"), "no layers: still version 8");
+    }
+
+    /// DAE-46: a layer whose colour is not the one it was given is saved with it as version 13, Layer0's too; a file from
+    /// before gives each layer the colour a layer made in its place gets, and an older file cannot have colours.
+    #[test]
+    fn layer_colours_are_saved_as_version_13_and_older_files_get_the_given_ones() {
+        let mut s = Scene::from_mesh(cube());
+        s.layers.push(Layer::new("Walls", false, 1));
+        s.layers.push(Layer::new("Roof", true, 2));
+        s.root.mesh.set_layer(1, 1);
+        s.sync_layers();
+        let old = String::from_utf8(write_scene(&s)).unwrap();
+        assert!(old.starts_with("daedalus 11\n") && old.contains("\nlayer \"Walls\" off\nlayer \"Roof\"\n"), "{old}");
+        assert_eq!(read_scene(old.as_bytes()).unwrap().layers.iter().map(|l| l.color).collect::<Vec<_>>(), [0, 1, 2].map(layer_color));
+        s.layers[2].color = [10, 20, 30];
+        s.layers[0].color = [200, 80, 40];
+        let text = String::from_utf8(write_scene(&s)).unwrap();
+        assert!(text.starts_with("daedalus 13\n"), "{text}");
+        assert!(text.contains("\nlayer0 200 80 40\nlayer \"Walls\" off\nlayer \"Roof\" 10 20 30\n"), "{text}");
+        assert_eq!(read_scene(text.as_bytes()).unwrap(), s);
+        s.layers[1].color = [1, 2, 3];
+        assert!(String::from_utf8(write_scene(&s)).unwrap().contains("\nlayer \"Walls\" off 1 2 3\n"));
+        assert_eq!(read_scene(&write_scene(&s)).unwrap(), s);
+        // a colour in a file before version 13 is not read as one, nor is one over 255
+        assert!(read_scene(old.replace("layer \"Roof\"", "layer \"Roof\" 1 2 3").as_bytes()).is_err());
+        assert!(read_scene(text.replace("10 20 30", "10 20 300").as_bytes()).is_err());
+        assert!(read_scene(text.replace("layer0 200 80 40", "layer0").as_bytes()).is_err());
     }
 
     #[test]
@@ -1154,6 +1214,22 @@ mod tests {
     }
 
     #[test]
+    fn text_of_several_lines_is_one_line_of_the_file_and_comes_back_whole() {
+        // what the Text tool's box makes: lines, an empty one between, a line ending in a backslash, quotes, a # and a tab
+        let words = "First line\n\n  indented \\\n\"quoted\" # not a comment\tand a tab";
+        let mut s = Scene::from_mesh(cube());
+        s.notes.labels.push(Label { point: [0.0; 3], at: [1.0, 1.0, 1.0], text: words.into() });
+        s.notes.screen_texts.push(ScreenText { x: 0.5, y: 0.5, text: words.into() });
+        let bytes = write_scene(&s);
+        let file = String::from_utf8(bytes.clone()).unwrap();
+        let notes: Vec<&str> = file.lines().filter(|l| l.starts_with("text ") || l.starts_with("screentext ")).collect();
+        assert_eq!(notes.len(), 2, "{file}");
+        assert!(notes.iter().all(|l| l.contains("\"First line\\n\\n  indented \\\\\\n\\\"quoted") && l.ends_with("tab\"")), "{file}");
+        assert!(!file.lines().any(|l| l.trim_start().starts_with("indented")), "no line of the words is a line of the file");
+        assert_eq!(read_scene(&bytes).unwrap(), s, "the lines come back as typed");
+    }
+
+    #[test]
     fn only_a_ddls_file_keeps_what_is_hidden() {
         let dir = std::env::temp_dir().join(format!("daedalus-hide-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1173,7 +1249,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("daedalus-layer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Scene::from_mesh(cube());
-        s.layers.push(Layer { name: "Lid".into(), visible: false });
+        s.layers.push(Layer::new("Lid", false, 1));
         s.root.mesh.set_layer(0, 1);
         s.sync_layers();
         crate::save_scene(&s, &dir.join("m.obj")).unwrap();
@@ -1190,7 +1266,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("daedalus-dxf-layer-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Scene::from_mesh(cube());
-        s.layers.push(Layer { name: "Roof".into(), visible: true });
+        s.layers.push(Layer::new("Roof", true, 1));
         s.root.mesh.set_layer(0, 1);
         s.root.mesh.set_layer(1, 1);
         crate::save_scene(&s, &dir.join("m.dxf")).unwrap();

@@ -289,11 +289,14 @@ pub fn drape(m: &Mesh, path: &[P]) -> Vec<Vec<V>> {
 }
 
 /// Add Detail: each of `faces` split into triangles round a new corner at its middle (its edges stay, so neighbours are
-/// untouched). The new edges are soft.
+/// untouched). The new edges are soft; the triangles keep the face's paint and layer, and the new edges its layer.
 pub fn add_detail(m: &mut Mesh, faces: &[usize]) {
     let mut faces: Vec<usize> = faces.iter().copied().filter(|&f| f < m.faces.len() && m.holes_of(f).is_empty()).collect();
     faces.sort_unstable_by(|a, b| b.cmp(a));
     faces.dedup();
+    let old: std::collections::HashSet<(u32, u32)> = m.all_edges().into_iter().collect();
+    // each face goes and its triangles come last, so the triangles made are the last `made` faces
+    let mut made = 0;
     for f in faces {
         let ring = m.faces[f].clone();
         let n = ring.len() as f64;
@@ -301,16 +304,19 @@ pub fn add_detail(m: &mut Mesh, faces: &[usize]) {
             let p = m.positions[v as usize];
             [s[0] + p[0] / n, s[1] + p[1] / n, s[2] + p[2] / n]
         });
-        let paint = m.color_of(f);
+        let (paint, layer) = (m.color_of(f), m.layer_of(f));
         let mid = m.add_vertex(c);
         m.remove_face(f);
         for i in 0..ring.len() {
             m.faces.push(vec![ring[i], ring[(i + 1) % ring.len()], mid]);
             let k = m.faces.len() - 1;
             m.set_color(k, paint);
+            m.set_layer(k, layer);
             m.seams.push([ring[i].min(mid), ring[i].max(mid)]);
         }
+        made += ring.len();
     }
+    m.layer_new_edges(m.faces.len() - made, &old);
 }
 
 /// Flip Edge: the edge `a`-`b` between two triangles swapped for the other diagonal of the four corners round it. None
@@ -410,5 +416,20 @@ mod tests {
         flip_edge(&mut g, 1, 5).expect("flipped");
         assert!(g.edges().contains(&(2, 4)), "the other diagonal");
         HalfEdgeMesh::from_mesh(&g).expect("still a good surface");
+    }
+
+    /// DAE-46: the triangles Add Detail makes of a face stay on its layer (and its new edges with them); the others keep theirs.
+    #[test]
+    fn add_detail_keeps_each_face_on_its_layer() {
+        let mut m = grid([0.0; 3], 2.0, 1.0, 1.0).unwrap();
+        m.set_layer(0, 3);
+        m.set_layer(1, 2);
+        add_detail(&mut m, &[0, 3]);
+        let on = |l: u16| (0..m.faces.len()).filter(|&f| m.layer_of(f) == l).count();
+        assert_eq!((on(3), on(2), on(0)), (3, 1, 4), "face 0's three triangles, face 1 as it was, face 3's three on Layer0");
+        // face 0's triangles are the last ones made, each ending at the new middle corner
+        let last = m.faces.len() - 1;
+        let (corner, mid) = (m.faces[last][0], m.faces[last][2]);
+        assert_eq!((m.layer_of(last), m.edge_layer(corner, mid)), (3, 3), "a new edge in face 0 is on its layer");
     }
 }

@@ -8,8 +8,11 @@
 
 use crate::icons::{self, Icon, Planned};
 use crate::render::{FaceStyle, Style};
-use crate::tools::{Snap, Tool, AXIS_COLORS};
+use crate::tools::{Snap, Tool, AXIS_COLORS, LABEL_FONT, SCREEN_TEXT_FONT};
 use egui::{Align, Color32, Layout, Pos2, RichText, Stroke};
+
+/// Hide's shortcut (SketchUp gives Hide none; H alone is Pan).
+pub const HIDE_SHORTCUT: &str = "Shift+H";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiAction {
@@ -67,8 +70,9 @@ pub enum UiAction {
     Outliner,
     OutlinerPick(usize),
     /// Window > Layers and Window > Scenes: their panels, open or shut. The layer panel: add one, rename or delete one (what
-    /// is on it goes to Layer0), switch one on or off, make one current, move the selection onto one. The name typed is in
-    /// `UiView::text_out`. The scene panel: save one, go to one, update one, rename or delete one.
+    /// is on it goes to Layer0), switch one on or off, make one current, move the selection onto one, give one a colour.
+    /// The name typed is in `UiView::text_out`. The scene panel (and the scene tabs over the view): save one, go to one,
+    /// update one, rename or delete one.
     Layers,
     LayerAdd,
     LayerRename(usize),
@@ -76,6 +80,9 @@ pub enum UiAction {
     LayerVisible(usize, bool),
     LayerCurrent(usize),
     LayerAssign(usize),
+    LayerColor(usize, [u8; 3]),
+    /// View > Colour by Layer (and the Layers panel's switch): faces drawn in their layer's colour, on or off.
+    ColorByLayer,
     Scenes,
     SceneAdd,
     SceneGo(usize),
@@ -345,11 +352,13 @@ pub struct UiView<'a> {
     /// The Outliner is open, and its rows: depth, name, component, selected, open for editing.
     pub outliner_open: bool,
     pub outline: Vec<(usize, String, bool, bool, bool)>,
-    /// The Layers panel: open, each layer's name and whether it is on, and the current one. The Scenes panel: open, their
-    /// names, and the one last gone to. `text_out` takes what is typed in their name boxes.
+    /// The Layers panel: open, each layer's name, whether it is on and its colour, the current one, and whether faces are
+    /// drawn in their layer's colour. The Scenes panel: open, their names, and the one last gone to. `text_out` takes what
+    /// is typed in their name boxes.
     pub layers_open: bool,
-    pub layers: Vec<(String, bool)>,
+    pub layers: Vec<(String, bool, [u8; 3])>,
     pub current_layer: usize,
+    pub color_by_layer: bool,
     pub scenes_open: bool,
     pub scenes: Vec<String>,
     pub scene_now: Option<usize>,
@@ -405,7 +414,7 @@ pub fn context_menu(ctx: &egui::Context, at: Pos2, v: &UiView, fresh: bool) -> (
                     item(ui, v.editable, "Make Sheet Metal Part…", "", UiAction::SheetMetal);
                 }
                 item(ui, v.editable && v.has_selection, "Erase", "Delete", UiAction::Erase);
-                item(ui, v.editable && v.has_selection, "Hide", "", UiAction::Hide);
+                item(ui, v.editable && v.has_selection, "Hide", HIDE_SHORTCUT, UiAction::Hide);
                 if v.selection_hidden {
                     item(ui, v.editable, "Unhide", "", UiAction::UnhideSelected);
                 }
@@ -844,7 +853,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.add_enabled(v.editable && v.has_selection, egui::Button::new("Hide")).clicked() {
+                if ui.add_enabled(v.editable && v.has_selection, egui::Button::new("Hide").shortcut_text(HIDE_SHORTCUT)).clicked() {
                     actions.push(UiAction::Hide);
                     ui.close_menu();
                 }
@@ -1002,6 +1011,11 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     actions.push(UiAction::BackEdges);
                     ui.close_menu();
                 }
+                let mut by_layer = v.color_by_layer;
+                if ui.checkbox(&mut by_layer, "Colour by Layer").clicked() {
+                    actions.push(UiAction::ColorByLayer);
+                    ui.close_menu();
+                }
                 if v.sections.len() > 1 {
                     ui.menu_button("Section Planes", |ui| {
                         if ui.radio(!v.sections.contains(&true), "None cuts").clicked() {
@@ -1059,7 +1073,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
             ui.menu_button("Tools", |ui| {
                 tool_items(ui, v, &[Tool::Select, Tool::Eraser], &mut actions);
                 ui.separator();
-                tool_items(ui, v, &[Tool::Move, Tool::Rotate, Tool::Scale, Tool::PushPull, Tool::Offset, Tool::FollowMe, Tool::Chamfer, Tool::Fillet, Tool::Trim, Tool::Extend], &mut actions);
+                tool_items(ui, v, &[Tool::Move, Tool::Rotate, Tool::Scale, Tool::Mirror, Tool::PushPull, Tool::Offset, Tool::FollowMe, Tool::Chamfer, Tool::Fillet, Tool::Trim, Tool::Extend], &mut actions);
                 ui.separator();
                 tool_items(ui, v, &[Tool::TapeMeasure, Tool::Protractor, Tool::Dimensions, Tool::Text, Tool::Axes, Tool::Text3D], &mut actions);
                 ui.menu_button("Sandbox", |ui| {
@@ -1254,7 +1268,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
     if !v.texts.is_empty() {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("text-labels")));
         for (pos, text) in &v.texts {
-            let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), Color32::from_gray(25));
+            let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(LABEL_FONT), Color32::from_gray(25));
             let r = egui::Rect::from_center_size(*pos, galley.size() + egui::vec2(10.0, 6.0));
             painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
             painter.rect_stroke(r, 2.0, Stroke::new(1.0_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
@@ -1266,7 +1280,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
     if !v.screen_texts.is_empty() {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("screen-texts")));
         for (pos, text) in &v.screen_texts {
-            let font = egui::FontId::proportional(18.0);
+            let font = egui::FontId::proportional(SCREEN_TEXT_FONT);
             let shadow = painter.layout_no_wrap(text.clone(), font.clone(), Color32::from_rgba_unmultiplied(255, 255, 255, 200));
             let galley = painter.layout_no_wrap(text.clone(), font, Color32::from_gray(25));
             let at = *pos - galley.size() / 2.0;
@@ -1312,6 +1326,8 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
     {
         tray(ctx, v, &mut actions);
     }
+    // the scene tabs along the top of the view, as SketchUp has them (after the tray, so they span the view alone)
+    crate::layersui::scene_tabs(ctx, &v.scenes, v.scene_now, &mut actions);
     actions
 }
 
@@ -1433,6 +1449,8 @@ fn toolbar_groups() -> [Vec<Slot>; 4] {
             t(Tool::FollowMe),
             t(Tool::Scale),
             t(Tool::Offset),
+            t(Tool::Mirror),
+            Act(Icon::Hide, UiAction::Hide),
             t(Tool::Chamfer),
             t(Tool::Fillet),
             t(Tool::Trim),
@@ -1513,7 +1531,7 @@ fn toolbar_slot(ui: &mut egui::Ui, v: &UiView, slot: Slot, actions: &mut Vec<UiA
             };
             let enabled = match action {
                 UiAction::Previous => v.can_go_back,
-                UiAction::MakeComponent => v.editable && v.has_selection,
+                UiAction::MakeComponent | UiAction::Hide => v.editable && v.has_selection,
                 _ => true,
             };
             if icon_button(ui, icon, selected, enabled) {
@@ -1535,6 +1553,27 @@ fn tool_items(ui: &mut egui::Ui, v: &UiView, tools: &[Tool], actions: &mut Vec<U
         if ui.add_enabled(v.editable || !tool.edits(), button).clicked() {
             actions.push(UiAction::Tool(tool));
             ui.close_menu();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_and_hide_have_a_toolbar_icon() {
+        let slots: Vec<Slot> = toolbar_groups().into_iter().flatten().collect();
+        for t in Tool::ALL {
+            assert!(slots.iter().any(|s| matches!(s, Slot::Tool(x) if *x == t)), "{} has no place in the toolbar", t.label());
+        }
+        assert!(slots.iter().any(|s| matches!(s, Slot::Act(Icon::Hide, UiAction::Hide))));
+        assert_eq!(icons::name(Icon::Hide), "Hide (Shift+H)");
+        assert_eq!(icons::name(Icon::Tool(Tool::Mirror)), "Mirror");
+        // each draws something
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(32.0, 32.0));
+        for icon in [Icon::Hide, Icon::Tool(Tool::Mirror)] {
+            assert!(icons::shapes(rect, icon, false, Color32::BLACK).len() >= 3, "{}", icons::name(icon));
         }
     }
 }
