@@ -104,6 +104,11 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   faces' and edges' Hide flags and layers into what they make (the Stress Test reads `Model::parts`, what is shown). View >
   Hidden Geometry draws what is hidden outside the open context faded from `Scene::hidden_geometry` (`Mesh::hidden_only`);
   what is hidden inside a group picks as that group.
+- The Stress Test study in a `.ddls` (its `stress` lines) is the viewer's own text with its own version
+  (`daedalus-viewer/src/stressui/save.rs`): a change there leaves the `.ddls` version alone, and an older Daedalus opens the
+  model without a study it cannot read. Version 2 finds a part inside groups by its path of instance numbers and writes a
+  result's surface as shared corners, squares and each case's values at the corners (four significant digits); a study
+  version 1 holds (a part in the top level, no result) is still written as version 1.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
   AP214 reader and writer (writes flat faces).
 
