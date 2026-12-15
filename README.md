@@ -37,7 +37,7 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 | Rectangle | R | two corners, or type `width,height` after the first |
 | Circle | C | centre, then radius (click or type); type `24s` to set segments |
 | Polygon | | centre, then radius; type `6s` to set sides |
-| Push/Pull | P | click a face, move, click; or type a distance. Typing again right after re-does it. A face pushed onto another joins the solids there (a wall flush with an edge becomes one face with the wall below it; walls landing on each other lose the part they share); where it cannot go, the status bar says why while you drag |
+| Push/Pull | P | click a face, move, click; or type a distance. Typing again right after re-does it. A face pushed onto another joins the solids there (a wall flush with an edge becomes one face with the wall below it; walls landing on each other lose the part they share); a wall pushed past the edge of what it stands on hangs over it, with a bottom face under the part past the edge; where it cannot go, the status bar says why while you drag |
 | Eraser | E | click an edge, line or group (faces go through the right-click menu: Erase) |
 | Orbit / Pan (Hand) / Zoom | O / H / Z | left-drag with the tool; Shift+Z zooms to extents |
 
