@@ -32,7 +32,7 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 
 | Tool | Key | Use |
 |---|---|---|
-| Select | Space | click a face, an edge or a line (Ctrl adds, Shift toggles); drag a box: left to right takes what is wholly inside, right to left what it touches (Ctrl+Shift takes out); drag screen text to move it; Delete erases it |
+| Select | Space | click a face, an edge or a line (Ctrl adds, Shift toggles); drag a box: left to right takes what is wholly inside, right to left what it touches (Ctrl+Shift takes out); drag text to move it (text with a leader keeps its point); Delete erases it |
 | Line | L | click corners; click the start point to close the loop into a face |
 | Rectangle | R | two corners, or type `width,height` after the first |
 | Circle | C | centre, then radius (click or type); type `24s` to set segments |
@@ -92,9 +92,12 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type; Enter starts a new line, and a click away (or Ctrl+Enter)
-  finishes. Clicked in empty space it makes screen text, fixed to the view: drag it with Select or Move to move it, or click
-  it with Move and click where it goes (one undo step; Esc puts it back). 3D Text: type the words, height and depth, then
-  click a face or the ground. Axes: pick a new origin, red and green direction; Tools > Reset Axes.
+  finishes. Clicked in empty space it makes screen text, fixed to the view. Drag either kind with Select or Move to move it,
+  or click it with Move and click where it goes (one undo step; Esc puts it back); text with a leader moves its words and
+  keeps its point, and its words stay by the mouse when the view is turned or zoomed meanwhile. With nothing selected, Move
+  lights the text under the mouse, not the face or group behind it; with a selection, Move moves the selection from
+  wherever it is clicked, text or not. 3D Text: type the words, height and depth, then click a face or the ground. Axes:
+  pick a new origin, red and green direction; Tools > Reset Axes.
 
 ## Solid inspector
 Checks whether a model is a valid solid (open borders, non-manifold edges, flipped or inverted
