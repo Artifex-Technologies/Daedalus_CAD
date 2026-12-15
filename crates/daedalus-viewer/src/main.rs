@@ -74,6 +74,8 @@ struct State {
     info_open: bool,
     /// View > Hidden Geometry: hidden faces, edges, groups and components are drawn faded, and can be picked (to unhide them).
     show_hidden: bool,
+    /// View > Colour by Layer: each face drawn in its layer's colour (one on Layer0 in a group, in the group's layer's).
+    color_by_layer: bool,
     /// Edit > Mirror > "across a face": the next click on a face picks the plane (whether to leave a copy).
     mirror_pick: Option<bool>,
     /// The Dynamic Components panels are open; what they hand back (a whole new attribute list).
@@ -275,6 +277,7 @@ impl State {
             context_fresh: false,
             info_open: false,
             show_hidden: false,
+            color_by_layer: false,
             mirror_pick: None,
             attributes_open: false,
             options_open: false,
@@ -850,6 +853,11 @@ impl State {
             (self.open_split.tris().to_vec(), self.open_split.edges().to_vec())
         };
         self.owners.clear();
+        // the layer each face shows with Colour by Layer: its own, or for one on Layer0 that of the group round it (none for
+        // one that keeps its own colours)
+        let around = if self.readonly.is_some() { 0 } else { self.model.open_layer() };
+        let mut shown: Vec<Option<u16>> =
+            (0..self.display.faces.len()).map(|f| Some(Some(self.display.layer_of(f)).filter(|&l| l != 0).unwrap_or(around))).collect();
         self.hidden_owners.clear();
         let mut highlight = if preview.is_some() { Vec::new() } else { self.tools.highlight() };
         if self.readonly.is_none() {
@@ -872,6 +880,8 @@ impl State {
                     let base = self.display.positions.len() as u32;
                     tris.extend(st.iter().map(|ts| ts.iter().map(|tri| tri.map(|v| v + base)).collect::<Vec<_>>()));
                     edges.extend(sm.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
+                    // its colours are what it shows: Colour by Layer leaves them
+                    shown.extend(std::iter::repeat_n(None, sm.faces.len()));
                     self.display.append(sm);
                     self.owners.extend(std::iter::repeat_n(*i, sm.faces.len()));
                     continue;
@@ -879,7 +889,7 @@ impl State {
                 let mut place = |xf: Option<&daedalus_core::scene::Xform>, owners: &mut Vec<usize>, display: &mut Mesh, lit_now: bool| {
                     let from = display.faces.len();
                     for p in placed {
-                        pieces::append(display, tris, edges, p, xf);
+                        pieces::append(display, tris, edges, &mut shown, p, xf);
                         owners.extend(std::iter::repeat_n(*i, p.mesh.faces.len()));
                     }
                     if lit_now {
@@ -899,18 +909,20 @@ impl State {
             self.faded_from = self.display.faces.len();
             self.faded_vertex = self.display.positions.len() as u32;
             for p in &parts.outside {
-                pieces::append(&mut self.display, &mut self.tris, &mut self.edges, p, None);
+                pieces::append(&mut self.display, &mut self.tris, &mut self.edges, &mut shown, p, None);
             }
             // View > Hidden Geometry: what is hidden inside groups (closed ones too; moved with its group), then the hidden
             // groups and components, faded (the open context's own hidden faces are drawn with it above)
             self.hidden_from = self.display.faces.len();
             if self.show_hidden {
+                let before = self.display.faces.len();
                 let key = (self.doc, self.model.parts_revision());
                 if self.hidden_parts.as_ref().is_none_or(|h| h.0 != key) {
                     self.hidden_parts = Some((key, self.model.hidden_parts()));
                 }
                 let (_, hidden) = self.hidden_parts.as_ref().expect("worked out above");
                 self.hidden_owners = append_hidden(&mut self.display, &mut self.tris, &mut self.edges, hidden, moving.as_ref());
+                shown.extend((before..self.display.faces.len()).map(|f| Some(self.display.layer_of(f))));
             }
         } else {
             self.faded_from = self.display.faces.len();
@@ -933,6 +945,13 @@ impl State {
         // the ones before, so the lists add up in order: what `self.display.visible_edges()` gives, without sorting it all)
         self.sync_textures();
         let tiles: Vec<[f64; 2]> = self.model.textures().iter().map(|t| t.size).collect();
+        let by_layer: Vec<Option<[u8; 3]>> = if self.color_by_layer {
+            let layers = self.model.layers();
+            let color = |l: u16| layers.get(l as usize).map_or(daedalus_core::scene::layer_color(l as usize), |x| x.color);
+            shown.iter().map(|l| l.map(color)).collect()
+        } else {
+            Vec::new()
+        };
         self.gpu.set_scene(
             &self.display,
             &self.tris,
@@ -942,6 +961,7 @@ impl State {
             &self.flagged,
             (self.faded_from, self.faded_vertex),
             &tiles,
+            &by_layer,
         );
         self.shown_highlight = highlight;
         self.window.request_redraw();
@@ -1059,9 +1079,13 @@ impl State {
                 })
             }
         };
-        // the loose line nearest the mouse on screen, for the Eraser
+        // the loose line nearest the mouse on screen, for the Eraser (one not drawn, on a layer that is off or hidden, is not
+        // there to erase)
         let active_lines = if self.readonly.is_some() { 0 } else { self.model.mesh().lines.len() };
         let line = self.display.lines.iter().take(active_lines).enumerate().filter_map(|(i, &[a, b])| {
+            if !self.display.edge_shown(a, b, self.show_hidden) {
+                return None;
+            }
             let pa = self.camera.project(DVec3::from(self.display.positions[a as usize]), w, h)?;
             let pb = self.camera.project(DVec3::from(self.display.positions[b as usize]), w, h)?;
             let d = segment_distance(self.cursor, pa, pb);
@@ -1659,7 +1683,8 @@ impl State {
             .collect()
     }
 
-    /// An Outliner row picked: the groups it is in are opened and it is selected (an open one is gone back into).
+    /// An Outliner row picked: the groups it is in are opened and it is selected (an open one is gone back into). One on a
+    /// layer that is off, or inside one, is not picked: it is not shown.
     fn outliner_pick(&mut self, i: usize) {
         if self.readonly.is_some() {
             return;
@@ -1667,12 +1692,14 @@ impl State {
         let Some(path) = self.outline().get(i).map(|r| r.3.clone()) else { return };
         let open = self.model.open_path().to_vec();
         let is_open = path.len() <= open.len() && open[..path.len()] == path[..];
-        let (into, pick) = if is_open { (&path[..], None) } else { (&path[..path.len() - 1], path.last().copied()) };
+        let (into, mut pick) = if is_open { (&path[..], None) } else { (&path[..path.len() - 1], path.last().copied()) };
         if open != into {
             self.model.close_all();
             for &k in into {
                 if let Err(e) = self.model.open(k) {
                     self.message = Some(format!("Cannot open it: {e}."));
+                    // what it is in was not reached: its number means nothing here
+                    pick = None;
                     break;
                 }
             }
@@ -1681,8 +1708,12 @@ impl State {
         self.tools.instances.clear();
         self.tools.selected.clear();
         self.tools.edges.clear();
-        if let Some(k) = pick {
-            self.tools.instances.push(k);
+        match pick.and_then(|k| self.model.instances().get(k).map(|inst| (k, inst.layer))) {
+            Some((_, layer)) if self.model.layer_off(layer) => {
+                self.message = Some(format!("Cannot select it: {}.", daedalus_core::TopologyError::LayerOff));
+            }
+            Some((k, _)) => self.tools.instances.push(k),
+            None => {}
         }
         self.after_edit();
     }
@@ -2639,6 +2670,10 @@ impl State {
                 self.show_hidden = !self.show_hidden;
                 self.refresh();
             }
+            UiAction::ColorByLayer => {
+                self.color_by_layer = !self.color_by_layer;
+                self.refresh();
+            }
             UiAction::FromContours => {
                 if self.readonly.is_some() {
                     return;
@@ -2685,6 +2720,13 @@ impl State {
             | UiAction::LayerVisible(..)
             | UiAction::LayerCurrent(_)
             | UiAction::LayerAssign(_) => self.layer_action(action),
+            UiAction::LayerColor(i, rgb) => {
+                // only what is drawn changes: the selection stays
+                if self.readonly.is_none() {
+                    self.message = self.model.set_layer_color(i, rgb).err().map(|e| format!("Layers: {e}."));
+                    self.refresh();
+                }
+            }
             UiAction::SceneAdd | UiAction::SceneGo(_) | UiAction::SceneUpdate(_) | UiAction::SceneRename(_) | UiAction::SceneDelete(_) => {
                 self.scene_action(action)
             }
@@ -3164,8 +3206,9 @@ impl State {
             outliner_open: self.outliner_open,
             outline,
             layers_open: self.layers_open,
-            layers: self.model.layers().iter().map(|l| (l.name.clone(), l.visible)).collect(),
+            layers: self.model.layers().iter().map(|l| (l.name.clone(), l.visible, l.color)).collect(),
             current_layer: self.model.current_layer() as usize,
+            color_by_layer: self.color_by_layer,
             scenes_open: self.scenes_open,
             scenes: self.model.pages().iter().map(|p| p.name.clone()).collect(),
             scene_now: self.scene_now.filter(|&i| i < self.model.pages().len()),

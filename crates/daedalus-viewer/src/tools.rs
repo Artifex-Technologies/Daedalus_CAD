@@ -2368,7 +2368,7 @@ fn target_points(model: &Model, t: &Target) -> Vec<[f64; 3]> {
 /// Every face joined to `face` through shared vertices.
 fn connected_faces(mesh: &HalfEdgeMesh, face: usize) -> Vec<usize> {
     let n = mesh.face_count();
-    if face >= n {
+    if face >= n || mesh.face_off(face) {
         return Vec::new();
     }
     let verts: Vec<Vec<u32>> = (0..n).map(|f| mesh.face_vertices(f)).collect();
@@ -2381,10 +2381,11 @@ fn connected_faces(mesh: &HalfEdgeMesh, face: usize) -> Vec<usize> {
     let mut seen = vec![false; n];
     let mut stack = vec![face];
     seen[face] = true;
+    // a face on a layer that is off is not there to pick, nor to reach others through
     while let Some(f) = stack.pop() {
         for v in &verts[f] {
             for &g in &by_vertex[v] {
-                if !seen[g] {
+                if !seen[g] && !mesh.face_off(g) {
                     seen[g] = true;
                     stack.push(g);
                 }
@@ -2807,6 +2808,20 @@ mod tests {
         assert_eq!(t.selected.len(), 6, "the selection stays after a move");
         assert!(m.undo());
         assert_eq!(bounds(&m), ([0.0; 3], [2.0, 2.0, 2.0]));
+    }
+
+    /// DAE-46: a triple-click takes the faces joined to the one clicked, but none on a layer that is off.
+    #[test]
+    fn triple_click_leaves_out_faces_on_a_layer_that_is_off() {
+        let (mut m, top) = box_model();
+        let bottom = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] < -0.9).unwrap();
+        let l = m.add_layer("Floor").unwrap();
+        m.assign_layer(&[bottom], &[], &[], l).unwrap();
+        m.set_layer_visible(l, false).unwrap();
+        let mut t = Tools::default();
+        t.select(&m, top.hit.unwrap().face, None, false, false, true);
+        assert_eq!(t.selected.len(), 5);
+        assert!(!t.selected.contains(&bottom));
     }
 
     #[test]

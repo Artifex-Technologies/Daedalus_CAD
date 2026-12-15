@@ -285,8 +285,10 @@ pub struct Model {
     scene: Scene,
     /// The instances opened, from the top (see `Scene::ctx`).
     open: Vec<usize>,
-    undo: Vec<(Snapshot, u64)>,
-    redo: Vec<(Snapshot, u64)>,
+    /// The steps to undo and to redo: the model at the step's far end (before it to undo, after it to redo), that end's
+    /// state, and whether the step only switched layers on or off.
+    undo: Vec<(Snapshot, u64, bool)>,
+    redo: Vec<(Snapshot, u64, bool)>,
     /// The latest snapshot taken: the next one shares what has not changed since with it (see [`Snapshot`]).
     base: Option<Snapshot>,
     /// Which state the mesh is in: a new number for every edit, carried along by undo and redo, so "unchanged since saving"
@@ -299,6 +301,9 @@ pub struct Model {
     scene_revision: u64,
     /// The layer new geometry, groups and components are put on (see [`Model::current_layer`]).
     current_layer: u16,
+    /// The layer whose colour the last step changed, and the state it left: a colour picked again before anything else
+    /// is done joins that step (see [`Model::set_layer_color`]).
+    color_run: Option<(usize, u64)>,
 }
 
 /// Stamps for [`Model::revision`]: one count for all models, so no stamp is ever given out twice.
@@ -326,6 +331,36 @@ struct Snapshot {
     open: Vec<usize>,
     /// How many instances the open context held.
     open_instances: usize,
+}
+
+/// Drops from `steps` (the undo or the redo list, its last next to the model as it is, which has `layers` and is open at
+/// `open`) each step that only switched layers and now leaves them as the step nearer the model has them (as after
+/// `show_page` gave the history its layers): undoing or redoing it would change nothing.
+fn drop_empty_switches(steps: &mut Vec<(Snapshot, u64, bool)>, layers: &[Layer], open: &[usize]) {
+    let mut keep = vec![true; steps.len()];
+    let mut nearer = (layers, open);
+    for k in (0..steps.len()).rev() {
+        let (snap, _, switch) = &steps[k];
+        if *switch && snap.layers[..] == *nearer.0 && snap.open == nearer.1 {
+            keep[k] = false;
+        } else {
+            nearer = (&snap.layers, &snap.open);
+        }
+    }
+    let mut keep = keep.into_iter();
+    steps.retain(|_| keep.next().unwrap_or(true));
+}
+
+/// Layer `i` of `from` among `to`, the layers one step of the history away: at the same place when both have as many (a
+/// step that renames, switches or colours a layer leaves every layer in its place), else the one of the same name (a step
+/// that adds or deletes a layer leaves the names; no two layers share one).
+fn layer_across(from: &[Layer], to: &[Layer], i: usize) -> Option<usize> {
+    if from.len() == to.len() {
+        (i < to.len()).then_some(i)
+    } else {
+        let name = &from.get(i)?.name;
+        to.iter().position(|l| l.name == *name)
+    }
 }
 
 /// `now` as an `Arc`: the one `old` holds when it is equal (nothing to copy), else a copy.
@@ -531,8 +566,9 @@ impl Model {
 
     /// Puts the model back as `s` has it; only what differs is copied.
     fn restore(&mut self, s: &Snapshot) {
-        // the current layer is not part of the history: it stays the layer it is (by its name), wherever undo puts it
-        let current = self.scene.layers.get(self.current_layer as usize).map(|l| l.name.clone());
+        // the current layer is not part of the history: it stays the layer it is, wherever undo puts it (a snapshot restored
+        // is one step away)
+        let layers = self.scene.layers.clone();
         put(&mut self.mesh, &s.mesh);
         let sc = &mut self.scene;
         put(&mut sc.root.mesh, &s.root_mesh);
@@ -548,10 +584,20 @@ impl Model {
         put(&mut sc.textures, &s.textures);
         put(&mut sc.layers, &s.layers);
         put(&mut sc.pages, &s.pages);
-        self.current_layer = current.and_then(|n| sc.layers.iter().position(|l| l.name == n)).map_or(0, |i| i as u16);
+        self.current_layer = layer_across(&layers, &sc.layers, self.current_layer as usize).map_or(0, |i| i as u16);
         self.open = s.open.clone();
+        // a step's layers may have been switched since by going to a scene (see `show_page`): every mesh is told again
+        sc.sync_layers();
+        self.mesh.layers_off = sc.layers_off();
+        self.leave_off();
         self.revision = fresh_revision();
         self.scene_revision = self.revision;
+    }
+
+    /// Closes the open groups and components while one of them is on a layer that is off: what is inside it is not shown,
+    /// so it is not edited either (see [`Model::open`]).
+    fn leave_off(&mut self) {
+        while self.scene.path_off(&self.open) && self.close() {}
     }
 
     fn edit<R>(&mut self, f: impl FnOnce(&mut HalfEdgeMesh) -> Result<R, TopologyError>) -> Result<R, TopologyError> {
@@ -583,7 +629,8 @@ impl Model {
         match done {
             Ok(r) => {
                 self.settle_layers(&before);
-                self.undo.push((before, self.state));
+                self.leave_off();
+                self.undo.push((before, self.state, false));
                 self.redo.clear();
                 self.next_state += 1;
                 self.state = self.next_state;
@@ -592,7 +639,7 @@ impl Model {
             Err(e) => {
                 self.restore(&before);
                 // nothing was kept of the failed step: the latest snapshot is the one on top again
-                self.base = self.undo.last().map(|(s, _)| s.clone());
+                self.base = self.undo.last().map(|(s, ..)| s.clone());
                 if !scene {
                     // `f` never saw the scene, and what was put back is a copy of it
                     self.scene_revision = scene_before;
@@ -825,8 +872,9 @@ impl Model {
     /// Solid Tools on instances `first` and `second` of the open context (both must be closed solids), as SketchUp's: Union
     /// and Outer Shell join them; Intersect keeps what they share; Subtract takes `first` away from `second` (and `first`
     /// goes); Trim does the same but keeps `first`; Split leaves the three parts (each alone, and the shared part). The
-    /// results are new groups, all as one undo step. Returns their instance numbers. (Outer Shell, Union and Intersect over
-    /// more than two: [`Model::solid_tool_all`].)
+    /// results are new groups, all as one undo step, each on the layer of the solid it is made from, as in SketchUp: `first`'s,
+    /// but `second`'s for what is left of it after Subtract and Trim and for its own part after Split. Returns their
+    /// instance numbers. (Outer Shell, Union and Intersect over more than two: [`Model::solid_tool_all`].)
     pub fn solid_tool(&mut self, first: usize, second: usize, tool: SolidTool) -> Result<Vec<usize>, String> {
         use crate::csg::{boolean, Op};
         if first == second {
@@ -834,13 +882,17 @@ impl Model {
         }
         let mut both = self.solid_meshes(&[first, second])?.into_iter();
         let (a, b) = (both.next().ok_or("nothing to join")?, both.next().ok_or("nothing to join")?);
-        let results: Vec<Mesh> = match tool {
-            SolidTool::Union | SolidTool::OuterShell => vec![boolean(&a, &b, Op::Union)],
-            SolidTool::Intersect => vec![boolean(&a, &b, Op::Intersect)],
-            SolidTool::Subtract | SolidTool::Trim => vec![boolean(&b, &a, Op::Subtract)],
-            SolidTool::Split => vec![boolean(&a, &b, Op::Subtract), boolean(&b, &a, Op::Subtract), boolean(&a, &b, Op::Intersect)],
+        let layer = |i: usize| self.instances().get(i).map_or(0, |inst| inst.layer);
+        let (la, lb) = (layer(first), layer(second));
+        let results: Vec<(Mesh, u16)> = match tool {
+            SolidTool::Union | SolidTool::OuterShell => vec![(boolean(&a, &b, Op::Union), la)],
+            SolidTool::Intersect => vec![(boolean(&a, &b, Op::Intersect), la)],
+            SolidTool::Subtract | SolidTool::Trim => vec![(boolean(&b, &a, Op::Subtract), lb)],
+            SolidTool::Split => {
+                vec![(boolean(&a, &b, Op::Subtract), la), (boolean(&b, &a, Op::Subtract), lb), (boolean(&a, &b, Op::Intersect), la)]
+            }
         };
-        let results: Vec<Mesh> = results.into_iter().filter(|m| !m.faces.is_empty()).collect();
+        let results: Vec<(Mesh, u16)> = results.into_iter().filter(|(m, _)| !m.faces.is_empty()).collect();
         if results.is_empty() {
             return Err(tool.empty_result(false).into());
         }
@@ -851,7 +903,7 @@ impl Model {
     /// Outer Shell, Union or Intersect over `members`, two or more instances of the open context (all must be closed
     /// solids), as SketchUp does with a selection of several: Outer Shell and Union join them all (members that touch or
     /// overlap fuse; ones that do not stay separate pieces of the same group), Intersect keeps what all of them share. The
-    /// tool goes through them in the order given; the result is one new group and one undo step, and the members go.
+    /// tool goes through them in the order given; the result is one new group, on the first member's layer, and one undo step, and the members go.
     /// Subtract, Trim and Split take two solids ([`Model::solid_tool`]). Returns the new instance's number.
     pub fn solid_tool_all(&mut self, members: &[usize], tool: SolidTool) -> Result<usize, String> {
         use crate::csg::{boolean, Op};
@@ -878,14 +930,15 @@ impl Model {
                 Ok(r)
             }
         })?;
-        let made = self.replace_with_solids(&mut order, &[result])?;
+        let layer = order.first().and_then(|&i| self.instances().get(i)).map_or(0, |inst| inst.layer);
+        let made = self.replace_with_solids(&mut order, &[(result, layer)])?;
         made.first().copied().ok_or_else(|| "nothing is left".to_string())
     }
 
-    /// Instances `gone` of the open context become one new group for each of `results` (world frame), as one undo step.
-    /// Returns the new instances' numbers.
-    fn replace_with_solids(&mut self, gone: &mut [usize], results: &[Mesh]) -> Result<Vec<usize>, String> {
-        for r in results {
+    /// Instances `gone` of the open context become one new group for each of `results` (world frame), on the layer given
+    /// with it, as one undo step. Returns the new instances' numbers.
+    fn replace_with_solids(&mut self, gone: &mut [usize], results: &[(Mesh, u16)]) -> Result<Vec<usize>, String> {
+        for (r, _) in results {
             HalfEdgeMesh::from_mesh(r).map_err(|e| format!("the result is not a clean surface ({e}); nothing was changed"))?;
         }
         gone.sort_unstable_by(|x, y| y.cmp(x));
@@ -897,7 +950,7 @@ impl Model {
                 ctx.instances.remove(i);
             }
             let mut made = Vec::new();
-            for r in results {
+            for (r, layer) in results {
                 let (lo, _) = r.bounds().ok_or_else(nothing)?;
                 let xf = Xform::translation(back.apply(lo));
                 let to_def = w.after(&xf).inverse().ok_or(TopologyError::DegenerateNormal)?;
@@ -913,7 +966,7 @@ impl Model {
                 });
                 let def = s.defs.len() - 1;
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf, hidden: false, layer: 0 });
+                ctx.instances.push(Instance { def, xf, hidden: false, layer: *layer });
                 made.push(ctx.instances.len() - 1);
             }
             s.purge();
@@ -1500,6 +1553,12 @@ impl Model {
         self.scene.layer_off(i)
     }
 
+    /// The layer the geometry being edited shows with View > Colour by Layer where it is on Layer0: that of the nearest
+    /// open group or component on another (see `Scene::layer_around`).
+    pub fn open_layer(&self) -> u16 {
+        self.scene.layer_around(&self.open)
+    }
+
     /// The layer what is drawn next goes on: new faces and lines, and groups and components made (Layer0 until another is
     /// chosen). Not a step of the history; it goes back to Layer0 if its layer is deleted.
     pub fn current_layer(&self) -> u16 {
@@ -1537,7 +1596,8 @@ impl Model {
             return Err("too many layers".into());
         }
         self.edit_scene(|_, s, _| {
-            s.layers.push(Layer { name, visible: true });
+            let color = s.new_layer_color();
+            s.layers.push(Layer { name, visible: true, color });
             Ok(s.layers.len() - 1)
         })
         .map_err(|e| e.to_string())
@@ -1592,7 +1652,37 @@ impl Model {
             s.layers[i].visible = visible;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        // a step `show_page` may leave with nothing to do
+        if let Some(step) = self.undo.last_mut() {
+            step.2 = true;
+        }
+        Ok(())
+    }
+
+    /// Gives layer `i` the colour View > Colour by Layer draws what is on it in, as one undo step; colours picked for the
+    /// same layer one after another with nothing done between (dragging in a colour picker) are one step together.
+    pub fn set_layer_color(&mut self, i: usize, color: [u8; 3]) -> Result<(), String> {
+        let layer = self.scene.layers.get_mut(i).ok_or("there is no such layer")?;
+        if layer.color == color {
+            return Ok(());
+        }
+        // the step on top is still that run's (an undo since would have left a step to redo)
+        if self.color_run == Some((i, self.state)) && self.redo.is_empty() {
+            layer.color = color;
+            self.next_state += 1;
+            self.state = self.next_state;
+            self.revision = fresh_revision();
+            self.scene_revision = self.revision;
+        } else {
+            self.edit_scene(|_, s, _| {
+                s.layers[i].color = color;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        self.color_run = Some((i, self.state));
+        Ok(())
     }
 
     /// Puts a selection of the open context on `layer`, as one undo step: `faces` (with their edges that no unselected face
@@ -1707,20 +1797,49 @@ impl Model {
         .map_err(|e| e.to_string())
     }
 
-    /// Goes to scene `i`: the layers it saved are switched on and off (one undo step; nothing is recorded when they already
-    /// are so), and the scene is returned for its caller to set the camera and style.
+    /// Goes to scene `i`, as SketchUp does: the layers it saved are switched on and off, and the scene is returned for its
+    /// caller to set the camera and style. Not an undo step, as the camera's moves are not: undo and redo keep the layers
+    /// as the scene left them, so going to a scene and undoing an edit does not bring the scene before back, and a step
+    /// that only switched layers, which would now change nothing, is dropped. A change to the layers is a change to save.
     pub fn show_page(&mut self, i: usize) -> Option<Page> {
         let page = self.scene.pages.get(i)?.clone();
         let want: Vec<bool> = (0..self.scene.layers.len()).map(|l| !page.layers_off.contains(&(l as u16))).collect();
         if self.scene.layers.iter().map(|l| l.visible).eq(want.iter().copied()) {
             return Some(page);
         }
-        let _ = self.edit_scene(|_, s, _| {
-            for (l, v) in s.layers.iter_mut().zip(&want) {
-                l.visible = *v;
+        for (l, v) in self.scene.layers.iter_mut().zip(&want) {
+            l.visible = *v;
+        }
+        // every step of the history is given the layers as they are now, carried from the model a step at a time (see
+        // `layer_across`); a layer a step has that is gone by the next keeps what it had, and a step changed so is a state
+        // of its own
+        let live = Arc::new(self.scene.layers.clone());
+        for steps in [&mut self.undo, &mut self.redo] {
+            let mut nearer = live.clone();
+            let mut known: Vec<Option<bool>> = live.iter().map(|l| Some(l.visible)).collect();
+            for (snap, state, _) in steps.iter_mut().rev() {
+                let shown: Vec<Option<bool>> =
+                    (0..snap.layers.len()).map(|j| layer_across(&snap.layers, &nearer, j).and_then(|n| known[n])).collect();
+                if snap.layers.iter().zip(&shown).any(|(l, v)| v.is_some_and(|v| v != l.visible)) {
+                    for (l, v) in Arc::make_mut(&mut snap.layers).iter_mut().zip(&shown) {
+                        l.visible = v.unwrap_or(l.visible);
+                    }
+                    self.next_state += 1;
+                    *state = self.next_state;
+                }
+                nearer = snap.layers.clone();
+                known = shown;
             }
-            Ok(())
-        });
+        }
+        self.scene.sync_layers();
+        self.mesh.layers_off = self.scene.layers_off();
+        self.leave_off();
+        self.next_state += 1;
+        self.state = self.next_state;
+        self.revision = fresh_revision();
+        self.scene_revision = self.revision;
+        drop_empty_switches(&mut self.undo, &self.scene.layers, &self.open);
+        drop_empty_switches(&mut self.redo, &self.scene.layers, &self.open);
         Some(page)
     }
 
@@ -1798,9 +1917,13 @@ impl Model {
     }
 
     /// Edit Group / Edit Component: opens instance `i` of the open context, so the tools work on its inside. Not an undo
-    /// step (an edit made inside it is).
+    /// step (an edit made inside it is). One on a layer that is off is not opened: nothing in it is shown, so nothing in it
+    /// may be picked, and switching its layer off while it is open closes it.
     pub fn open(&mut self, i: usize) -> Result<(), TopologyError> {
         let inst = *self.instances().get(i).ok_or_else(nothing)?;
+        if self.scene.layer_off(inst.layer) {
+            return Err(TopologyError::LayerOff);
+        }
         let w = self.scene.world(&self.open);
         let back = w.inverse().ok_or(TopologyError::DegenerateNormal)?;
         let inside = self.scene.defs[inst.def].ctx.mesh.transformed(&w.after(&inst.xf));
@@ -1948,7 +2071,8 @@ impl Model {
     }
 
     /// Offset outward: a ring face round face `face`, its outline `outline` (the face's outline moved outward, same way
-    /// round) and its hole the face's own outline, so the two share those edges. One undo step; returns the ring's index.
+    /// round) and its hole the face's own outline, so the two share those edges; painted and on the layer as the face is.
+    /// One undo step; returns the ring's index.
     /// Fails when the face's edges already border other faces (the ring would make them shared three ways).
     pub fn offset_outward(&mut self, face: usize, outline: &[[f64; 3]]) -> Result<usize, TopologyError> {
         if face >= self.mesh.face_count() {
@@ -1956,13 +2080,16 @@ impl Model {
         }
         self.edit(|m| {
             let mut mesh = m.to_mesh();
+            let old: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
             let inner: Vec<u32> = mesh.faces[face].iter().rev().copied().collect();
             let ring: Vec<u32> = outline.iter().map(|&p| mesh.add_vertex(p)).collect();
             mesh.faces.push(ring);
             let f = mesh.faces.len() - 1;
             mesh.set_holes(f, vec![inner]);
-            let c = mesh.color_of(face);
+            let (c, layer) = (mesh.color_of(face), mesh.layer_of(face));
             mesh.set_color(f, c);
+            mesh.set_layer(f, layer);
+            mesh.layer_new_edges(f, &old);
             *m = HalfEdgeMesh::from_mesh(&mesh)?;
             Ok(f)
         })
@@ -2014,7 +2141,8 @@ impl Model {
     /// Follow Me: sweeps face `profile` along `path` (points in order; `closed` when it runs round back to its start). The
     /// profile is taken to stand at the path's first point; at every bend the cross-section is mitred (projected onto the
     /// plane halfway between the two directions). An open path gets end caps (the profile's place and the far end); a
-    /// closed one makes a ring with no caps. One undo step; returns the end cap's face (or the last face made).
+    /// closed one makes a ring with no caps. What it makes is on the profile's layer, and the caps keep its paint. One undo
+    /// step; returns the end cap's face (or the last face made).
     pub fn follow_me(&mut self, profile: usize, path: &[[f64; 3]], closed: bool) -> Result<usize, TopologyError> {
         self.edit(|m| {
             let mut mesh = m.to_mesh();
@@ -2041,7 +2169,9 @@ impl Model {
             if dirs.iter().any(|d| dot(*d, *d) < 0.5) {
                 return Err(TopologyError::DegenerateFace(profile));
             }
-            let color = mesh.color_of(profile);
+            let (color, layer) = (mesh.color_of(profile), mesh.layer_of(profile));
+            let made = mesh.faces.len() - 1;
+            let old: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
             let (outline, holes) = mesh.remove_face_loops(profile);
             // the profile wound counter-clockwise about the way the path sets off (its holes the other way)
             let pts: Vec<[f64; 3]> = outline.iter().map(|&v| mesh.positions[v as usize]).collect();
@@ -2127,6 +2257,10 @@ impl Model {
                     mesh.set_holes(f, cap);
                 }
             }
+            for f in made..mesh.faces.len() {
+                mesh.set_layer(f, layer);
+            }
+            mesh.layer_new_edges(made, &old);
             *m = HalfEdgeMesh::from_mesh(&mesh)?;
             Ok(m.face_count() - 1)
         })
@@ -2214,10 +2348,10 @@ impl Model {
 
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
-            Some((prev, state)) => {
+            Some((prev, state, switch)) => {
                 let now = self.snapshot();
                 self.restore(&prev);
-                self.redo.push((now, self.state));
+                self.redo.push((now, self.state, switch));
                 self.state = state;
                 true
             }
@@ -2227,10 +2361,10 @@ impl Model {
 
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
-            Some((next, state)) => {
+            Some((next, state, switch)) => {
                 let now = self.snapshot();
                 self.restore(&next);
-                self.undo.push((now, self.state));
+                self.undo.push((now, self.state, switch));
                 self.state = state;
                 true
             }
@@ -4102,8 +4236,287 @@ mod tests {
         m.set_layer_visible(3, false).unwrap();
         m.show_page(1).unwrap();
         assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, true, false, true]);
-        assert!(m.undo(), "visiting is one step");
-        assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, false, true, false]);
+        // switching C off now changes nothing, so that step is gone: undo takes back adding C, and the scene's layers stay
+        assert!(m.undo());
+        assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, true, false]);
+    }
+
+    /// DAE-46: going to a scene is not an undo step (SketchUp's way, as the camera's moves are not): undo and redo take
+    /// back the edits around it and leave the layers as the scene set them. It is a change to save.
+    #[test]
+    fn going_to_a_scene_is_not_an_undo_step_and_undo_keeps_its_layers() {
+        let (mut m, top) = loose_box();
+        let a = m.add_layer("A").unwrap();
+        m.assign_layer(&[top], &[], &[], a).unwrap();
+        m.set_layer_visible(a, false).unwrap();
+        m.add_page("Without A", view(0.0), "shaded", true).unwrap();
+        m.set_layer_visible(a, true).unwrap();
+        let faces = m.mesh().face_count();
+        m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let (steps, state) = (m.undo.len(), m.state());
+        m.show_page(0).unwrap();
+        assert_eq!(m.undo.len(), steps - 2, "no step recorded, and the two that only switched A, which change nothing now, gone");
+        assert_ne!(m.state(), state, "the layers changed: a change to save");
+        assert!(m.mesh().is_hidden(top) && !m.layers()[a].visible);
+        assert!(m.undo());
+        assert_eq!(m.mesh().face_count(), faces, "the rectangle is taken back");
+        assert!(m.mesh().is_hidden(top) && !m.layers()[a].visible, "and A stays off, as the scene left it");
+        assert!(m.redo());
+        assert_eq!(m.mesh().face_count(), faces + 1);
+        assert!(m.mesh().is_hidden(top) && !m.layers()[a].visible);
+        // even back past the step that switched it on
+        assert!(m.undo() && m.undo());
+        assert!(m.mesh().is_hidden(top) && !m.layers()[a].visible);
+        assert_eq!(m.document().without_hidden().root.mesh.faces.len(), 5, "what is drawn and exported follows");
+    }
+
+    /// DAE-46: going to a scene gives the whole history its layers, each followed through the steps that renamed it (a
+    /// layer is not found by its name alone), and drops the steps that only switched layers, before and after: undo and
+    /// redo always change something.
+    #[test]
+    fn going_to_a_scene_follows_a_renamed_layer_back_and_drops_the_steps_that_change_nothing() {
+        let mut m = Model::new();
+        let old = m.add_layer("Old").unwrap();
+        m.set_layer_visible(old, false).unwrap();
+        m.add_page("Bare", view(0.0), "shaded", true).unwrap();
+        m.set_layer_visible(old, true).unwrap();
+        m.set_current_layer(old);
+        m.rename_layer(old, "New").unwrap();
+        m.show_page(0).unwrap();
+        let shown = |m: &Model| m.layers().iter().map(|l| (l.name.clone(), l.visible)).collect::<Vec<_>>();
+        assert_eq!(shown(&m), [("Layer0".into(), true), ("New".into(), false)]);
+        // the history now: adding Old, adding the scene, renaming it (switching it off and on again change nothing)
+        assert_eq!(m.undo.len(), 3);
+        assert!(m.undo());
+        assert_eq!(shown(&m), [("Layer0".into(), true), ("Old".into(), false)], "the rename undone: still off, as the scene has it");
+        assert_eq!(m.current_layer(), old as u16, "and still the current layer");
+        assert!(m.undo());
+        assert!(m.pages().is_empty() && !m.layers()[old].visible);
+        // a step to redo that only switches a layer as the scene does is dropped too
+        assert!(m.redo() && m.redo());
+        m.set_layer_visible(old, true).unwrap();
+        m.add_page("All", view(1.0), "shaded", true).unwrap();
+        m.set_layer_visible(old, false).unwrap();
+        assert!(m.undo() && m.can_redo());
+        m.show_page(0).unwrap();
+        assert!(!m.can_redo(), "switching New off again would change nothing now");
+        assert!(m.undo(), "undo takes back adding the scene All");
+        assert_eq!(m.pages().len(), 1);
+        assert_eq!(shown(&m), [("Layer0".into(), true), ("New".into(), false)]);
+    }
+
+    /// DAE-46: a group or component on a layer that is off is not opened (nothing in it may be picked), and one that is
+    /// open is closed when its layer goes off, by the Layers panel, a scene, or an undo.
+    #[test]
+    fn a_group_on_a_layer_that_is_off_is_not_opened_and_is_closed_when_its_layer_goes_off() {
+        let (mut m, i, _) = cube_component();
+        let l = m.add_layer("Furniture").unwrap();
+        m.assign_layer(&[], &[], &[i], l).unwrap();
+        m.set_layer_visible(l, false).unwrap();
+        m.add_page("Bare", view(0.0), "shaded", true).unwrap();
+        assert_eq!(m.open(i), Err(TopologyError::LayerOff));
+        assert!(m.open_path().is_empty());
+        m.set_layer_visible(l, true).unwrap();
+        m.open(i).unwrap();
+        assert_eq!(m.open_layer(), l as u16, "its inside shows its layer with Colour by Layer");
+        m.set_layer_visible(l, false).unwrap();
+        assert!(m.open_path().is_empty(), "switched off while open: closed");
+        assert_eq!(m.mesh().face_count(), 0, "the loose geometry outside is being edited again");
+        assert!(m.undo());
+        assert_eq!(m.open_path(), [i], "undo opens it again, its layer on");
+        assert!(m.redo());
+        assert!(m.open_path().is_empty());
+        // an edit inside it, then a scene that switches it off: closed, and undoing that edit does not open it again
+        assert!(m.undo());
+        m.add_rectangle([0.2, 0.2, 1.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]).unwrap();
+        m.show_page(0).unwrap();
+        assert!(m.open_path().is_empty());
+        assert!(m.undo());
+        assert!(m.open_path().is_empty(), "the step was made inside it, but its layer is off now");
+        assert_eq!(m.scene.defs[m.instances()[i].def].ctx.mesh.faces.len(), 6, "the edit inside is taken back");
+        let mut flat = Mesh::new();
+        m.scene.flatten_instance(&m.instances()[i], &Xform::IDENTITY, &mut flat);
+        assert!(flat.faces.is_empty(), "nothing of it is drawn or picked");
+    }
+
+    /// DAE-46: a layer's colour (View > Colour by Layer) is set as one undo step; a run of colours for one layer with
+    /// nothing between is one step.
+    #[test]
+    fn a_layer_s_colour_is_one_undo_step_and_a_drag_in_the_picker_is_one_too() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        let b = m.add_layer("B").unwrap();
+        assert_eq!([0, a, b].map(|i| m.layers()[i].color), [0, 1, 2].map(crate::scene::layer_color), "each a colour of its own");
+        let (steps, given) = (m.undo.len(), m.layers()[a].color);
+        for k in 0..5 {
+            m.set_layer_color(a, [10 * k, 20, 30]).unwrap();
+        }
+        assert_eq!(m.undo.len(), steps + 1, "one step");
+        assert_eq!(m.layers()[a].color, [40, 20, 30]);
+        let after = m.state();
+        m.set_layer_color(b, [1, 2, 3]).unwrap();
+        m.set_layer_color(a, [9, 9, 9]).unwrap();
+        assert_eq!(m.undo.len(), steps + 3, "another layer between: steps of their own");
+        assert!(m.undo() && m.undo());
+        assert_eq!((m.state(), m.layers()[a].color, m.layers()[b].color), (after, [40, 20, 30], crate::scene::layer_color(2)));
+        // an undo then a colour for the same layer: a step of its own, so redo is not lost into it
+        m.set_layer_color(a, [7, 7, 7]).unwrap();
+        assert!(m.undo());
+        assert_eq!(m.layers()[a].color, [40, 20, 30]);
+        assert!(m.undo());
+        assert_eq!(m.layers()[a].color, given);
+        assert!(m.set_layer_color(9, [0; 3]).is_err());
+        // a layer made after one is deleted takes the colour that is free, not one another layer has
+        m.delete_layer(a).unwrap();
+        let c = m.add_layer("C").unwrap();
+        assert_eq!(m.layers().iter().map(|l| l.color).collect::<Vec<_>>(), [0, 2, 1].map(crate::scene::layer_color));
+        assert_eq!(m.layers()[c].name, "C");
+    }
+
+    /// DAE-46: a face Push/Pull moves keeps its layer, and so does every face it reshapes; only the faces it makes go on the
+    /// current layer.
+    #[test]
+    fn push_pull_keeps_the_layers_of_the_faces_it_moves_and_reshapes() {
+        let (mut m, top) = loose_box();
+        let (t, s, n) = (m.add_layer("Top").unwrap(), m.add_layer("Sides").unwrap(), m.add_layer("New").unwrap());
+        let sides: Vec<usize> = (0..m.mesh().face_count()).filter(|&f| m.mesh().face_normal(f)[2].abs() < 0.1).collect();
+        m.assign_layer(&[top], &[], &[], t).unwrap();
+        m.assign_layer(&sides, &[], &[], s).unwrap();
+        let before: std::collections::HashMap<crate::FaceId, u16> =
+            (0..m.mesh().face_count()).map(|f| (m.mesh().face_id(f), m.mesh().layer_of(f))).collect();
+        m.set_current_layer(n);
+        let (top, side) = (m.mesh().face_id(top), m.mesh().face_id(sides[0]));
+        for (face, d) in [(top, 1.0), (side, 0.5), (top, -0.5)] {
+            let f = m.mesh().face_index(face).unwrap();
+            m.push_pull(f, d).unwrap();
+            let mesh = m.mesh();
+            for f in 0..mesh.face_count() {
+                let want = before.get(&mesh.face_id(f)).copied().unwrap_or(n as u16);
+                assert_eq!(mesh.layer_of(f), want, "face {f} after pushing by {d}");
+            }
+        }
+        assert!(m.mesh().is_closed());
+        assert_eq!(m.mesh().euler_characteristic(), 2);
+        assert!(m.mesh().signed_volume() > 2.0);
+    }
+
+    /// DAE-46: the Solid Tools rebuild the faces: each face of the result is on the layer of the face it came from, one
+    /// from a face on Layer0 too (none goes on the current layer), and the result is on the first solid's layer.
+    #[test]
+    fn the_solid_tools_keep_each_face_on_the_layer_of_the_face_it_came_from() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        let c = m.add_layer("C").unwrap();
+        m.set_current_layer(a);
+        let f = m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        m.push_pull(f, 2.0).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let first = m.make_group(&all, &[], false).unwrap();
+        m.set_current_layer(0);
+        let f = m.add_rectangle([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        m.push_pull(f, 2.0).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let second = m.make_group(&all, &[], false).unwrap();
+        m.set_current_layer(c);
+        let made = m.solid_tool(first, second, SolidTool::Union).unwrap();
+        let mut w = Mesh::new();
+        m.scene.flatten_instance(&m.instances()[made[0]], &Xform::IDENTITY, &mut w);
+        assert!((HalfEdgeMesh::from_mesh(&w).unwrap().signed_volume() - 12.0).abs() < 1e-9);
+        let at_x = |x: f64| (0..w.faces.len()).find(|&f| w.faces[f].iter().all(|&v| (w.positions[v as usize][0] - x).abs() < 1e-9));
+        assert_eq!((w.layer_of(at_x(0.0).unwrap()), w.layer_of(at_x(3.0).unwrap())), (a as u16, 0), "the end of each box");
+        assert!((0..w.faces.len()).all(|f| w.layer_of(f) != c as u16));
+        assert_eq!(m.instances()[made[0]].layer, a as u16, "the group made by A");
+    }
+
+    /// DAE-46: as SketchUp's models mostly are, the faces on Layer0 and the groups on layers: what a Solid Tool makes is on
+    /// the layer of the solid it is made from (the first; for Subtract and Trim the one cut, for Split each part its
+    /// own's), so switching that layer off hides it. The faces in it stay on Layer0.
+    #[test]
+    fn a_solid_tool_s_result_is_on_the_layer_of_the_group_it_is_made_from() {
+        use SolidTool::*;
+        // two 2 x 2 x 2 boxes overlapping by half, each a group on the layer given, its faces on Layer0
+        let boxes = |layers: [usize; 2]| {
+            let mut m = Model::new();
+            m.add_layer("A").unwrap();
+            m.add_layer("B").unwrap();
+            let mut groups = Vec::new();
+            for (x, layer) in [0.0, 1.0].into_iter().zip(layers) {
+                let f = m.add_rectangle([x, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+                m.push_pull(f, 2.0).unwrap();
+                let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+                let g = m.make_group(&all, &[], false).unwrap();
+                m.assign_layer(&[], &[], &[g], layer).unwrap();
+                groups.push(g);
+            }
+            (m, groups)
+        };
+        for (tool, layers, want) in [
+            (Union, [1, 1], vec![1]),
+            (OuterShell, [1, 2], vec![1]),
+            (Intersect, [1, 2], vec![1]),
+            (Subtract, [2, 1], vec![1]),
+            (Trim, [2, 1], vec![1]),
+            (Split, [1, 2], vec![1, 2, 1]),
+        ] {
+            let (mut m, g) = boxes(layers);
+            let made = m.solid_tool(g[0], g[1], tool).unwrap();
+            assert_eq!(made.iter().map(|&i| m.instances()[i].layer).collect::<Vec<_>>(), want, "{tool:?}");
+            for &i in &made {
+                let mesh = &m.scene.defs[m.instances()[i].def].ctx.mesh;
+                assert!((0..mesh.faces.len()).all(|f| mesh.layer_of(f) == 0), "{tool:?}");
+            }
+        }
+        // a Union of two groups on A is gone with A
+        let (mut m, g) = boxes([1, 1]);
+        m.solid_tool(g[0], g[1], Union).unwrap();
+        m.set_layer_visible(1, false).unwrap();
+        assert!(m.document().without_hidden().root.instances.is_empty());
+        // Outer Shell over several: the first one's layer
+        let (mut m, g) = boxes([1, 2]);
+        let made = m.solid_tool_all(&[g[1], g[0]], SolidTool::OuterShell).unwrap();
+        assert_eq!(m.instances()[made].layer, 2);
+    }
+
+    /// DAE-46: Follow Me, Offset outward and Add Detail make faces from a face: what they make is on its layer, edges too;
+    /// from a face on Layer0, on the current layer, as anything drawn is.
+    #[test]
+    fn follow_me_offset_and_add_detail_keep_the_layer_of_the_face_they_start_from() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        let c = m.add_layer("C").unwrap();
+        m.set_current_layer(a);
+        let f = m.add_rectangle([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).unwrap();
+        m.set_current_layer(c);
+        m.follow_me(f, &[[0.0; 3], [3.0, 0.0, 0.0]], false).unwrap();
+        let mesh = m.mesh().to_mesh();
+        assert_eq!(mesh.faces.len(), 6);
+        assert!((0..mesh.faces.len()).all(|f| mesh.layer_of(f) == a as u16), "walls and caps on the profile's layer");
+        assert!(mesh.all_edges().iter().all(|&(x, y)| mesh.edge_layer(x, y) == a as u16), "and their edges");
+        // a profile on Layer0 makes its faces on the current layer
+        let mut m = Model::new();
+        let c = m.add_layer("C").unwrap();
+        let f = m.add_rectangle([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).unwrap();
+        m.set_current_layer(c);
+        m.follow_me(f, &[[0.0; 3], [3.0, 0.0, 0.0]], false).unwrap();
+        assert!((0..m.mesh().face_count()).all(|f| m.mesh().layer_of(f) == c as u16));
+        // Offset outward: the ring is on the face's layer
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        m.set_current_layer(a);
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let inner = m.mesh().face_id(f);
+        m.set_current_layer(0);
+        let ring = m.offset_outward(f, &[[-1.0, -1.0, 0.0], [2.0, -1.0, 0.0], [2.0, 2.0, 0.0], [-1.0, 2.0, 0.0]]).unwrap();
+        let outer = m.mesh().face_vertices(ring);
+        assert_eq!((m.mesh().layer_of(ring), m.mesh().edge_layer(outer[0], outer[1])), (a as u16, a as u16));
+        // Add Detail: the triangles stay on the face's layer
+        let c = m.add_layer("C").unwrap();
+        m.set_current_layer(c);
+        let f = m.mesh().face_index(inner).unwrap();
+        m.add_detail(&[f]).unwrap();
+        let mesh = m.mesh();
+        assert_eq!(mesh.face_count(), 5, "the ring and four triangles");
+        assert!((0..mesh.face_count()).all(|f| mesh.layer_of(f) == a as u16));
     }
 
     #[test]

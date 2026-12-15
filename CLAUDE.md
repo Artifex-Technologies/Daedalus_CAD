@@ -97,13 +97,20 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   dialog (`formats::save_target`); new models default to STEP. `.skp`/`.dskp`, and STEP files read only in part, are saved
   beside themselves as STEP. A lossy save names what was left out and offers a full `.ddls` copy.
 - `.ddls` is versioned: a model with soft edges must be written as version 4 or later (versions 2 and 3 join faces across
-  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); a file
+  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); a file
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag. Hiding changes what is
   drawn, picked and exported, not the solid: the Solid Tools work on `Scene::flatten_instance_whole` and `csg` carries the
   faces' and edges' Hide flags and layers into what they make (the Stress Test reads `Model::parts`, what is shown). View >
   Hidden Geometry draws what is hidden outside the open context faded from `Scene::hidden_geometry` (`Mesh::hidden_only`);
   what is hidden inside a group picks as that group.
+  The open path never
+  passes through an instance on a layer that is off (`Model::open` refuses one, `Model::leave_off` closes back out after an
+  edit, undo, redo or `show_page`). Going to a scene (`Model::show_page`) is not an undo step: it gives every undo and redo
+  snapshot the layers' visibility, a layer followed a step at a time (`layer_across`: the same place, or the same name
+  across a step that added or deleted one), so stepping through the history keeps the scene's layers; steps that then
+  change nothing are dropped. A tool that makes faces from a face carries its layer (as its paint), and a Solid Tool's
+  result goes on its source solid's layer; `Model::settle_layers` puts only new faces still on Layer0 on the current layer.
 - The Stress Test study in a `.ddls` (its `stress` lines) is the viewer's own text with its own version
   (`daedalus-viewer/src/stressui/save.rs`): a change there leaves the `.ddls` version alone, and an older Daedalus opens the
   model without a study it cannot read. Version 2 finds a part inside groups by its path of instance numbers and writes a

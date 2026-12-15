@@ -1,6 +1,8 @@
 use crate::weld::Welder;
 use crate::{IoError, MeshExporter, MeshImporter};
-use daedalus_core::scene::{Context, Definition, Dimension, Guide, Instance, Label, Layer, Scene, Xform, LAYER0, MAX_PLACED_COPIES};
+use daedalus_core::scene::{
+    layer_color, Context, Definition, Dimension, Guide, Instance, Label, Layer, Scene, Xform, LAYER0, MAX_PLACED_COPIES,
+};
 use daedalus_core::units::Units;
 use daedalus_core::{Mesh, Paint};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1303,8 +1305,18 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     for c in std::iter::once(&mut scene.root).chain(scene.defs.iter_mut().map(|d| &mut d.ctx)) {
         join_invisible(&mut c.mesh);
     }
-    scene.layers.extend(b.layers.iter().map(|name| Layer { name: name.clone(), visible: !file.off.contains(&name.to_lowercase()) }));
-    scene.layers[0].visible = !(file.off.contains("0") || file.off.contains(&LAYER0.to_lowercase()));
+    for name in &b.layers {
+        let mut layer = Layer::new(name.clone(), !file.off.contains(&name.to_lowercase()), scene.layers.len());
+        if let Some(rgb) = file.colours.get(&name.to_lowercase()).copied().flatten() {
+            layer.color = rgb;
+        }
+        scene.layers.push(layer);
+    }
+    let zero = ["0".to_string(), LAYER0.to_lowercase()];
+    scene.layers[0].visible = !zero.iter().any(|n| file.off.contains(n));
+    if let Some(rgb) = zero.iter().find_map(|n| file.colours.get(n).copied().flatten()) {
+        scene.layers[0].color = rgb;
+    }
     scene.sync_layers();
     let skipped: Vec<String> = b.skipped.iter().map(|(n, k)| format!("{k} {n}")).collect();
     let empty = scene.root.mesh.faces.is_empty() && scene.root.mesh.lines.is_empty() && scene.root.instances.is_empty() && marks.len() == 0;
@@ -1719,6 +1731,11 @@ impl<'a> Writer<'a> {
         self.scene.layer_off(l)
     }
 
+    /// Layer `l`'s colour (with Colour by Layer), written as the layer's true colour.
+    fn color(&self, l: u16) -> [u8; 3] {
+        self.scene.layers.get(l as usize).map_or(layer_color(l as usize), |x| x.color)
+    }
+
     /// Adds context `ctx`, placed by `xf` and with what is on Layer0 put on `layer`, to `part`: its shown geometry, and each
     /// shown instance as an `INSERT` of its definition's block, or written out into `part` when no `INSERT` can place it.
     fn gather(&mut self, ctx: &Context, xf: &Xform, layer: u16, depth: usize, part: &mut Part) {
@@ -1845,11 +1862,16 @@ impl<'a> Writer<'a> {
         let soft: HashSet<(u32, u32)> = m.seams.iter().chain(&m.hidden_edges).map(|&[a, b]| key(a, b)).collect();
         for f in 0..m.faces.len() {
             let layer = self.layer(m.layer_of(f));
-            // its colour: the nearest colour number for readers that know no other, and the colour itself
-            let colour = m.color_of(f).map_or(String::new(), |p| {
-                let [r, g, b] = p.rgb.map(u32::from);
-                format!("62\n{}\n420\n{}\n", nearest_aci(p.rgb), r << 16 | g << 8 | b)
-            });
+            // its colour: the nearest colour number for readers that know no other, and the colour itself; a face with no
+            // paint is colour 7 (white or black), not its layer's: a face of no colour would show, and open again painted,
+            // in the colour its layer is written with for Colour by Layer
+            let colour = m.color_of(f).map_or_else(
+                || "62\n7\n".to_string(),
+                |p| {
+                    let [r, g, b] = p.rgb.map(u32::from);
+                    format!("62\n{}\n420\n{}\n", nearest_aci(p.rgb), r << 16 | g << 8 | b)
+                },
+            );
             let border: HashSet<(u32, u32)> = m.loops(f).flat_map(|r| (0..r.len()).map(move |i| key(r[i], r[(i + 1) % r.len()]))).collect();
             let ring = &m.faces[f];
             let whole = m.holes_of(f).is_empty() && (ring.len() == 3 || (ring.len() == 4 && convex_quad(m, ring)));
@@ -2092,12 +2114,14 @@ impl<'a> Writer<'a> {
         // a layer table when a layer besides "0" is used, or "0" is off, so other programs know their names and which are off
         let used: Vec<u16> = self.layers.iter().copied().collect();
         if used.iter().any(|&l| l != 0 || self.off(l)) {
-            let mut table: Vec<(String, bool)> = std::iter::once(0).chain(used).map(|l| (self.layer(l), self.off(l))).collect();
-            table.sort_by_key(|(n, _)| n.to_lowercase());
-            table.dedup_by_key(|(n, _)| n.to_lowercase());
+            let mut table: Vec<(String, bool, [u8; 3])> =
+                std::iter::once(0).chain(used).map(|l| (self.layer(l), self.off(l), self.color(l))).collect();
+            table.sort_by_key(|(n, ..)| n.to_lowercase());
+            table.dedup_by_key(|(n, ..)| n.to_lowercase());
             let _ = write!(s, "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n{}\n", table.len());
-            for (n, off) in &table {
-                let _ = write!(s, "0\nLAYER\n2\n{n}\n70\n0\n62\n{}\n6\nCONTINUOUS\n", if *off { -7 } else { 7 });
+            for (n, off, [r, g, b]) in &table {
+                let rgb = (u32::from(*r) << 16) | (u32::from(*g) << 8) | u32::from(*b);
+                let _ = write!(s, "0\nLAYER\n2\n{n}\n70\n0\n62\n{}\n420\n{rgb}\n6\nCONTINUOUS\n", if *off { -7 } else { 7 });
             }
             s.push_str("0\nENDTAB\n0\nENDSEC\n");
         }
@@ -2682,9 +2706,11 @@ mod tests {
         m.add_face(vec![s[1], s[4], s[5], s[2]]);
         m.seams.push([s[2], s[1]]);
         let text = write(&m, &[]);
-        // the convex quad and the triangle are one 3DFACE each, all edges drawn
+        // the convex quad and the triangle are one 3DFACE each, all edges drawn, in colour 7 (no paint)
         assert!(
-            text.contains("0\n3DFACE\n8\n0\n10\n0\n20\n0\n30\n3\n11\n1\n21\n0\n31\n3\n12\n1.5\n22\n1\n32\n3\n13\n0\n23\n1\n33\n3\n0\n"),
+            text.contains(
+                "0\n3DFACE\n8\n0\n62\n7\n10\n0\n20\n0\n30\n3\n11\n1\n21\n0\n31\n3\n12\n1.5\n22\n1\n32\n3\n13\n0\n23\n1\n33\n3\n0\n"
+            ),
             "{text}"
         );
         assert!(text.contains("12\n0\n22\n6\n32\n0\n13\n0\n23\n6\n33\n0\n0\n"), "the triangle's fourth corner repeats its third");
@@ -2699,7 +2725,7 @@ mod tests {
         assert_eq!(ends, [[21.0, 0.0, 0.0], [21.0, 1.0, 0.0]]);
         // and through a model saved in millimetres, on a layer
         let mut scene = Scene::from_mesh(m.clone());
-        scene.layers.push(Layer { name: "Walls".into(), visible: true });
+        scene.layers.push(Layer::new("Walls", true, 1));
         scene.root.mesh.set_layer(1, 1);
         let again = read(write_scene(&scene, Units::Millimetres).text.as_bytes()).unwrap();
         assert_eq!(shapes(&again.scene.root.mesh), shapes(&m));
@@ -2847,7 +2873,7 @@ mod tests {
         let mut scene = Scene::default();
         scene.defs.push(def("Chair", true, tri, vec![inst(1, leg_at)]));
         scene.defs.push(def("Leg", false, leg, Vec::new()));
-        scene.layers.push(Layer { name: "Off".into(), visible: false });
+        scene.layers.push(Layer::new("Off", false, 1));
         let (sin, cos) = 30f64.to_radians().sin_cos();
         // turned 30 degrees about Z, twice the size, moved
         let turned = Xform([[2.0 * cos, -2.0 * sin, 0.0, 1.0], [2.0 * sin, 2.0 * cos, 0.0, 2.0], [0.0, 0.0, 2.0, 3.0]]);
@@ -3316,6 +3342,23 @@ mod tests {
         }
     }
 
+    /// DAE-46: a layer's colour (View > Colour by Layer) is written as the layer's true colour (group 420) and read back;
+    /// a file that gives a layer none gives it the colour a new layer there gets.
+    #[test]
+    fn a_layer_s_colour_goes_out_as_its_true_colour_and_comes_back() {
+        let mut m = Mesh::new();
+        let t = poly(&mut m, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        m.add_face(t);
+        let mut scene = Scene::from_mesh(m);
+        scene.layers.push(Layer { color: [10, 20, 30], ..Layer::new("Walls", true, 1) });
+        scene.root.mesh.set_layer(0, 1);
+        let w = write_scene(&scene, Units::Millimetres);
+        assert!(w.text.contains("0\nLAYER\n2\nWalls\n70\n0\n62\n7\n420\n660510\n"), "{}", w.text);
+        let back = read(w.text.as_bytes()).unwrap().scene;
+        assert_eq!(back.layers.iter().map(|l| l.color).collect::<Vec<_>>(), [scene.layers[0].color, [10, 20, 30]]);
+        let plain = w.text.replace("420\n660510\n", "");
+        assert_eq!(read(plain.as_bytes()).unwrap().scene.layers[1].color, layer_color(1));
+    }
     /// DAE-85: arcs are written with their own centres, radii and angles (no rounding noise, ends not moved), and two arcs end
     /// to end, and an arc and a line, still meet once read: the reader welds the ends it works out to the corners at them.
     #[test]
@@ -3465,7 +3508,8 @@ mod tests {
         assert!(w.left_out.is_empty(), "{:?}", w.left_out);
         assert_eq!(w.text.matches("\n420\n13132850\n").count(), 4, "the L as four triangles, each with its colour");
         assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n1\n420\n16711680\n"), "red is colour number 1: {}", w.text);
-        assert_eq!(w.text.matches("\n62\n").count(), 5, "the square has none");
+        assert_eq!(w.text.matches("\n62\n").count(), 6, "four for the L, one for the triangle, one for the square");
+        assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n7\n10\n8\n"), "the square has no paint: colour 7, not its layer's: {}", w.text);
         let back = read(w.text.as_bytes()).unwrap().scene.root.mesh;
         assert_eq!(shapes(&back), shapes(&m));
         let mut painted: Vec<(usize, Option<[u8; 3]>)> =

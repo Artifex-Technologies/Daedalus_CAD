@@ -70,8 +70,9 @@ pub enum UiAction {
     Outliner,
     OutlinerPick(usize),
     /// Window > Layers and Window > Scenes: their panels, open or shut. The layer panel: add one, rename or delete one (what
-    /// is on it goes to Layer0), switch one on or off, make one current, move the selection onto one. The name typed is in
-    /// `UiView::text_out`. The scene panel: save one, go to one, update one, rename or delete one.
+    /// is on it goes to Layer0), switch one on or off, make one current, move the selection onto one, give one a colour.
+    /// The name typed is in `UiView::text_out`. The scene panel (and the scene tabs over the view): save one, go to one,
+    /// update one, rename or delete one.
     Layers,
     LayerAdd,
     LayerRename(usize),
@@ -79,6 +80,9 @@ pub enum UiAction {
     LayerVisible(usize, bool),
     LayerCurrent(usize),
     LayerAssign(usize),
+    LayerColor(usize, [u8; 3]),
+    /// View > Colour by Layer (and the Layers panel's switch): faces drawn in their layer's colour, on or off.
+    ColorByLayer,
     Scenes,
     SceneAdd,
     SceneGo(usize),
@@ -346,11 +350,13 @@ pub struct UiView<'a> {
     /// The Outliner is open, and its rows: depth, name, component, selected, open for editing.
     pub outliner_open: bool,
     pub outline: Vec<(usize, String, bool, bool, bool)>,
-    /// The Layers panel: open, each layer's name and whether it is on, and the current one. The Scenes panel: open, their
-    /// names, and the one last gone to. `text_out` takes what is typed in their name boxes.
+    /// The Layers panel: open, each layer's name, whether it is on and its colour, the current one, and whether faces are
+    /// drawn in their layer's colour. The Scenes panel: open, their names, and the one last gone to. `text_out` takes what
+    /// is typed in their name boxes.
     pub layers_open: bool,
-    pub layers: Vec<(String, bool)>,
+    pub layers: Vec<(String, bool, [u8; 3])>,
     pub current_layer: usize,
+    pub color_by_layer: bool,
     pub scenes_open: bool,
     pub scenes: Vec<String>,
     pub scene_now: Option<usize>,
@@ -1003,6 +1009,11 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     actions.push(UiAction::BackEdges);
                     ui.close_menu();
                 }
+                let mut by_layer = v.color_by_layer;
+                if ui.checkbox(&mut by_layer, "Colour by Layer").clicked() {
+                    actions.push(UiAction::ColorByLayer);
+                    ui.close_menu();
+                }
                 if v.sections.len() > 1 {
                     ui.menu_button("Section Planes", |ui| {
                         if ui.radio(!v.sections.contains(&true), "None cuts").clicked() {
@@ -1313,6 +1324,8 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
     {
         tray(ctx, v, &mut actions);
     }
+    // the scene tabs along the top of the view, as SketchUp has them (after the tray, so they span the view alone)
+    crate::layersui::scene_tabs(ctx, &v.scenes, v.scene_now, &mut actions);
     actions
 }
 

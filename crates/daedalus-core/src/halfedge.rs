@@ -34,6 +34,8 @@ pub enum TopologyError {
     ZeroDistance,
     /// Pushing the face would take it through other faces of its own solid (and not out the other side of the whole solid).
     PushedThrough,
+    /// What was asked for is on a layer that is switched off (it is not shown, so it cannot be opened or picked).
+    LayerOff,
     /// The face would land against other faces so that more than two faces meet at an edge (two blocks touching along an edge
     /// only), or on faces it cannot be taken apart from: no valid solid.
     NoValidSolid,
@@ -52,6 +54,7 @@ impl fmt::Display for TopologyError {
             TopologyError::DegenerateNormal => write!(f, "face has zero area"),
             TopologyError::ZeroDistance => write!(f, "distance must be non-zero"),
             TopologyError::PushedThrough => write!(f, "the face would pass through other faces of the solid"),
+            TopologyError::LayerOff => write!(f, "it is on a layer that is switched off"),
             TopologyError::NoValidSolid => write!(
                 f,
                 "the face would land on other faces so that no valid solid is left: more than two faces would meet at an edge, \
