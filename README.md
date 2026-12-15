@@ -141,7 +141,7 @@ no source from those projects is used.
 - Modify: move, rotate, scale, offset, follow-me, eraser
 - Groups and components (shared definitions)
 - Materials and styles, edge rendering, section planes
-- Solid operations (Solid Tools; Outer Shell takes any number of solids) and a watertightness guard (Solid Inspector)
+- Solid operations (Solid Tools; Outer Shell, Union and Intersect take a selection of any number of solids; Subtract, Trim and Split take two at a time) and a watertightness guard (Solid Inspector)
 - Native save format; SKP read through `skp-convert` instead of the SDK
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry)

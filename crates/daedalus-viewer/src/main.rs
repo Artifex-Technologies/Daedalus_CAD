@@ -2112,8 +2112,8 @@ impl State {
             self.after_edit();
             return;
         }
-        // Solid Tools: a solid group or component, then another
-        if let Some(kind) = self.tools.tool.solid() {
+        // Solid Tools: a solid group or component, then another; or a selection of several (`Tools::solid_click`)
+        if self.tools.tool.solid().is_some() {
             if self.readonly.is_some() {
                 return;
             }
@@ -2121,51 +2121,7 @@ impl State {
                 self.message = Some("Click a group or component that is a solid.".into());
                 return;
             };
-            // Outer Shell over a selection of two or more groups: the clicked one joins them
-            if kind == daedalus_core::model::SolidTool::OuterShell && self.tools.instances.len() >= 2 {
-                self.tools.solid_first = None;
-                let mut members = self.tools.instances.clone();
-                members.push(inst);
-                match self.model.outer_shell(&members) {
-                    Ok(made) => {
-                        self.tools.model_changed();
-                        self.tools.instances = vec![made];
-                        self.message = Some("Outer Shell: one solid group.".into());
-                    }
-                    Err(e) => {
-                        self.tools.instances.clear();
-                        self.message = Some(format!("Outer Shell: {e}."));
-                    }
-                }
-                self.after_edit();
-                return;
-            }
-            match self.tools.solid_first {
-                None => {
-                    self.tools.solid_first = Some(inst);
-                    self.tools.selected.clear();
-                    self.tools.edges.clear();
-                    self.tools.instances = vec![inst];
-                    self.message = None;
-                }
-                Some(first) => {
-                    self.tools.solid_first = None;
-                    match self.model.solid_tool(first, inst, kind) {
-                        Ok(made) => {
-                            self.tools.model_changed();
-                            self.tools.instances = made.clone();
-                            self.message = Some(match made.len() {
-                                1 => format!("{}: one solid group.", self.tools.tool.label()),
-                                n => format!("{}: {n} solid groups.", self.tools.tool.label()),
-                            });
-                        }
-                        Err(e) => {
-                            self.tools.instances.clear();
-                            self.message = Some(format!("{}: {e}.", self.tools.tool.label()));
-                        }
-                    }
-                }
-            }
+            self.message = self.tools.solid_click(&mut self.model, inst);
             self.after_edit();
             return;
         }
