@@ -588,65 +588,15 @@ impl Mesh {
             // the group's border: directed edges whose reverse is not in it (the seams inside cancel out)
             let directed: HashSet<(u32, u32)> =
                 members.iter().flat_map(|&f| self.loops(f).flat_map(|r| (0..r.len()).map(move |i| (r[i], r[(i + 1) % r.len()])))).collect();
-            let mut outs: HashMap<u32, Vec<u32>> = HashMap::new();
-            for &(a, b) in &directed {
-                if !directed.contains(&(b, a)) {
-                    outs.entry(a).or_default().push(b);
-                }
-            }
-            if outs.is_empty() {
+            let border: Vec<(u32, u32)> = directed.iter().copied().filter(|&(a, b)| !directed.contains(&(b, a))).collect();
+            if border.is_empty() {
                 continue;
             }
             // the outline is the loop wound like the pieces (largest area that way); the rest are holes
             // (from a piece with an area: one of no area has no plane)
             let with_area = members.iter().copied().find(|&f| !flat[f]).unwrap_or(members[0]);
             let n = crate::imprint::face_plane(self, &self.faces[with_area]).map(|(n, _)| n).unwrap_or([0.0, 0.0, 1.0]);
-            // the border in loops. Where loops touch at a corner (two holes meeting at a point, as letters in a hatch do),
-            // the corner has two ways on: take the one turning least counter-clockwise from the way back, about the pieces'
-            // normal, which keeps the face on the left and each loop to itself
-            let at_pos = |v: u32| self.positions[v as usize];
-            let pick = |prev: u32, at: u32, ways: &[u32]| -> Option<u32> {
-                let (o, b) = (at_pos(at), at_pos(prev));
-                let back = [b[0] - o[0], b[1] - o[1], b[2] - o[2]];
-                let turn = |w: u32| {
-                    let q = at_pos(w);
-                    let d = [q[0] - o[0], q[1] - o[1], q[2] - o[2]];
-                    let c = [back[1] * d[2] - back[2] * d[1], back[2] * d[0] - back[0] * d[2], back[0] * d[1] - back[1] * d[0]];
-                    let a = (c[0] * n[0] + c[1] * n[1] + c[2] * n[2]).atan2(back[0] * d[0] + back[1] * d[1] + back[2] * d[2]);
-                    if a <= 0.0 {
-                        a + std::f64::consts::TAU
-                    } else {
-                        a
-                    }
-                };
-                ways.iter().copied().min_by(|&x, &y| turn(x).total_cmp(&turn(y)).then(x.cmp(&y)))
-            };
-            let mut unused: HashSet<(u32, u32)> = outs.iter().flat_map(|(&a, bs)| bs.iter().map(move |&b| (a, b))).collect();
-            let mut loops: Vec<Vec<u32>> = Vec::new();
-            let mut broken = false;
-            while let Some(&(start, first_to)) = unused.iter().min() {
-                unused.remove(&(start, first_to));
-                let mut lp = vec![start];
-                let (mut prev, mut at) = (start, first_to);
-                while at != start {
-                    lp.push(at);
-                    let ways: Vec<u32> =
-                        outs.get(&at).map(|w| w.iter().copied().filter(|&w| unused.contains(&(at, w))).collect()).unwrap_or_default();
-                    let Some(w) = pick(prev, at, &ways) else {
-                        broken = true;
-                        break;
-                    };
-                    unused.remove(&(at, w));
-                    (prev, at) = (at, w);
-                }
-                if broken {
-                    break;
-                }
-                loops.push(lp);
-            }
-            if broken {
-                continue;
-            }
+            let Some(mut loops) = border_loops(&self.positions, &border, n) else { continue };
             // twice the area, signed by the way round it runs about the pieces' normal
             let area = |r: &Vec<u32>| {
                 let mut s = [0.0f64; 3];
@@ -757,6 +707,51 @@ impl Mesh {
             *l = l.map(|v| map[v as usize]);
         }
     }
+}
+
+/// The loops the directed edges `border` make, each edge used once, about the normal `n` (the side the face they bound faces).
+/// Where loops touch at a corner (two holes meeting at a point, as letters in a hatch do), the corner has two ways on: the
+/// one turning least counter-clockwise from the way back is taken, which keeps the face on the left and each loop to itself.
+/// None when an edge leads to a corner with no way on.
+pub(crate) fn border_loops(positions: &[[f64; 3]], border: &[(u32, u32)], n: [f64; 3]) -> Option<Vec<Vec<u32>>> {
+    use std::collections::{BTreeSet, HashMap};
+    let mut outs: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(a, b) in border {
+        outs.entry(a).or_default().push(b);
+    }
+    let at_pos = |v: u32| positions[v as usize];
+    let pick = |prev: u32, at: u32, ways: &[u32]| -> Option<u32> {
+        let (o, b) = (at_pos(at), at_pos(prev));
+        let back = [b[0] - o[0], b[1] - o[1], b[2] - o[2]];
+        let turn = |w: u32| {
+            let q = at_pos(w);
+            let d = [q[0] - o[0], q[1] - o[1], q[2] - o[2]];
+            let c = [back[1] * d[2] - back[2] * d[1], back[2] * d[0] - back[0] * d[2], back[0] * d[1] - back[1] * d[0]];
+            let a = (c[0] * n[0] + c[1] * n[1] + c[2] * n[2]).atan2(back[0] * d[0] + back[1] * d[1] + back[2] * d[2]);
+            if a <= 0.0 {
+                a + std::f64::consts::TAU
+            } else {
+                a
+            }
+        };
+        ways.iter().copied().min_by(|&x, &y| turn(x).total_cmp(&turn(y)).then(x.cmp(&y)))
+    };
+    let mut unused: BTreeSet<(u32, u32)> = border.iter().copied().collect();
+    let mut loops: Vec<Vec<u32>> = Vec::new();
+    while let Some((start, first_to)) = unused.pop_first() {
+        let mut lp = vec![start];
+        let (mut prev, mut at) = (start, first_to);
+        while at != start {
+            lp.push(at);
+            let ways: Vec<u32> =
+                outs.get(&at).map(|w| w.iter().copied().filter(|&w| unused.contains(&(at, w))).collect()).unwrap_or_default();
+            let w = pick(prev, at, &ways)?;
+            unused.remove(&(at, w));
+            (prev, at) = (at, w);
+        }
+        loops.push(lp);
+    }
+    Some(loops)
 }
 
 /// Puts face `f` on `layer` in a sparse list of faces' layers (Layer0 is the rest).
