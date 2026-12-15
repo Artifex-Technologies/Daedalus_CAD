@@ -1,17 +1,18 @@
+use crate::halfedge::KeptMesh;
 use crate::scene::{Context, Definition, Instance, InstanceId, Layer, Notes, Page, PageCamera, Piece, Scene, Texture, Xform};
 use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError};
 use std::sync::Arc;
 
 /// Merges coplanar faces of `m` in place, those for which `touched` holds (by face index) with their neighbours; returns
 /// where `face` went (or `face` when nothing could be rebuilt).
-fn merge_in_place(m: &mut HalfEdgeMesh, face: usize, touched: impl Fn(usize) -> bool) -> usize {
+fn merge_in_place(m: &mut HalfEdgeMesh, face: Option<usize>, touched: impl Fn(usize) -> bool) -> Option<usize> {
     let mesh = m.to_mesh();
     let flags: Vec<bool> = (0..mesh.faces.len()).map(touched).collect();
     let (merged, map) = crate::merge::merge_coplanar_touching(&mesh, mesh.tolerance(), &flags);
     match HalfEdgeMesh::from_mesh(&merged) {
         Ok(h) => {
             *m = h;
-            map.get(face).copied().unwrap_or(face)
+            face.map(|f| map.get(f).copied().unwrap_or(f))
         }
         // never expected; the push stays as it was rather than being undone
         Err(_) => face,
@@ -20,12 +21,36 @@ fn merge_in_place(m: &mut HalfEdgeMesh, face: usize, touched: impl Fn(usize) -> 
 
 /// Push/Pull of `face` by `distance`, then what it made merged with the faces in its plane (a box's top pulled again leaves no
 /// seam round the sides): the one edit behind the commit and the preview. Only the pushed face and the faces the push made
-/// (new identities) are merged, so a line drawn elsewhere stays.
-fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<usize, TopologyError> {
+/// (new identities) are merged, so a line drawn elsewhere stays. Made on the faces near the push alone
+/// ([`HalfEdgeMesh::edit_near`]) unless it would cross a face on its way: what that does (refused, through the solid and out
+/// the other side, landed on another solid) depends on the whole of the solids involved. Returns where the face pushed
+/// went, None when it is gone (pushed flat onto a face with the same corners): then only what the push made is merged.
+fn pushed(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<Option<usize>, TopologyError> {
+    match push_near(m, face, distance) {
+        Some(f) => Ok(f),
+        None => pushed_whole(m, face, distance),
+    }
+}
+
+/// [`pushed`] on the faces near the push; None, and the mesh as it was, when it is not made there.
+pub(crate) fn push_near(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Option<Option<usize>> {
+    let region = m.push_region(face, distance)?;
+    let (f, part) = m.edit_near(region, |p, part| {
+        let f = part.of(face)?;
+        if p.push_crosses(f, distance) {
+            return None;
+        }
+        pushed_whole(p, f, distance).ok()
+    })?;
+    Some(f.map(|f| part.placed(f)))
+}
+
+/// [`pushed`] on the whole mesh.
+pub(crate) fn pushed_whole(m: &mut HalfEdgeMesh, face: usize, distance: f64) -> Result<Option<usize>, TopologyError> {
     let before: std::collections::HashSet<crate::FaceId> = m.face_ids().iter().copied().filter(|&id| id != 0).collect();
-    let f = m.push_pull(face, distance)?;
+    let f = m.push_pull_to(face, distance)?;
     let ids: Vec<crate::FaceId> = (0..m.face_count()).map(|i| m.face_id(i)).collect();
-    Ok(merge_in_place(m, f, |i| i == f || ids.get(i).is_none_or(|id| *id == 0 || !before.contains(id))))
+    Ok(merge_in_place(m, f, |i| Some(i) == f || ids.get(i).is_none_or(|id| *id == 0 || !before.contains(id))))
 }
 
 /// The openings the instances `ids` of the open context cut, taken away (they are being erased).
@@ -273,8 +298,8 @@ fn apply_dynamic(scene: &mut Scene, open: &[usize], def: usize) -> Result<(), St
 /// The editable document: the geometry being edited, the rest of the scene (groups, components, notes), and an undo/redo
 /// history.
 ///
-/// Every edit is one atomic history step; a failed edit leaves the model untouched. History stores whole snapshots, which
-/// is simple and correct; it should move to diffs/commands once models get large.
+/// Every edit is one atomic history step; a failed edit leaves the model untouched. A step keeps the model as it was in
+/// parts shared with the step before it (see [`Snapshot`]), so it costs what the edit changed.
 ///
 /// While a group or component is open for editing, [`Model::mesh`] is its inside, in model coordinates (placed where the
 /// instance stands), so every tool works on it the same way; it goes back into the definition when it is closed.
@@ -315,11 +340,12 @@ fn fresh_revision() -> u64 {
 
 /// One undo step: the model as it was, kept in parts. A part an edit did not change is the very one the step before holds
 /// (an `Arc`, found by comparing with it), so a step costs what the edit changed: a group moved or a note added copies no
-/// mesh, an edit of the loose geometry copies no group's.
+/// mesh, an edit of the loose geometry copies no group's. The geometry being edited is kept in chunks shared the same way
+/// ([`KeptMesh`]), so an edit of a few faces of a big group copies the chunks holding them.
 #[derive(Debug, Clone)]
 struct Snapshot {
     /// The geometry being edited.
-    mesh: Arc<HalfEdgeMesh>,
+    mesh: Arc<KeptMesh>,
     /// The scene, a part each (the open context's own mesh in `root_mesh` or a definition is stale while it is open).
     root_mesh: Arc<Mesh>,
     root_instances: Arc<Vec<Instance>>,
@@ -381,16 +407,14 @@ fn nothing() -> TopologyError {
     TopologyError::FaceOutOfRange(usize::MAX)
 }
 
-/// Paint Bucket on faces: `faces` of `m` painted `color` (None: the default material).
+/// Paint Bucket on faces: `faces` of `m` painted `color` (None: the default material), in place.
 fn paint_faces(m: &mut HalfEdgeMesh, faces: &[usize], color: Option<Paint>) -> Result<(), TopologyError> {
-    let mut mesh = m.to_mesh();
-    for &f in faces {
-        if f >= mesh.faces.len() {
-            return Err(TopologyError::FaceOutOfRange(f));
-        }
-        mesh.set_color(f, color);
+    if let Some(&f) = faces.iter().find(|&&f| f >= m.face_count()) {
+        return Err(TopologyError::FaceOutOfRange(f));
     }
-    *m = HalfEdgeMesh::from_mesh(&mesh)?;
+    for &f in faces {
+        m.set_color(f, color);
+    }
     Ok(())
 }
 
@@ -560,8 +584,12 @@ impl Model {
     fn snapshot(&mut self) -> Snapshot {
         let b = self.base.as_ref();
         let sc = &self.scene;
+        let kept = KeptMesh::keep(&self.mesh, b.map(|b| &*b.mesh));
         let snap = Snapshot {
-            mesh: shared(&self.mesh, b.map(|b| &b.mesh)),
+            mesh: match b {
+                Some(b) if kept.same(&b.mesh) => b.mesh.clone(),
+                _ => Arc::new(kept),
+            },
             root_mesh: shared(&sc.root.mesh, b.map(|b| &b.root_mesh)),
             root_instances: shared(&sc.root.instances, b.map(|b| &b.root_instances)),
             defs: sc.defs.iter().enumerate().map(|(i, d)| shared(d, b.and_then(|b| b.defs.get(i)))).collect(),
@@ -580,7 +608,7 @@ impl Model {
         // the current layer is not part of the history: it stays the layer it is, wherever undo puts it (a snapshot restored
         // is one step away)
         let layers = self.scene.layers.clone();
-        put(&mut self.mesh, &s.mesh);
+        s.mesh.put(&mut self.mesh);
         let sc = &mut self.scene;
         put(&mut sc.root.mesh, &s.root_mesh);
         put(&mut sc.root.instances, &s.root_instances);
@@ -679,7 +707,8 @@ impl Model {
         let cur = self.current_layer();
         if makes && cur != 0 && self.open == before.open {
             // faces: the new ones still on Layer0
-            let old: std::collections::HashSet<crate::FaceId> = before.mesh.face_ids().iter().copied().collect();
+            let was = before.mesh.mesh();
+            let old: std::collections::HashSet<crate::FaceId> = was.face_ids().iter().copied().collect();
             let mut new: Vec<usize> =
                 (0..self.mesh.face_count()).filter(|&f| !old.contains(&self.mesh.face_id(f)) && self.mesh.layer_of(f) == 0).collect();
             // an edge is known by its ends' identities (one without is known by none)
@@ -687,7 +716,7 @@ impl Model {
                 let (x, y) = (m.vertex_id(a), m.vertex_id(b));
                 (x != 0 && y != 0).then_some([x.min(y), x.max(y)])
             };
-            let was = before.mesh.to_mesh();
+            let was = was.to_mesh();
             let there: std::collections::HashSet<[crate::VertexId; 2]> =
                 was.all_edges().into_iter().filter_map(|e| edge_key(&was, e)).collect();
             let not_there = |&[a, b]: &[u32; 2]| !there.contains(&self.mesh.edge_id([a, b]));
@@ -2113,15 +2142,7 @@ impl Model {
         if points.len() < 3 {
             return Err(TopologyError::DegenerateFace(self.mesh.face_count()));
         }
-        self.edit(|m| {
-            let mut made = None;
-            for i in 0..points.len() {
-                if let Some(f) = m.add_line(points[i], points[(i + 1) % points.len()])? {
-                    made = Some(f);
-                }
-            }
-            Ok(made)
-        })
+        self.edit(|m| m.add_outline(points))
     }
 
     /// The arc or circle the edge `a`-`b` of the open context belongs to, if any (see [`crate::curve`]).
@@ -2422,9 +2443,9 @@ impl Model {
     }
 
     /// Pushes or pulls a face, then merges coplanar faces as SketchUp does (pushing a face of a solid again leaves no seam).
-    /// Returns the pushed face's index after the merge.
+    /// Returns the pushed face's index after the merge (0 when it is gone: pushed flat onto a face with the same corners).
     pub fn push_pull(&mut self, face: usize, distance: f64) -> Result<usize, TopologyError> {
-        self.edit(|m| pushed(m, face, distance))
+        self.edit(|m| Ok(pushed(m, face, distance)?.unwrap_or(0)))
     }
 
     /// The mesh a push/pull of `face` by `distance` would leave (the live drag's preview), made by the very code the commit runs.
@@ -2438,14 +2459,14 @@ impl Model {
     pub fn merge_coplanar(&mut self) -> Result<usize, TopologyError> {
         // nothing to merge: no step is made (an empty one, taken back, would still have cleared Redo)
         let mut probe = self.mesh.clone();
-        merge_in_place(&mut probe, 0, |_| true);
+        merge_in_place(&mut probe, None, |_| true);
         // a merge joins faces or takes out points on a straight run: neither, and nothing changed
         if probe.face_count() == self.mesh.face_count() && probe.vertex_count() == self.mesh.vertex_count() {
             return Ok(0);
         }
         let before = self.mesh.face_count();
         let n = self.edit(|m| {
-            merge_in_place(m, 0, |_| true);
+            merge_in_place(m, None, |_| true);
             Ok(before - m.face_count())
         })?;
         Ok(n)
@@ -2782,6 +2803,49 @@ mod tests {
         m.push_pull(inner, -1.0).unwrap();
         assert!(m.mesh().is_closed());
         assert!((m.mesh().signed_volume() - 28.0).abs() < 1e-3, "{}", m.mesh().signed_volume());
+    }
+
+    #[test]
+    fn a_box_pushed_flat_leaves_the_faces_elsewhere_as_they_were() {
+        let mut m = Model::new();
+        // a rectangle split in two by a line (the first faces of the model)
+        m.add_rectangle([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.add_line([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        assert_eq!((m.mesh().face_count(), m.mesh().edge_count()), (2, 7));
+        // a box elsewhere, its top pushed down onto its bottom: the box goes, and nothing else changes
+        let f = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let top = m.push_pull(f, 1.0).unwrap();
+        m.push_pull(top, -1.0).unwrap();
+        assert_eq!((m.mesh().face_count(), m.mesh().edge_count()), (2, 7));
+    }
+
+    #[test]
+    fn a_bump_pushed_back_into_its_opening_leaves_a_rectangle_drawn_on_another_box_as_it_was() {
+        let square = |m: &mut Model, x: f64, z: f64| {
+            let sq = [[x + 1.0, 1.0, z], [x + 3.0, 1.0, z], [x + 3.0, 3.0, z], [x + 1.0, 3.0, z]];
+            (0..4).fold(None, |made, i| m.add_line(sq[i], sq[(i + 1) % 4]).unwrap().or(made)).expect("the square closed")
+        };
+        let mut m = Model::new();
+        // two boxes, a rectangle drawn on each one's top
+        for x in [0.0, 10.0] {
+            let f = m.add_rectangle([x, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]).unwrap();
+            m.push_pull(f, 2.0).unwrap();
+            square(&mut m, x, 2.0);
+        }
+        let drawn = |m: &Model| (0..m.mesh().face_count()).filter(|&f| m.mesh().has_holes(f)).count();
+        assert_eq!((m.mesh().face_count(), drawn(&m)), (14, 2));
+        // the second rectangle pulled up and pushed back down: it lands in its opening and closes it, as in SketchUp
+        let at = |m: &Model, x: f64, z: f64| {
+            m.mesh().pick_face([x, 2.0, 10.0], [0.0, 0.0, -1.0]).filter(|&(_, t)| (t - 10.0 + z).abs() < 1e-9).unwrap().0
+        };
+        let up = m.push_pull(at(&m, 12.0, 2.0), 0.5).unwrap();
+        assert_eq!(m.mesh().face_normal(up), [0.0, 0.0, 1.0]);
+        m.push_pull(at(&m, 12.0, 2.5), -0.5).unwrap();
+        // the first box's rectangle is still there, its own face in the top's opening
+        assert_eq!((m.mesh().face_count(), drawn(&m)), (13, 1));
+        assert!(m.mesh().has_holes(at(&m, 0.5, 2.0)));
+        assert_eq!(m.mesh().face_vertices(at(&m, 2.0, 2.0)).len(), 4);
+        assert!((m.mesh().signed_volume() - 64.0).abs() < 1e-9);
     }
 
     #[test]
@@ -3144,6 +3208,77 @@ mod tests {
             assert!(m.redo());
         }
         assert_eq!(m.document(), before);
+    }
+
+    /// A flat sheet of `n` x `n` square faces 1 apart.
+    fn sheet(n: u32) -> Mesh {
+        let mut m = Mesh::new();
+        for j in 0..=n {
+            for i in 0..=n {
+                m.add_vertex([i as f64, j as f64, 0.0]);
+            }
+        }
+        let at = |i: u32, j: u32| j * (n + 1) + i;
+        for j in 0..n {
+            for i in 0..n {
+                m.add_face(vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn an_edit_inside_a_big_group_keeps_for_undo_only_the_chunks_of_the_geometry_it_changed() {
+        let mut m = Model::new();
+        let g = m.place_group(&sheet(100), false).unwrap();
+        m.open(g).unwrap();
+        let whole = KeptMesh::keep(m.mesh(), None).bytes_apart_from(&KeptMesh::keep(&HalfEdgeMesh::default(), None));
+        let (start, steps) = (m.document(), m.undo.len());
+        let face = |m: &Model, x: f64, y: f64| m.mesh().pick_face([x, y, 10.0], [0.0, 0.0, -1.0]).unwrap().0;
+        type Edit<'a> = &'a dyn Fn(&mut Model);
+        let edits: [(&str, Edit); 8] = [
+            ("paint", &|m| m.paint(&[face(m, 20.5, 20.5)], Some([200, 40, 30].into())).unwrap()),
+            ("push/pull", &|m| {
+                m.push_pull(face(m, 50.5, 50.5), 1.0).unwrap();
+            }),
+            ("a line across a face", &|m| {
+                m.add_line([70.5, 30.0, 0.0], [70.5, 31.0, 0.0]).unwrap();
+            }),
+            ("a line into a face", &|m| {
+                m.add_line([30.5, 70.0, 0.0], [30.5, 70.5, 0.0]).unwrap();
+            }),
+            ("a rectangle in a face", &|m| {
+                m.add_outline(&[[60.2, 60.2, 0.0], [60.8, 60.2, 0.0], [60.8, 60.6, 0.0], [60.2, 60.6, 0.0]]).unwrap();
+            }),
+            ("hide", &|m| {
+                m.hide(&[face(m, 40.5, 40.5)], &[], &[]).unwrap();
+            }),
+            ("erase", &|m| m.erase_face(face(m, 80.5, 80.5)).unwrap()),
+            ("move a corner", &|m| {
+                let v = m.mesh().positions.iter().position(|&p| p == [10.0, 90.0, 0.0]).unwrap() as u32;
+                m.transform_vertices(&[v], |p| [p[0], p[1], 0.5]).unwrap();
+            }),
+        ];
+        for (name, edit) in edits {
+            edit(&mut m);
+            // the next step holds the model after the edit: what it holds apart from the step before is what the edit changed
+            m.edit_notes(|n| n.guides.push(crate::scene::Guide::Point([0.0; 3])));
+            let k = m.undo.len() - 1;
+            let changed = m.undo[k].0.mesh.bytes_apart_from(&m.undo[k - 1].0.mesh);
+            assert!(changed * 8 < whole, "{name}: {changed} bytes of {whole} copied");
+        }
+        assert_eq!(
+            (m.mesh().face_count(), m.mesh().lines.len()),
+            (10_000 + 4 + 1 + 1 - 1, 1),
+            "the push's walls, the line's half, the rectangle, the face erased; the line into a face"
+        );
+        let end = m.document();
+        while m.undo.len() > steps {
+            m.undo();
+        }
+        assert_eq!(m.document(), start);
+        while m.redo() {}
+        assert_eq!(m.document(), end);
     }
 
     #[test]
@@ -3570,6 +3705,27 @@ mod tests {
         let steps = m.undo.len();
         assert!(m.hide(&[], &[[0, 0]], &[]).is_err());
         assert_eq!(m.undo.len(), steps);
+    }
+
+    #[test]
+    fn hide_finds_an_edge_by_its_ends_either_way_round_and_refuses_what_is_no_edge() {
+        let mut m = Model::new();
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.add_line([3.0, 0.0, 0.0], [4.0, 0.0, 0.0]).unwrap();
+        let corner = |m: &Model, p: [f64; 3]| m.mesh().positions.iter().position(|&q| q == p).unwrap() as u32;
+        let (a, b, c) = (corner(&m, [0.0; 3]), corner(&m, [1.0, 0.0, 0.0]), corner(&m, [1.0, 1.0, 0.0]));
+        let (p, q) = (corner(&m, [3.0, 0.0, 0.0]), corner(&m, [4.0, 0.0, 0.0]));
+        // the square's diagonal, and corners that are not there
+        let steps = m.undo.len();
+        assert!(m.hide(&[], &[[a, b], [a, c]], &[]).is_err());
+        assert!(m.hide(&[], &[[999, 1000]], &[]).is_err());
+        assert_eq!(m.undo.len(), steps);
+        m.hide(&[f], &[[b, a], [q, p]], &[]).unwrap();
+        let h = m.mesh();
+        assert!(h.hide_flag(f) && h.edge_hide_flag(a, b) && h.edge_hide_flag(p, q) && !h.edge_hide_flag(b, c));
+        m.unhide(&[f], &[[a, b]], &[]).unwrap();
+        let h = m.mesh();
+        assert!(!h.hide_flag(f) && !h.edge_hide_flag(a, b) && h.edge_hide_flag(p, q));
     }
 
     #[test]

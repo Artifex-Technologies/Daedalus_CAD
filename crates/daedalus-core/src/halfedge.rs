@@ -3,7 +3,30 @@ use crate::Mesh;
 use std::collections::HashMap;
 use std::fmt;
 
+mod kept;
+mod near;
+pub(crate) use kept::KeptMesh;
+
 const NONE: u32 = u32::MAX;
+
+/// A line drawn by [`HalfEdgeMesh::draw_line`]: the face it split off last, if any, the ends of the loose lines it added,
+/// and the tolerance it was drawn with.
+struct Drawn {
+    made: Option<usize>,
+    ends: Vec<[u32; 2]>,
+    tol: f64,
+}
+
+/// A box as (min, max).
+type Bounds = ([f64; 3], [f64; 3]);
+
+/// How many times lines drawn on a part ([`HalfEdgeMesh::edit_near`]) are drawn again on a wider part when a search for a
+/// loop went past it, before they are drawn on the whole mesh.
+const WIDER: usize = 3;
+
+/// A search for a loop, made on a part of a mesh ([`HalfEdgeMesh::edit_near`]), came to a corner outside the part's
+/// [`near::Part::whole_within`]: the part may not have all its lines and edges, so the edit needs the whole mesh.
+struct Beyond;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HalfEdge {
@@ -359,6 +382,21 @@ impl HalfEdgeMesh {
         if points.len() < 3 {
             return Err(TopologyError::DegenerateFace(self.face_count()));
         }
+        match self.polygon_near(points) {
+            Some(face) => Ok(face),
+            None => self.add_polygon_whole(points),
+        }
+    }
+
+    /// [`HalfEdgeMesh::add_polygon`] on the faces near it; None, and the mesh as it was, when it is not made there.
+    fn polygon_near(&mut self, points: &[[f64; 3]]) -> Option<usize> {
+        let region = crate::mesh::bounds_of(points.iter()).map(|(lo, hi)| [lo, hi])?;
+        let (face, part) = self.edit_near(region, |p, _| p.add_polygon_whole(points).ok())?;
+        Some(part.placed(face))
+    }
+
+    /// [`HalfEdgeMesh::add_polygon`] on the whole mesh.
+    fn add_polygon_whole(&mut self, points: &[[f64; 3]]) -> Result<usize, TopologyError> {
         let mut m = self.to_mesh();
         let base = m.positions.len() as u32;
         m.positions.extend_from_slice(points);
@@ -369,6 +407,20 @@ impl HalfEdgeMesh {
             return Err(TopologyError::DegenerateNormal);
         }
         Ok(face)
+    }
+
+    /// Paints face `face` (None: back to the default material).
+    pub fn set_color(&mut self, face: usize, c: Option<crate::Paint>) {
+        if self.colors.len() <= face {
+            if c.is_none() {
+                return;
+            }
+            self.colors.resize(face + 1, None);
+        }
+        self.colors[face] = c;
+        while self.colors.last() == Some(&None) {
+            self.colors.pop();
+        }
     }
 
     /// Whether face `face` is not shown: hidden, or on a layer that is switched off.
@@ -406,25 +458,56 @@ impl HalfEdgeMesh {
         crate::mesh::edge_layer_of(&self.edge_layers, a, b)
     }
 
-    /// Hides (`hide`) or shows the given faces and edges (face edges or loose lines, as vertex pairs).
+    /// Hides (`hide`) or shows the given faces and edges (face edges or loose lines, as vertex pairs), in place.
     pub fn set_hidden(&mut self, faces: &[usize], edges: &[[u32; 2]], hide: bool) -> Result<(), TopologyError> {
         if let Some(&f) = faces.iter().find(|&&f| f >= self.faces.len()) {
             return Err(TopologyError::FaceOutOfRange(f));
         }
-        let mut m = self.to_mesh();
-        let there: std::collections::HashSet<(u32, u32)> = m.all_edges().into_iter().collect();
-        if let Some(&[a, b]) = edges.iter().find(|&&[a, b]| !there.contains(&(a.min(b), a.max(b)))) {
+        if let Some([a, b]) = self.missing_edge(edges) {
             return Err(TopologyError::NonManifoldEdge { from: a, to: b });
         }
         for &f in faces {
-            m.set_hidden(f, hide);
+            if self.hidden.len() <= f {
+                if !hide {
+                    continue;
+                }
+                self.hidden.resize(f + 1, false);
+            }
+            self.hidden[f] = hide;
+        }
+        while self.hidden.last() == Some(&false) {
+            self.hidden.pop();
         }
         for &[a, b] in edges {
-            m.set_edge_hidden(a, b, hide);
+            self.hidden_edges.retain(|&[x, y]| !((x == a && y == b) || (x == b && y == a)));
+            if hide {
+                self.hidden_edges.push([a.min(b), a.max(b)]);
+            }
         }
-        self.hidden = m.hidden;
-        self.hidden_edges = m.hidden_edges;
         Ok(())
+    }
+
+    /// The first of `edges` (vertex pairs) that is neither a face's edge nor a loose line, if any.
+    fn missing_edge(&self, edges: &[[u32; 2]]) -> Option<[u32; 2]> {
+        if edges.is_empty() {
+            return None;
+        }
+        let key = |a: u32, b: u32| (a.min(b), a.max(b));
+        let mut missing: std::collections::HashSet<(u32, u32)> = edges.iter().map(|&[a, b]| key(a, b)).collect();
+        // only the half-edges from an end of one of them are looked up
+        let mut end = vec![false; self.positions.len()];
+        for v in edges.iter().flatten() {
+            if let Some(e) = end.get_mut(*v as usize) {
+                *e = true;
+            }
+        }
+        for h in self.half_edges.iter().filter(|h| end[h.origin as usize]) {
+            missing.remove(&key(h.origin, self.half_edges[h.next as usize].origin));
+        }
+        for &[a, b] in &self.lines {
+            missing.remove(&key(a, b));
+        }
+        edges.iter().copied().find(|&[a, b]| missing.contains(&key(a, b)))
     }
 
     /// Removes a face (SketchUp's Eraser on a face). Its edges stay: as a
@@ -433,6 +516,21 @@ impl HalfEdgeMesh {
         if face >= self.faces.len() {
             return Err(TopologyError::FaceOutOfRange(face));
         }
+        match self.erase_near(face) {
+            Some(()) => Ok(()),
+            None => self.erase_face_whole(face),
+        }
+    }
+
+    /// [`HalfEdgeMesh::erase_face`] on the faces near it; None, and the mesh as it was, when it is not made there.
+    fn erase_near(&mut self, face: usize) -> Option<()> {
+        let corners: Vec<[f64; 3]> = self.face_vertices(face).iter().map(|&v| self.positions[v as usize]).collect();
+        let region = crate::mesh::bounds_of(corners.iter()).map(|(lo, hi)| [lo, hi])?;
+        self.edit_near(region, |p, part| p.erase_face_whole(part.of(face)?).ok()).map(|_| ())
+    }
+
+    /// [`HalfEdgeMesh::erase_face`] on the whole mesh.
+    fn erase_face_whole(&mut self, face: usize) -> Result<(), TopologyError> {
         let mut m = self.to_mesh();
         let (ring, holes) = m.remove_face_loops(face);
         let still: std::collections::HashSet<(u32, u32)> = m.edges().into_iter().collect();
@@ -453,22 +551,89 @@ impl HalfEdgeMesh {
     /// loose lines and face edges lying in one plane, becomes a face, as in SketchUp. Returns the face that was made or
     /// split off, if any. A line that is already there (or has no length) changes nothing.
     pub fn add_line(&mut self, a: [f64; 3], b: [f64; 3]) -> Result<Option<usize>, TopologyError> {
-        let mut m = self.to_mesh();
-        let tol = line_tolerance(m.tolerance(), a, b);
-        let (added, split) = crate::imprint::add_segment(&mut m, a, b, tol);
-        *self = Self::from_mesh(&m)?;
-        let mut made = split.then(|| self.face_count() - 1);
-        // each new loose line may close a loop. Closing removes the lines of the loop, any of them, so the others are found
-        // again by their ends (a line that closed into a face is no loose line any more)
-        let ends: Vec<[u32; 2]> = added.iter().filter_map(|&i| self.lines.get(i).copied()).collect();
+        if let Some(made) = self.lines_near(&[a, b], false) {
+            return Ok(made);
+        }
+        let drawn = self.draw_line(a, b)?;
+        Ok(self.close_loops(drawn, None).unwrap_or(None))
+    }
+
+    /// Lines from each of `points` to the next and from the last back to the first, drawn one after the other as
+    /// [`HalfEdgeMesh::add_line`] draws them (the Rectangle, Circle and Polygon tools). Returns the face made last, if any.
+    pub fn add_outline(&mut self, points: &[[f64; 3]]) -> Result<Option<usize>, TopologyError> {
+        if let Some(made) = self.lines_near(points, true) {
+            return Ok(made);
+        }
+        let mut made = None;
+        for i in 0..points.len() {
+            if let Some(f) = self.add_line(points[i], points[(i + 1) % points.len()])? {
+                made = Some(f);
+            }
+        }
+        Ok(made)
+    }
+
+    /// The loops the loose lines `drawn` added may close, closed ([`HalfEdgeMesh::close_loop`]): the face made last, if any.
+    /// Closing removes the lines of the loop, any of them, so the others are found again by their ends (a line that closed
+    /// into a face is no loose line any more). [`Beyond`] when a search goes outside `within` (on a part).
+    fn close_loops(&mut self, drawn: Drawn, within: Option<Bounds>) -> Result<Option<usize>, Beyond> {
+        let Drawn { mut made, ends, tol } = drawn;
         for [a, b] in ends.into_iter().rev() {
             if let Some(line) = self.lines.iter().position(|&[x, y]| (x, y) == (a, b) || (x, y) == (b, a)) {
-                if let Some(f) = self.close_loop(line, tol * 10.0) {
+                if let Some(f) = self.close_loop_within(line, tol * 10.0, within)? {
                     made = Some(f);
                 }
             }
         }
         Ok(made)
+    }
+
+    /// The lines from each of `points` to the next (and from the last back to the first when `closed`), drawn as
+    /// [`HalfEdgeMesh::add_line`] draws them, on the faces near them. When a search for a loop they close goes past the part,
+    /// they are drawn again on a wider part, up to [`WIDER`] times. None, and the mesh as it was, when they are not drawn
+    /// on a part.
+    fn lines_near(&mut self, points: &[[f64; 3]], closed: bool) -> Option<Option<usize>> {
+        let mut region = crate::mesh::bounds_of(points.iter())?;
+        let ends = if closed { points.len() } else { points.len() - 1 };
+        for _ in 0..=WIDER {
+            let mut past = None;
+            let near = self.edit_near([region.0, region.1], |p, part| {
+                let mut made = None;
+                for i in 0..ends {
+                    let drawn = p.draw_line(points[i], points[(i + 1) % points.len()]).ok()?;
+                    match p.close_loops(drawn, Some(part.whole_within())) {
+                        Ok(f) => made = f.or(made),
+                        Err(Beyond) => {
+                            past = Some(part.whole_within());
+                            return None;
+                        }
+                    }
+                }
+                Some(made)
+            });
+            match (near, past) {
+                (Some((made, part)), _) => return Some(made.map(|f| part.placed(f))),
+                // the box it went past, grown each way by half its longest side: a search may leave it any way, even out of
+                // the plane of a flat part (up a line standing on it)
+                (None, Some((lo, hi))) => {
+                    let d = (0..3).map(|i| hi[i] - lo[i]).fold(0.0, f64::max) / 2.0;
+                    region = (lo.map(|c| c - d), hi.map(|c| c + d));
+                }
+                (None, None) => return None,
+            }
+        }
+        None
+    }
+
+    /// The line `a`-`b` drawn into what is there as [`HalfEdgeMesh::add_line`] draws it, before any loop is closed.
+    fn draw_line(&mut self, a: [f64; 3], b: [f64; 3]) -> Result<Drawn, TopologyError> {
+        let mut m = self.to_mesh();
+        let tol = line_tolerance(m.tolerance(), a, b);
+        let (added, split) = crate::imprint::add_segment(&mut m, a, b, tol);
+        *self = Self::from_mesh(&m)?;
+        let made = split.then(|| self.face_count() - 1);
+        let ends = added.iter().filter_map(|&i| self.lines.get(i).copied()).collect();
+        Ok(Drawn { made, ends, tol })
     }
 
     /// Erases loose line `i` (the Eraser on a line), with its Hide flag, layer and colour, so a line drawn there again has
@@ -582,6 +747,12 @@ impl HalfEdgeMesh {
     /// its ends back to the other, if it lies in one plane with at least three corners and covers no face already there,
     /// becomes a face (its loose lines turn into the face's edges). What the loop becomes is [`closing`]'s choice.
     pub(crate) fn close_loop(&mut self, new_line: usize, tol: f64) -> Option<usize> {
+        self.close_loop_within(new_line, tol, None).unwrap_or(None)
+    }
+
+    /// [`HalfEdgeMesh::close_loop`]; on a part of a mesh, [`Beyond`] when the search comes to a corner outside `within`, the
+    /// box where every corner has all its lines and edges in the part (so far the search goes as on the whole mesh).
+    fn close_loop_within(&mut self, new_line: usize, tol: f64, within: Option<Bounds>) -> Result<Option<usize>, Beyond> {
         let [a, b] = self.lines[new_line];
         // a loop can only close where both ends already meet something (another loose line or a face): drawing an outline
         // line by line, that is every line but the last, and skipping the search keeps a long outline from taking seconds
@@ -591,7 +762,7 @@ impl HalfEdgeMesh {
                 || self.half_edges.iter().any(|h| h.origin == v)
         };
         if !meets(a) || !meets(b) {
-            return None;
+            return Ok(None);
         }
         let mesh = self.to_mesh();
         let mut adjacent: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
@@ -610,9 +781,13 @@ impl HalfEdgeMesh {
         let mut came: HashMap<u32, (u32, usize)> = HashMap::new();
         let mut queue = std::collections::VecDeque::from([b]);
         came.insert(b, (b, usize::MAX));
+        let outside = |p: [f64; 3]| within.is_some_and(|(lo, hi)| (0..3).any(|i| p[i] < lo[i] || p[i] > hi[i]));
         while let Some(v) = queue.pop_front() {
             if v == a {
                 break;
+            }
+            if outside(self.positions[v as usize]) {
+                return Err(Beyond);
             }
             for &(w, line) in adjacent.get(&v).map(|n| n.as_slice()).unwrap_or(&[]) {
                 if let std::collections::hash_map::Entry::Vacant(e) = came.entry(w) {
@@ -622,7 +797,7 @@ impl HalfEdgeMesh {
             }
         }
         if !came.contains_key(&a) {
-            return None;
+            return Ok(None);
         }
         let (mut ring, mut used) = (vec![a], vec![new_line]);
         let mut v = a;
@@ -634,7 +809,13 @@ impl HalfEdgeMesh {
             }
             v = prev;
         }
-        let plan = closing(&mesh, ring, tol)?;
+        Ok(self.close_ring(&mesh, ring, used, tol))
+    }
+
+    /// The loop `ring` that [`HalfEdgeMesh::close_loop`] found in `mesh` (this mesh), made what [`closing`] says, its loose
+    /// lines `used` turned into the face's edges. Returns the face made.
+    fn close_ring(&mut self, mesh: &Mesh, ring: Vec<u32>, mut used: Vec<usize>, tol: f64) -> Option<usize> {
+        let plan = closing(mesh, ring, tol)?;
         used.sort_unstable_by(|x, y| y.cmp(x));
         let mut m = self.to_mesh();
         for &i in &used {
@@ -670,8 +851,14 @@ impl HalfEdgeMesh {
     ///   walls and a moved copy, so a closed solid stays closed.
     /// * A free-standing face stays behind as the base and becomes a solid.
     ///
-    /// Face indices are not stable across this call; the new far face is returned.
+    /// Face indices are not stable across this call; the new far face is returned (face 0 when it is gone: pushed flat onto
+    /// a face with the same corners, the solid between them gone).
     pub fn push_pull(&mut self, face: usize, distance: f64) -> Result<usize, TopologyError> {
+        Ok(self.push_pull_to(face, distance)?.unwrap_or(0))
+    }
+
+    /// [`HalfEdgeMesh::push_pull`]: where the face pushed went, None when it is gone.
+    pub(crate) fn push_pull_to(&mut self, face: usize, distance: f64) -> Result<Option<usize>, TopologyError> {
         if face >= self.faces.len() {
             return Err(TopologyError::FaceOutOfRange(face));
         }
@@ -760,14 +947,15 @@ impl HalfEdgeMesh {
             Some(m.faces.len() - 1)
         };
         *self = Self::landed(&m)?;
-        Ok(at.unwrap_or(0).min(self.face_count().saturating_sub(1)))
+        Ok(at.map(|f| f.min(self.face_count().saturating_sub(1))))
     }
 
     /// Push/Pull of a face whose every edge borders another face, all of them at right angles to it: the face just moves and
     /// those faces stretch (or shrink) to follow, as in SketchUp, with no walls stacked over the old ones. A face that comes
     /// to lie on another one (flush with the surface it was raised from, or on the far side of the solid) merges with it and
-    /// the walls that shrank to nothing go. None when the face is not of that kind (the walls are built instead).
-    fn push_pull_by_moving(&mut self, face: usize, n: [f64; 3], distance: f64) -> Result<Option<usize>, TopologyError> {
+    /// the walls that shrank to nothing go. None when the face is not of that kind (the walls are built instead), else where
+    /// the face went (None when it is gone).
+    fn push_pull_by_moving(&mut self, face: usize, n: [f64; 3], distance: f64) -> Result<Option<Option<usize>>, TopologyError> {
         let loops = self.all_loops(face);
         if loops.iter().flatten().any(|&h| self.half_edges[h as usize].twin == NONE) {
             return Ok(None);
@@ -819,7 +1007,7 @@ impl HalfEdgeMesh {
         let moved: Vec<u32> = moved.into_iter().collect();
         let at = crate::collapse::settle(&mut m, &moved, face, &facing)?;
         *self = Self::landed(&m)?;
-        Ok(Some(at.unwrap_or(0).min(self.face_count().saturating_sub(1))))
+        Ok(Some(at.map(|f| f.min(self.face_count().saturating_sub(1)))))
     }
 
     /// The half-edge mesh of what a push left: faces meeting more than two at an edge (two blocks pushed to touch along an
@@ -832,23 +1020,34 @@ impl HalfEdgeMesh {
     }
 
     /// Whether the face, moved by `distance` along `n`, would cross faces of its own solid before its end (touching them at
-    /// the end, flush, is not crossing). Sampled inside each triangle of the face.
+    /// the end, flush, is not crossing).
     fn sweep_blocked(&self, mesh: &Mesh, face: usize, moved: &std::collections::BTreeSet<u32>, n: [f64; 3], distance: f64) -> bool {
         let group = pieces_of(mesh);
-        let dir = n.map(|c| c * distance.signum());
-        let reach = distance.abs();
-        let slack = mesh.tolerance() * 100.0;
-        let others: Vec<[[f64; 3]; 3]> = (0..mesh.faces.len())
-            .filter(|&f| f != face && group[f] == group[face] && !mesh.faces[f].iter().any(|v| moved.contains(v)))
-            .flat_map(|f| mesh.triangulate_face(f).into_iter().map(move |t| t.map(|v| mesh.positions[v as usize])))
-            .collect();
-        let samples = mesh.triangulate_face(face).into_iter().flat_map(|t| {
-            let c = t.map(|v| mesh.positions[v as usize]);
-            let mid = [0, 1, 2].map(|i| (c[0][i] + c[1][i] + c[2][i]) / 3.0);
-            let towards = move |a: [f64; 3]| [0, 1, 2].map(|i| a[i] + (mid[i] - a[i]) * 0.1);
-            [mid, towards(c[0]), towards(c[1]), towards(c[2])]
-        });
-        samples.into_iter().any(|o| others.iter().any(|&tri| ray_triangle(o, dir, tri).is_some_and(|t| t > slack && t < reach - slack)))
+        sweeps_through(mesh, face, moved, n, distance, |f| group[f] == group[face])
+    }
+
+    /// The box a Push/Pull of `face` by `distance` sweeps through: the face where it is and where it would go. None when there
+    /// is no such face or it has no normal.
+    pub(crate) fn push_region(&self, face: usize, distance: f64) -> Option<[[f64; 3]; 2]> {
+        if face >= self.faces.len() {
+            return None;
+        }
+        let n = self.face_normal(face);
+        if n == [0.0; 3] {
+            return None;
+        }
+        let corners: Vec<[f64; 3]> = self.face_vertices(face).iter().map(|&v| self.positions[v as usize]).collect();
+        let there: Vec<[f64; 3]> = corners.iter().map(|p| [0, 1, 2].map(|i| p[i] + n[i] * distance)).collect();
+        crate::mesh::bounds_of(corners.iter().chain(&there)).map(|(lo, hi)| [lo, hi])
+    }
+
+    /// Whether `face`, pushed by `distance`, would cross any other face on its way, of its own solid or not (see
+    /// `sweep_blocked`, which counts only its own solid's).
+    pub(crate) fn push_crosses(&self, face: usize, distance: f64) -> bool {
+        let n = self.face_normal(face);
+        let moved: std::collections::BTreeSet<u32> =
+            self.all_loops(face).iter().flatten().map(|&h| self.half_edges[h as usize].origin).collect();
+        sweeps_through(&self.to_mesh(), face, &moved, n, distance, |_| true)
     }
 
     /// Nearest face hit by a ray, as (face index, distance along the ray).
@@ -1051,6 +1250,33 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Whether face `face` of `mesh`, moved by `distance` along `n`, would cross a face `among` takes in (other than itself and
+/// those with a corner in `moved`) before its end; touching one at the end, flush, is not crossing. Sampled inside each
+/// triangle of the face.
+fn sweeps_through(
+    mesh: &Mesh,
+    face: usize,
+    moved: &std::collections::BTreeSet<u32>,
+    n: [f64; 3],
+    distance: f64,
+    among: impl Fn(usize) -> bool,
+) -> bool {
+    let dir = n.map(|c| c * distance.signum());
+    let reach = distance.abs();
+    let slack = mesh.tolerance() * 100.0;
+    let others: Vec<[[f64; 3]; 3]> = (0..mesh.faces.len())
+        .filter(|&f| f != face && among(f) && !mesh.faces[f].iter().any(|v| moved.contains(v)))
+        .flat_map(|f| mesh.triangulate_face(f).into_iter().map(move |t| t.map(|v| mesh.positions[v as usize])))
+        .collect();
+    let samples = mesh.triangulate_face(face).into_iter().flat_map(|t| {
+        let c = t.map(|v| mesh.positions[v as usize]);
+        let mid = [0, 1, 2].map(|i| (c[0][i] + c[1][i] + c[2][i]) / 3.0);
+        let towards = move |a: [f64; 3]| [0, 1, 2].map(|i| a[i] + (mid[i] - a[i]) * 0.1);
+        [mid, towards(c[0]), towards(c[1]), towards(c[2])]
+    });
+    samples.into_iter().any(|o| others.iter().any(|&tri| ray_triangle(o, dir, tri).is_some_and(|t| t > slack && t < reach - slack)))
 }
 
 /// For every face, the number of the connected piece (faces sharing a vertex) it is in.

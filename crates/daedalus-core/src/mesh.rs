@@ -440,23 +440,14 @@ impl Mesh {
 
     /// How close two points or planes must be to count as the same, for this mesh: its size x 1e-7 (a 10 m house: 1 um; a
     /// 10 mm part: 1 nm), so small models keep their detail and large ones are not split by rounding. At least 1e-10 m.
+    /// While a part of a mesh is edited on its own ([`crate::HalfEdgeMesh::edit_near`]) the rest of that mesh counts too.
     pub fn tolerance(&self) -> f64 {
-        let size = self.bounds().map_or(0.0, |(lo, hi)| (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f64>().sqrt());
-        let reach = self.positions.iter().flatten().fold(0.0f64, |m, c| m.max(c.abs()));
-        // far from the origin, rounding grows with the coordinates themselves
-        (size * 1e-7).max(reach * 1e-12).max(1e-10)
+        tolerance_within(bounds_of(self.positions.iter().chain(AROUND.get().iter().flat_map(|(lo, hi)| [lo, hi]))))
     }
 
     /// Axis-aligned bounds as (min, max), or None if the mesh has no vertices.
     pub fn bounds(&self) -> Option<([f64; 3], [f64; 3])> {
-        let first = *self.positions.first()?;
-        Some(self.positions.iter().fold((first, first), |(mut lo, mut hi), p| {
-            for i in 0..3 {
-                lo[i] = lo[i].min(p[i]);
-                hi[i] = hi[i].max(p[i]);
-            }
-            (lo, hi)
-        }))
+        bounds_of(self.positions.iter())
     }
 
     /// Undirected edges as (low, high) vertex pairs, each listed once, sorted.
@@ -907,6 +898,44 @@ impl Mesh {
             *l = l.map(|v| map[v as usize]);
         }
     }
+}
+
+thread_local! {
+    /// The bounds of the rest of a mesh while a part of it is edited on its own (see [`with_around`]).
+    static AROUND: std::cell::Cell<Option<([f64; 3], [f64; 3])>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`Mesh::tolerance`] taking in `around`, the bounds of the rest of the mesh a part was taken from, so the part
+/// has the whole mesh's tolerance (see [`crate::HalfEdgeMesh::edit_near`]).
+pub(crate) fn with_around<R>(around: Option<([f64; 3], [f64; 3])>, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<([f64; 3], [f64; 3])>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            AROUND.set(self.0);
+        }
+    }
+    let _back = Back(AROUND.replace(around));
+    f()
+}
+
+/// The bounds of `points` as (min, max), None for none.
+pub(crate) fn bounds_of<'a>(points: impl Iterator<Item = &'a [f64; 3]>) -> Option<([f64; 3], [f64; 3])> {
+    points.fold(None, |b, p| {
+        let (mut lo, mut hi) = b.unwrap_or((*p, *p));
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+        Some((lo, hi))
+    })
+}
+
+/// [`Mesh::tolerance`] of points with these bounds.
+pub(crate) fn tolerance_within(bounds: Option<([f64; 3], [f64; 3])>) -> f64 {
+    let size = bounds.map_or(0.0, |(lo, hi)| (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f64>().sqrt());
+    // the largest coordinate is at a corner of the bounds; far from the origin, rounding grows with the coordinates themselves
+    let reach = bounds.map_or(0.0, |(lo, hi)| (0..3).fold(0.0f64, |m, i| m.max(lo[i].abs()).max(hi[i].abs())));
+    (size * 1e-7).max(reach * 1e-12).max(1e-10)
 }
 
 /// The loops the directed edges `border` make, each edge used once, about the normal `n` (the side the face they bound faces).
