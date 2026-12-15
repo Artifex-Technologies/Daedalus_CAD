@@ -28,7 +28,7 @@ use glam::DVec3;
 use render::{FaceStyle, LineVertex, Renderer, Style, UiFrame};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tools::{Cursor, Guide, Hit, Snap, Tool, Tools, AXIS_COLORS};
+use tools::{on_text, Cursor, Guide, Hit, Snap, Tool, Tools, AXIS_COLORS, LABEL_FONT, SCREEN_TEXT_FONT};
 use ui::{UiAction, UiView};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -75,6 +75,8 @@ struct State {
     info_open: bool,
     /// View > Hidden Geometry: hidden faces, edges, groups and components are drawn faded, and can be picked (to unhide them).
     show_hidden: bool,
+    /// View > Colour by Layer: each face drawn in its layer's colour (one on Layer0 in a group, in the group's layer's).
+    color_by_layer: bool,
     /// Edit > Mirror > "across a face": the next click on a face picks the plane (whether to leave a copy).
     mirror_pick: Option<bool>,
     /// The Dynamic Components panels are open; what they hand back (a whole new attribute list).
@@ -88,10 +90,8 @@ struct State {
     sheet_open: bool,
     sheet_tab: usize,
     flange_defaults: (f64, f64, usize, bool, bool),
-    /// What the Fold tool adds (a jog, angle degrees, a jog's step mm, a fold's position, down), and its first point (the
-    /// part's instance and the point, part mm) once picked.
+    /// What the Fold tool adds (a jog, angle degrees, a jog's step mm, a fold's position, down).
     fold_defaults: (bool, f64, f64, usize, bool),
-    fold_first: Option<(usize, [f64; 3])>,
     /// What the Hole tool cuts (round, size mm), and whether the Flange tool makes path flanges (with these legs).
     hole_defaults: (bool, [f64; 2]),
     path_defaults: (bool, Vec<[f64; 2]>),
@@ -102,9 +102,6 @@ struct State {
     sheet_cache: Option<(u64, Option<ui::SheetView>)>,
     /// The flat pattern DXF being saved is in inches.
     dxf_inches: bool,
-    /// Convert to Sheet Metal under way: the solid's instance, the point on its face that stays put and on each bend edge
-    /// (its own coordinates, metres).
-    convert: Option<Converting>,
     /// The Stress Test panel is open, and the test under way (its part, picks, settings and last result).
     stress_open: bool,
     stress: Option<stressui::Stress>,
@@ -127,13 +124,20 @@ struct State {
     /// context's groups and components, then everything outside the open context (faded).
     display: Mesh,
     /// Faces of `display` below this are the geometry being edited; up to `faded_from`, faces of instances (`owners`
-    /// names whose, one per face); from `faded_from` on, outside the open context.
+    /// names whose, one per face); from `faded_from` on, outside the open context, drawn faded. With View > Hidden Geometry
+    /// the faces from `hidden_from` on are what is hidden inside the open context's groups (`hidden_owners` names whose, one
+    /// per face: a click there is on that group), then the rest that is hidden.
     active_faces: usize,
     /// Vertices of the display that belong to the geometry being edited (they come first, numbered as in the model).
     active_vertices: u32,
     owners: Vec<usize>,
     faded_from: usize,
     faded_vertex: u32,
+    hidden_from: usize,
+    hidden_owners: Vec<usize>,
+    /// What View > Hidden Geometry draws ([`Model::hidden_parts`]), as of the document and the model's parts revision it was
+    /// worked out for.
+    hidden_parts: Option<((u64, u64), HiddenParts)>,
     /// The instances and the outside, piece by piece with their triangles and edges, as of the document and the model's
     /// parts revision they were built for (rebuilt when either changes, from `piece_cache`: only the pieces an edit changed
     /// are split again).
@@ -192,9 +196,9 @@ struct State {
     /// The desktop's file chooser is open; and the name and place it was asked with (for the built-in one, should there be no
     /// portal).
     picking: bool,
-    /// The document as it was when a file chooser opened (its `doc` and model state): an Open or Import answered after the
-    /// model was changed in the meantime does not throw that change away unasked.
-    chooser_from: (u64, u64),
+    /// The document as it was when a file chooser opened (its [`State::state_key`]): an Open or Import answered after the
+    /// model or its Stress Test study was changed in the meantime does not throw that change away unasked.
+    chooser_from: (u64, u64, u64),
     pending_name: String,
     pending_at: Option<PathBuf>,
     /// Text being typed into: which one and the words so far.
@@ -274,6 +278,7 @@ impl State {
             context_fresh: false,
             info_open: false,
             show_hidden: false,
+            color_by_layer: false,
             mirror_pick: None,
             attributes_open: false,
             options_open: false,
@@ -286,14 +291,12 @@ impl State {
             sheet_tab: 0,
             flange_defaults: (20.0, 90.0, 0, false, false),
             fold_defaults: (false, 90.0, 10.0, 0, false),
-            fold_first: None,
             hole_defaults: (true, [6.0, 6.0]),
             path_defaults: (false, vec![[20.0, 90.0], [12.0, 90.0]]),
             bend_table: Vec::new(),
             bend_table_note: Vec::new(),
             sheet_cache: None,
             dxf_inches: false,
-            convert: None,
             outliner_open: false,
             layers_open: false,
             scenes_open: false,
@@ -311,6 +314,9 @@ impl State {
             owners: Vec::new(),
             faded_from: 0,
             faded_vertex: 0,
+            hidden_from: 0,
+            hidden_owners: Vec::new(),
+            hidden_parts: None,
             parts: None,
             piece_cache: pieces::PieceCache::default(),
             open_split: daedalus_core::split::SplitCache::default(),
@@ -354,7 +360,7 @@ impl State {
             label_fresh: false,
             proxy,
             picking: false,
-            chooser_from: (0, 0),
+            chooser_from: (0, 0, 0),
             pending_name: String::new(),
             pending_at: None,
             cut_lines: Vec::new(),
@@ -378,10 +384,9 @@ impl State {
         self.state_key() != self.saved
     }
 
-    /// What tells a saved document from a changed one: the document, the model's state and the Stress Test study kept with it.
+    /// What tells a saved document from a changed one (see [`document_key`]); a read-only import's study is not kept with it.
     fn state_key(&self) -> (u64, u64, u64) {
-        let study = if self.readonly.is_none() { self.stress.as_ref().and_then(|s| s.saved_key()).unwrap_or(0) } else { 0 };
-        (self.doc, self.model.state(), study)
+        document_key(self.doc, &self.model, self.stress.as_ref().filter(|_| self.readonly.is_none()))
     }
 
     /// "name — Daedalus", with a dot while there are unsaved changes.
@@ -404,7 +409,7 @@ impl State {
     fn document_with_stress(&self) -> Scene {
         let mut scene = self.document();
         if self.readonly.is_none() {
-            scene.notes.stress = self.stress.as_ref().and_then(|s| s.to_text());
+            scene.notes.stress = self.stress.as_ref().map(|s| s.to_text());
         }
         scene
     }
@@ -416,6 +421,7 @@ impl State {
         self.model = model;
         // the old document's pieces are of no more use (keeping them would be harmless, only memory)
         self.parts = None;
+        self.hidden_parts = None;
         self.piece_cache = pieces::PieceCache::default();
         self.open_split = daedalus_core::split::SplitCache::default();
         self.split_key = None;
@@ -430,9 +436,6 @@ impl State {
         self.tools.units = units;
         self.flagged.clear();
         self.typed.clear();
-        // Convert's and Fold's picks were of the old document
-        self.convert = None;
-        self.fold_first = None;
         // the Stress Test the file was saved with comes back, its result drawn (marked old when the part has changed)
         self.stress = None;
         if let (Some(text), None) = (&scene.notes.stress, &self.readonly) {
@@ -582,7 +585,7 @@ impl State {
                     }
                     self.replace(&r.scene, file);
                     self.message = Some(format!("{verb} {} (lengths in {}).", short(path), self.tools.units.name().to_lowercase()));
-                    self.not_all_read(path, &r.skipped, &r.notes, "STEP", import);
+                    self.not_all_read(path, &r.skipped, &r.notes, Some("STEP"), import);
                 }
                 Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
             }
@@ -597,32 +600,36 @@ impl State {
                     }
                     self.replace(&r.scene, file);
                     self.message = Some(format!("{verb} {}.", short(path)));
-                    self.not_all_read(path, &r.skipped, &r.notes, "DXF", import);
+                    self.not_all_read(path, &r.skipped, &r.notes, Some("DXF"), import);
                 }
                 Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
             }
             return;
         }
-        match daedalus_io::open_scene_units_up(path, self.import_up) {
-            Ok((m, units)) => {
+        match daedalus_io::open_scene_read(path, self.import_up) {
+            Ok(o) => {
                 // a .ddls file says the units it was saved in (version 7); an older one keeps the units shown
-                if let Some(u) = units {
+                if let Some(u) = o.units {
                     self.tools.units = u;
                 }
                 let opened = file.is_some();
-                self.replace(&m, file);
+                self.replace(&o.scene, file);
                 if opened && daedalus_io::UpAxis::applies_to(path) {
                     self.file_up = self.import_up;
                 }
                 self.message = Some(format!("{verb} {}.", short(path)));
+                // DAE and FBX files say what they hold that Daedalus does not read (FBX has no format: Save asks for STEP)
+                let format = daedalus_io::formats::Format::of(path).map(|f| f.extension().to_uppercase());
+                self.not_all_read(path, &o.skipped, &o.notes, format.as_deref(), import);
             }
             Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
         }
     }
 
     /// After opening a file Daedalus read only in part: says what is not in the model (`skipped`) and what was passed over
-    /// (`notes`), and, for a file that is opened rather than imported, that Save writes a new `format` file beside it.
-    fn not_all_read(&mut self, path: &Path, skipped: &[String], notes: &[String], format: &str, import: bool) {
+    /// (`notes`), and, for a file that is opened rather than imported, that Save writes a new `format` file beside it (None: a
+    /// format Daedalus does not write, which Save never writes over).
+    fn not_all_read(&mut self, path: &Path, skipped: &[String], notes: &[String], format: Option<&str>, import: bool) {
         if skipped.is_empty() && notes.is_empty() {
             return;
         }
@@ -633,7 +640,7 @@ impl State {
             lines.extend(skipped.iter().map(|l| format!("•  {l}")));
         }
         lines.extend(notes.iter().map(|l| format!("Also: {l}.")));
-        if !skipped.is_empty() && !import {
+        if let Some(format) = format.filter(|_| !skipped.is_empty() && !import) {
             lines.push(format!("Save writes a new {format} file beside it, so the file stays whole."));
         }
         let title = if skipped.is_empty() { format!("{} is read", short(path)) } else { format!("{} is not all read", short(path)) };
@@ -649,7 +656,7 @@ impl State {
 
     /// [`State::choose`], starting in the folder `at` is in.
     fn choose_at(&mut self, purpose: Purpose, at: Option<&Path>, name: &str) {
-        self.chooser_from = (self.doc, self.model.state());
+        self.chooser_from = self.state_key();
         #[cfg(target_os = "linux")]
         {
             if self.picking {
@@ -710,8 +717,8 @@ impl State {
 
     /// A file chosen in the dialog.
     fn dialog_done(&mut self, purpose: Purpose, path: PathBuf) {
-        if matches!(purpose, Purpose::Open | Purpose::Import) && self.changed() && (self.doc, self.model.state()) != self.chooser_from {
-            // the model was changed while the file was being chosen (the window still takes clicks): not thrown away unasked
+        if stale_choice(purpose, self.saved, self.chooser_from, self.state_key()) {
+            // the model or its study was changed while the file was being chosen (the window still takes clicks): not thrown away unasked
             self.message = Some(format!("{} was not opened: the model changed meanwhile. Save it, or open the file again.", short(&path)));
             return;
         }
@@ -847,6 +854,12 @@ impl State {
             (self.open_split.tris().to_vec(), self.open_split.edges().to_vec())
         };
         self.owners.clear();
+        // the layer each face shows with Colour by Layer: its own, or for one on Layer0 that of the group round it (none for
+        // one that keeps its own colours)
+        let around = if self.readonly.is_some() { 0 } else { self.model.open_layer() };
+        let mut shown: Vec<Option<u16>> =
+            (0..self.display.faces.len()).map(|f| Some(Some(self.display.layer_of(f)).filter(|&l| l != 0).unwrap_or(around))).collect();
+        self.hidden_owners.clear();
         let mut highlight = if preview.is_some() { Vec::new() } else { self.tools.highlight() };
         if self.readonly.is_none() {
             // the groups and components, rebuilt when they may have changed: only the pieces an edit changed are split again
@@ -860,14 +873,16 @@ impl State {
             let moving = self.tools.preview_instances();
             let (_, parts) = self.parts.as_ref().expect("built above");
             let (tris, edges) = (&mut self.tris, &mut self.edges);
-            let state = self.model.state();
+            let (state, open) = (self.model.state(), self.model.open_path());
             let mut stress = self.stress.as_mut();
             for (i, placed) in &parts.inside {
                 // the part under a stress test: painted with its supports and loads, or drawn as the result
-                if let Some((sm, st)) = stress.as_mut().filter(|s| s.instance == *i && moving.is_none()).and_then(|s| s.display(state)) {
+                if let Some((sm, st)) = stress.as_mut().filter(|s| s.is_part(open, *i) && moving.is_none()).and_then(|s| s.display(state)) {
                     let base = self.display.positions.len() as u32;
                     tris.extend(st.iter().map(|ts| ts.iter().map(|tri| tri.map(|v| v + base)).collect::<Vec<_>>()));
                     edges.extend(sm.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
+                    // its colours are what it shows: Colour by Layer leaves them
+                    shown.extend(std::iter::repeat_n(None, sm.faces.len()));
                     self.display.append(sm);
                     self.owners.extend(std::iter::repeat_n(*i, sm.faces.len()));
                     continue;
@@ -875,7 +890,7 @@ impl State {
                 let mut place = |xf: Option<&daedalus_core::scene::Xform>, owners: &mut Vec<usize>, display: &mut Mesh, lit_now: bool| {
                     let from = display.faces.len();
                     for p in placed {
-                        pieces::append(display, tris, edges, p, xf);
+                        pieces::append(display, tris, edges, &mut shown, p, xf);
                         owners.extend(std::iter::repeat_n(*i, p.mesh.faces.len()));
                     }
                     if lit_now {
@@ -895,15 +910,20 @@ impl State {
             self.faded_from = self.display.faces.len();
             self.faded_vertex = self.display.positions.len() as u32;
             for p in &parts.outside {
-                pieces::append(&mut self.display, &mut self.tris, &mut self.edges, p, None);
+                pieces::append(&mut self.display, &mut self.tris, &mut self.edges, &mut shown, p, None);
             }
-            // View > Hidden Geometry: the hidden groups and components, faded (unhidden with Edit > Unhide > All)
+            // View > Hidden Geometry: what is hidden inside groups (closed ones too; moved with its group), then the hidden
+            // groups and components, faded (the open context's own hidden faces are drawn with it above)
+            self.hidden_from = self.display.faces.len();
             if self.show_hidden {
-                let hidden = self.model.hidden_parts();
-                let base = self.display.positions.len() as u32;
-                self.tris.extend(hidden.face_triangles().iter().map(|ts| ts.iter().map(|t| t.map(|v| v + base)).collect::<Vec<_>>()));
-                self.edges.extend(hidden.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
-                self.display.append(&hidden);
+                let before = self.display.faces.len();
+                let key = (self.doc, self.model.parts_revision());
+                if self.hidden_parts.as_ref().is_none_or(|h| h.0 != key) {
+                    self.hidden_parts = Some((key, self.model.hidden_parts()));
+                }
+                let (_, hidden) = self.hidden_parts.as_ref().expect("worked out above");
+                self.hidden_owners = append_hidden(&mut self.display, &mut self.tris, &mut self.edges, hidden, moving.as_ref());
+                shown.extend((before..self.display.faces.len()).map(|f| Some(self.display.layer_of(f))));
             }
         } else {
             self.faded_from = self.display.faces.len();
@@ -926,6 +946,13 @@ impl State {
         // the ones before, so the lists add up in order: what `self.display.visible_edges()` gives, without sorting it all)
         self.sync_textures();
         let tiles: Vec<[f64; 2]> = self.model.textures().iter().map(|t| t.size).collect();
+        let by_layer: Vec<Option<[u8; 3]>> = if self.color_by_layer {
+            let layers = self.model.layers();
+            let color = |l: u16| layers.get(l as usize).map_or(daedalus_core::scene::layer_color(l as usize), |x| x.color);
+            shown.iter().map(|l| l.map(color)).collect()
+        } else {
+            Vec::new()
+        };
         self.gpu.set_scene(
             &self.display,
             &self.tris,
@@ -935,6 +962,7 @@ impl State {
             &self.flagged,
             (self.faded_from, self.faded_vertex),
             &tiles,
+            &by_layer,
         );
         self.shown_highlight = highlight;
         self.window.request_redraw();
@@ -947,7 +975,7 @@ impl State {
         } else if f < self.faded_from {
             (None, self.owners.get(f - self.active_faces).copied())
         } else {
-            (None, None)
+            (None, f.checked_sub(self.hidden_from).and_then(|k| self.hidden_owners.get(k)).copied())
         }
     }
 
@@ -1052,9 +1080,13 @@ impl State {
                 })
             }
         };
-        // the loose line nearest the mouse on screen, for the Eraser
+        // the loose line nearest the mouse on screen, for the Eraser (one not drawn, on a layer that is off or hidden, is not
+        // there to erase)
         let active_lines = if self.readonly.is_some() { 0 } else { self.model.mesh().lines.len() };
         let line = self.display.lines.iter().take(active_lines).enumerate().filter_map(|(i, &[a, b])| {
+            if !self.display.edge_shown(a, b, self.show_hidden) {
+                return None;
+            }
             let pa = self.camera.project(DVec3::from(self.display.positions[a as usize]), w, h)?;
             let pb = self.camera.project(DVec3::from(self.display.positions[b as usize]), w, h)?;
             let d = edgepick::segment_distance(self.cursor, pa, pb);
@@ -1075,23 +1107,19 @@ impl State {
     fn label_at(&self) -> Option<TextRef> {
         let (w, h) = self.size();
         let ppp = self.egui_ctx.pixels_per_point();
-        let near = |l: &str, (x, y): (f32, f32)| {
-            let longest = l.lines().map(|t| t.chars().count()).max().unwrap_or(1).max(4) as f32;
-            let half = (longest * 3.6 + 6.0) * ppp;
-            let tall = (l.lines().count().max(1) as f32 * 8.0 + 4.0) * ppp;
-            (self.cursor.0 - x).abs() <= half && (self.cursor.1 - y).abs() <= tall
-        };
         let notes = self.model.notes();
         notes
             .screen_texts
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(i, t)| near(&t.text, (t.x as f32 * w, t.y as f32 * h)).then_some(TextRef::Screen(i)))
+            .find_map(|(i, t)| {
+                on_text(&t.text, SCREEN_TEXT_FONT, (t.x as f32 * w, t.y as f32 * h), self.cursor, ppp).then_some(TextRef::Screen(i))
+            })
             .or_else(|| {
                 notes.labels.iter().enumerate().rev().find_map(|(i, l)| {
                     let at = self.camera.project(DVec3::from(l.at), w, h)?;
-                    near(&l.text, at).then_some(TextRef::Model(i))
+                    on_text(&l.text, LABEL_FONT, at, self.cursor, ppp).then_some(TextRef::Model(i))
                 })
             })
     }
@@ -1144,31 +1172,7 @@ impl State {
         let mesh = self.display_active();
         let (faces, edges, inst) = (&self.tools.selected, &self.tools.edges, &self.tools.instances);
         let info = if faces.is_empty() && inst.is_empty() && !edges.is_empty() {
-            let curve = self.readonly.is_none().then(|| self.model.curve_at(edges[0][0], edges[0][1])).flatten().filter(|c| {
-                let mut ce = c.edges();
-                ce.sort_unstable();
-                ce == *edges
-            });
-            match curve {
-                Some(c) => Some(ui::Info::Curve {
-                    arc: !c.closed,
-                    segments: c.segments(),
-                    radius: daedalus_core::units::format(c.radius, units),
-                    length: daedalus_core::units::format(c.length(&mesh), units),
-                    editable: self.readonly.is_none() && daedalus_core::curve::reshapeable(&mesh, &c),
-                    key,
-                }),
-                None if edges.len() == 1 => {
-                    let [a, b] = edges[0];
-                    match (mesh.positions.get(a as usize), mesh.positions.get(b as usize)) {
-                        (Some(&p), Some(&q)) => {
-                            Some(ui::Info::Edge { length: daedalus_core::units::format(DVec3::from(p).distance(DVec3::from(q)), units) })
-                        }
-                        _ => None,
-                    }
-                }
-                None => Some(ui::Info::Many(edges.len())),
-            }
+            edge_info(self.readonly.is_none().then_some(&self.model), &mesh, edges, units, key)
         } else if faces.len() == 1 && edges.is_empty() && inst.is_empty() && faces[0] < mesh.faces.len() {
             let f = faces[0];
             let area: f64 = mesh
@@ -1380,7 +1384,7 @@ impl State {
         let is_part = self.model.definition(def).and_then(|d| d.part.as_deref()).is_some_and(daedalus_sheet::part::is_sheet);
         if !is_part {
             self.message = Some("Fold: click a face of a sheet-metal part (Tools > Sheet Metal makes one of a face).".into());
-            self.fold_first = None;
+            self.tools.sheet.fold_first = None;
             return;
         }
         self.tools.selected.clear();
@@ -1391,10 +1395,10 @@ impl State {
         }
         let local = back.apply(point);
         let pick = [local[0] * 1000.0, local[1] * 1000.0, local[2] * 1000.0];
-        match self.fold_first.take() {
+        match self.tools.sheet.fold_first.take() {
             Some((j, a)) if j == i => {
                 if dist3(a, pick) < 0.5 {
-                    self.fold_first = Some((j, a));
+                    self.tools.sheet.fold_first = Some((j, a));
                     self.message = Some("Fold: click a second point, apart from the first, on the line to fold along.".into());
                     return;
                 }
@@ -1407,7 +1411,7 @@ impl State {
                 }
             }
             _ => {
-                self.fold_first = Some((i, pick));
+                self.tools.sheet.fold_first = Some((i, pick));
                 self.message = Some("Fold: now click a second point on the line to fold along.".into());
             }
         }
@@ -1496,13 +1500,14 @@ impl State {
             self.message = Some("Stress Test: wait for the run to finish.".into());
             return;
         }
-        let same = self.stress.as_ref().is_some_and(|s| s.instance == i && s.state == state);
+        let open = self.model.open_path();
+        let same = self.stress.as_ref().is_some_and(|s| s.is_part(open, i) && s.state == state);
         if !same {
             match stressui::Stress::new(&self.model, i) {
                 Ok(mut s) => {
                     // a part read again after an edit keeps its settings (its face picks may not fit any more)
                     if let Some(old) = &self.stress {
-                        if old.instance == i {
+                        if old.is_part(open, i) {
                             s.keep_settings(old);
                         }
                     }
@@ -1533,7 +1538,7 @@ impl State {
             return;
         }
         let local = back.apply(point);
-        match &mut self.convert {
+        match &mut self.tools.sheet.convert {
             Some((at, Some(_), bends)) if *at == i => {
                 let mesh = &d.ctx.mesh;
                 let nearest = mesh
@@ -1550,7 +1555,7 @@ impl State {
                 }
             }
             _ => {
-                self.convert = Some((i, Some(local), Vec::new()));
+                self.tools.sheet.convert = Some((i, Some(local), Vec::new()));
                 self.tools.selected.clear();
                 self.tools.instances = vec![i];
                 self.message =
@@ -1563,7 +1568,7 @@ impl State {
     /// Convert to Sheet Metal: the picked solid made a part.
     fn convert_sheet(&mut self, t: f64, k: f64, r: f64, preset: usize) {
         use daedalus_sheet::sheet::RuleValues;
-        let Some((i, Some(fixed), bends)) = self.convert.clone() else {
+        let Some((i, Some(fixed), bends)) = self.tools.sheet.convert.clone() else {
             self.message = Some("Convert: click the face that stays put, then the bend edges.".into());
             return;
         };
@@ -1590,7 +1595,6 @@ impl State {
             .and_then(|(p, f)| self.model.set_part(def, p.to_text(), f).map_err(|e| e.to_string()).map(|()| p));
         match made {
             Ok(p) => {
-                self.convert = None;
                 self.tools.model_changed();
                 self.tools.instances = vec![i];
                 self.sheet_tab = 2;
@@ -1653,7 +1657,8 @@ impl State {
             .collect()
     }
 
-    /// An Outliner row picked: the groups it is in are opened and it is selected (an open one is gone back into).
+    /// An Outliner row picked: the groups it is in are opened and it is selected (an open one is gone back into). One on a
+    /// layer that is off, or inside one, is not picked: it is not shown.
     fn outliner_pick(&mut self, i: usize) {
         if self.readonly.is_some() {
             return;
@@ -1661,12 +1666,14 @@ impl State {
         let Some(path) = self.outline().get(i).map(|r| r.3.clone()) else { return };
         let open = self.model.open_path().to_vec();
         let is_open = path.len() <= open.len() && open[..path.len()] == path[..];
-        let (into, pick) = if is_open { (&path[..], None) } else { (&path[..path.len() - 1], path.last().copied()) };
+        let (into, mut pick) = if is_open { (&path[..], None) } else { (&path[..path.len() - 1], path.last().copied()) };
         if open != into {
             self.model.close_all();
             for &k in into {
                 if let Err(e) = self.model.open(k) {
                     self.message = Some(format!("Cannot open it: {e}."));
+                    // what it is in was not reached: its number means nothing here
+                    pick = None;
                     break;
                 }
             }
@@ -1675,8 +1682,12 @@ impl State {
         self.tools.instances.clear();
         self.tools.selected.clear();
         self.tools.edges.clear();
-        if let Some(k) = pick {
-            self.tools.instances.push(k);
+        match pick.and_then(|k| self.model.instances().get(k).map(|inst| (k, inst.layer))) {
+            Some((_, layer)) if self.model.layer_off(layer) => {
+                self.message = Some(format!("Cannot select it: {}.", daedalus_core::TopologyError::LayerOff));
+            }
+            Some((k, _)) => self.tools.instances.push(k),
+            None => {}
         }
         self.after_edit();
     }
@@ -1792,8 +1803,8 @@ impl State {
         }
         let c = self.resolve_cursor();
         self.last_cursor = Some(c);
-        self.tools.hover(&c);
-        if self.tools.preview_mesh(&self.model).is_some() || self.tools.preview_instances().is_some() || self.highlight_changed() {
+        // a push just refused shows the model as it is (the last preview would look like it could be made)
+        if self.tools.hover_preview(&self.model, &c) || self.highlight_changed() {
             self.refresh();
         }
         self.window.request_redraw();
@@ -1806,15 +1817,25 @@ impl State {
             return;
         }
         self.message = None;
-        if let Some(copy) = self.mirror_pick.take() {
-            match c.hit.filter(|h| h.face.is_some()) {
-                Some(h) => self.mirror_selected(h.point, h.plane.normal, copy || self.modifiers.control_key()),
-                None => {
-                    self.message = Some("Mirror: click a face of what is being edited; nothing was changed.".into());
-                    self.mirror_pick = Some(copy);
-                }
+        // Edit > Mirror > across a face, and the Mirror tool: the selection flipped across the face clicked (any face drawn:
+        // in what is being edited, in a group, or outside)
+        let pick = self.mirror_pick.take();
+        match mirror_click(pick, self.tools.tool, self.tools.has_selection(), self.modifiers.control_key()) {
+            Some(MirrorClick::Select) => {
+                self.select_under_cursor();
+                return;
             }
-            return;
+            Some(MirrorClick::Flip { copy }) => {
+                match self.tools.mirror_across(&mut self.model, c.hit.as_ref(), copy) {
+                    Ok(_) => self.after_edit(),
+                    Err(e) => {
+                        self.message = Some(e);
+                        self.mirror_pick = pick;
+                    }
+                }
+                return;
+            }
+            None => {}
         }
         // double- and triple-clicks: within half a second, a few pixels apart
         let now = std::time::Instant::now();
@@ -2090,8 +2111,8 @@ impl State {
             self.after_edit();
             return;
         }
-        // Solid Tools: a solid group or component, then another
-        if let Some(kind) = self.tools.tool.solid() {
+        // Solid Tools: a solid group or component, then another; or a selection of several (`Tools::solid_click`)
+        if self.tools.tool.solid().is_some() {
             if self.readonly.is_some() {
                 return;
             }
@@ -2099,51 +2120,7 @@ impl State {
                 self.message = Some("Click a group or component that is a solid.".into());
                 return;
             };
-            // Outer Shell over a selection of two or more groups: the clicked one joins them
-            if kind == daedalus_core::model::SolidTool::OuterShell && self.tools.instances.len() >= 2 {
-                self.tools.solid_first = None;
-                let mut members = self.tools.instances.clone();
-                members.push(inst);
-                match self.model.outer_shell(&members) {
-                    Ok(made) => {
-                        self.tools.model_changed();
-                        self.tools.instances = vec![made];
-                        self.message = Some("Outer Shell: one solid group.".into());
-                    }
-                    Err(e) => {
-                        self.tools.instances.clear();
-                        self.message = Some(format!("Outer Shell: {e}."));
-                    }
-                }
-                self.after_edit();
-                return;
-            }
-            match self.tools.solid_first {
-                None => {
-                    self.tools.solid_first = Some(inst);
-                    self.tools.selected.clear();
-                    self.tools.edges.clear();
-                    self.tools.instances = vec![inst];
-                    self.message = None;
-                }
-                Some(first) => {
-                    self.tools.solid_first = None;
-                    match self.model.solid_tool(first, inst, kind) {
-                        Ok(made) => {
-                            self.tools.model_changed();
-                            self.tools.instances = made.clone();
-                            self.message = Some(match made.len() {
-                                1 => format!("{}: one solid group.", self.tools.tool.label()),
-                                n => format!("{}: {n} solid groups.", self.tools.tool.label()),
-                            });
-                        }
-                        Err(e) => {
-                            self.tools.instances.clear();
-                            self.message = Some(format!("{}: {e}.", self.tools.tool.label()));
-                        }
-                    }
-                }
-            }
+            self.message = self.tools.solid_click(&mut self.model, inst);
             self.after_edit();
             return;
         }
@@ -2203,10 +2180,6 @@ impl State {
         if matches!(tool, Tool::Flange | Tool::SheetConvert | Tool::Fold | Tool::Hole) {
             self.sheet_open = true;
         }
-        self.fold_first = None;
-        if tool != Tool::SheetConvert {
-            self.convert = None;
-        }
         if tool == Tool::Stress {
             self.stress_open = true;
         }
@@ -2225,8 +2198,6 @@ impl State {
         let changed = if undo { self.model.undo() } else { self.model.redo() };
         if changed {
             // picks by instance or face number may mean other things now
-            self.convert = None;
-            self.fold_first = None;
             self.tools.model_changed();
             self.tools.reselect(&self.model, &keep);
             self.after_edit();
@@ -2258,20 +2229,25 @@ impl State {
         self.refresh();
     }
 
-    /// Mirror on the selection: flipped across the plane through `point` square to `normal`, or copied across it.
-    fn mirror_selected(&mut self, point: [f64; 3], normal: [f64; 3], copy: bool) {
-        if self.readonly.is_some() || !self.tools.has_selection() {
+    /// Edit > Mirror across the red, green or blue plane (`axis` 0, 1, 2) through the middle of the selection, and the Mirror
+    /// tool's arrow keys: the selection flipped, or copied across it.
+    fn mirror_on_axis(&mut self, axis: usize, copy: bool) {
+        if self.readonly.is_some() {
             return;
         }
-        match self.model.mirror(&self.tools.selected, &self.tools.instances, point, normal, copy) {
-            Ok(_) => {}
-            Err(e) => self.message = Some(format!("Not mirrored: {e}.")),
+        let Some(at) = self.model.selection_centre(&self.tools.selected, &self.tools.edges, &self.tools.instances) else {
+            self.message = Some("Mirror: select what to flip first.".into());
+            return;
+        };
+        let mut normal = [0.0; 3];
+        normal[axis] = 1.0;
+        if let Err(e) = self.model.mirror(&self.tools.selected, &self.tools.edges, &self.tools.instances, at, normal, copy) {
+            self.message = Some(format!("Not mirrored: {e}."));
         }
         self.tools.model_changed();
         self.after_edit();
     }
 
-    /// Hide on the selection (right-click, Edit > Hide), or, with `show`, Unhide on it.
     /// The Layers panel's buttons. What is switched off, deleted or moved changes what is shown and what can be picked.
     fn layer_action(&mut self, action: UiAction) {
         if self.readonly.is_some() {
@@ -2339,6 +2315,7 @@ impl State {
         self.after_edit();
     }
 
+    /// Hide on the selection (right-click, Edit > Hide, the toolbar, Shift+H), or, with `show`, Unhide on it.
     fn hide_selected(&mut self, show: bool) {
         if self.readonly.is_some() || !self.tools.has_selection() {
             return;
@@ -2489,10 +2466,7 @@ impl State {
 
     /// Repairs the model. A repaired import that is manifold becomes editable.
     fn repair(&mut self) {
-        let active = self.display_active();
-        let (fixed, summary) = inspect::repair(&active, active.tolerance() * 10.0);
-        // and coplanar faces merged: an import's triangle pairs become the faces they were drawn as
-        let (fixed, _) = daedalus_core::merge::merge_coplanar(&fixed, fixed.tolerance() * 10.0);
+        let (fixed, summary) = inspect::repair_solid(&self.display_active());
         if !summary.changed_anything() {
             self.message = Some("Repair: nothing to fix.".into());
             return;
@@ -2652,14 +2626,7 @@ impl State {
             UiAction::MakeGroup => self.make_group(false),
             UiAction::Erase => self.erase_selected(),
             UiAction::Hide => self.hide_selected(false),
-            UiAction::MirrorAxis(axis, copy) => {
-                let at = self.model.selection_centre(&self.tools.selected, &self.tools.instances);
-                if let (Some(at), true) = (at, self.readonly.is_none()) {
-                    let mut normal = [0.0; 3];
-                    normal[axis] = 1.0;
-                    self.mirror_selected(at, normal, copy);
-                }
-            }
+            UiAction::MirrorAxis(axis, copy) => self.mirror_on_axis(axis, copy),
             UiAction::MirrorPick(copy) => {
                 if self.readonly.is_none() && self.tools.has_selection() {
                     self.mirror_pick = Some(copy);
@@ -2675,6 +2642,10 @@ impl State {
             }
             UiAction::HiddenGeometry => {
                 self.show_hidden = !self.show_hidden;
+                self.refresh();
+            }
+            UiAction::ColorByLayer => {
+                self.color_by_layer = !self.color_by_layer;
                 self.refresh();
             }
             UiAction::FromContours => {
@@ -2723,6 +2694,13 @@ impl State {
             | UiAction::LayerVisible(..)
             | UiAction::LayerCurrent(_)
             | UiAction::LayerAssign(_) => self.layer_action(action),
+            UiAction::LayerColor(i, rgb) => {
+                // only what is drawn changes: the selection stays
+                if self.readonly.is_none() {
+                    self.message = self.model.set_layer_color(i, rgb).err().map(|e| format!("Layers: {e}."));
+                    self.refresh();
+                }
+            }
             UiAction::SceneAdd | UiAction::SceneGo(_) | UiAction::SceneUpdate(_) | UiAction::SceneRename(_) | UiAction::SceneDelete(_) => {
                 self.scene_action(action)
             }
@@ -2925,7 +2903,7 @@ impl State {
             UiAction::SheetTab(t) => self.sheet_tab = t,
             UiAction::ConvertSheet(t, k, r, preset) => self.convert_sheet(t, k, r, preset),
             UiAction::ConvertReset => {
-                self.convert = None;
+                self.tools.sheet.convert = None;
                 self.message = Some("Convert: click the face that stays put.".into());
             }
             UiAction::MakeSheetPart(t, k, r, preset) => self.make_sheet_part(t, k, r, preset),
@@ -2981,10 +2959,21 @@ impl State {
                 return;
             }
         }
+        if let Some(command) = key_command(key, self.tools.tool, self.modifiers.shift_key(), ctrl) {
+            match command {
+                KeyCommand::Hide => self.hide_selected(false),
+                KeyCommand::Mirror { axis, copy } => self.mirror_on_axis(axis, copy),
+            }
+            self.window.request_redraw();
+            return;
+        }
         match key {
             Key::Named(NamedKey::Escape) => {
                 if !self.typed.is_empty() {
                     self.typed.clear();
+                } else if self.tools.holds_screen_text() {
+                    // the screen text being moved goes back (the rest of a drag that held it does nothing)
+                    self.tools.cancel();
                 } else if self.tools.tool == Tool::Select && !self.tools.has_selection() && self.model.open_depth() > 0 {
                     // nothing left to cancel: Esc closes the open group
                     self.close_group();
@@ -3149,7 +3138,7 @@ impl State {
             | Tool::Protractor
             | Tool::Text
             | Tool::Axes
-                if !self.over_ui =>
+                if !self.over_ui && !self.tools.holds_screen_text() =>
             {
                 self.last_cursor
                     .and_then(|c| self.tools.marker(&c))
@@ -3163,6 +3152,8 @@ impl State {
         let dc = if self.attributes_open || self.options_open { self.dc_view() } else { None };
         let sheet = if self.sheet_open || self.context_at.is_some() { self.sheet_view() } else { None };
         let face_for_part = self.readonly.is_none() && self.tools.selected.len() == 1 && self.tools.instances.is_empty();
+        // screen text being moved is drawn where the mouse has it
+        let held = self.tools.held_screen_text(self.cursor, (w, h));
         let view = UiView {
             tool: self.tools.tool,
             units: self.tools.units,
@@ -3173,7 +3164,8 @@ impl State {
             can_undo: self.model.can_undo(),
             can_redo: self.model.can_redo(),
             status: self.tools.status(),
-            message: self.message.as_deref(),
+            // why the push being dragged cannot be made there comes first: it is about where the mouse is now
+            message: self.tools.refusal().or(self.message.as_deref()),
             measure_label: label,
             measure_value: if self.typed.is_empty() { &current } else { &self.typed },
             typing: !self.typed.is_empty(),
@@ -3193,8 +3185,9 @@ impl State {
             outliner_open: self.outliner_open,
             outline,
             layers_open: self.layers_open,
-            layers: self.model.layers().iter().map(|l| (l.name.clone(), l.visible)).collect(),
+            layers: self.model.layers().iter().map(|l| (l.name.clone(), l.visible, l.color)).collect(),
             current_layer: self.model.current_layer() as usize,
+            color_by_layer: self.color_by_layer,
             scenes_open: self.scenes_open,
             scenes: self.model.pages().iter().map(|p| p.name.clone()).collect(),
             scene_now: self.scene_now.filter(|&i| i < self.model.pages().len()),
@@ -3209,15 +3202,15 @@ impl State {
             face_for_part,
             flange_defaults: self.flange_defaults,
             fold_defaults: self.fold_defaults,
-            fold_first: self.fold_first.is_some(),
+            fold_first: self.tools.sheet.fold_first.is_some(),
             hole_defaults: self.hole_defaults,
             path_defaults: self.path_defaults.clone(),
             materials: self.materials(),
             table_rows: self.bend_table.len(),
             table_note: self.bend_table_note.clone(),
             stress_open: self.stress_open,
-            stress: self.stress.as_ref().map(|s| s.view(self.model.state())),
-            converting: self.convert.as_ref().and_then(|(i, fixed, bends)| {
+            stress: self.stress.as_ref().map(|s| s.view(&self.model)),
+            converting: self.tools.sheet.convert.as_ref().and_then(|(i, fixed, bends)| {
                 let def = self.model.instances().get(*i)?.def;
                 Some((self.model.definition(def)?.name.clone(), fixed.is_some(), bends.len()))
             }),
@@ -3251,7 +3244,10 @@ impl State {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| self.label_edit.as_ref().is_none_or(|e| e.0 != TextRef::Screen(*i)))
-                .map(|(_, t)| (screen_text_pos(t, w, h, ppp), t.text.clone()))
+                .map(|(i, t)| {
+                    let at = held.filter(|h| h.0 == i).map_or([t.x, t.y], |h| h.1);
+                    (screen_text_pos(at, w, h, ppp), t.text.clone())
+                })
                 .collect(),
             can_go_back: !self.views.is_empty(),
             own_frame: frame::OWN_FRAME,
@@ -3267,13 +3263,14 @@ impl State {
             )
         });
         // Select: the box being dragged (dashed when it goes right to left: a crossing box)
-        let select_rect = (self.left_down && self.tools.tool == Tool::Select && self.dragged()).then(|| {
-            let r = egui::Rect::from_two_pos(
-                egui::pos2(self.press_at.0 / ppp, self.press_at.1 / ppp),
-                egui::pos2(self.cursor.0 / ppp, self.cursor.1 / ppp),
-            );
-            (r, boxsel::is_crossing(self.press_at, self.cursor))
-        });
+        let select_rect =
+            (self.left_down && self.tools.tool == Tool::Select && self.dragged() && !self.tools.screen_text_pressed()).then(|| {
+                let r = egui::Rect::from_two_pos(
+                    egui::pos2(self.press_at.0 / ppp, self.press_at.1 / ppp),
+                    egui::pos2(self.cursor.0 / ppp, self.cursor.1 / ppp),
+                );
+                (r, boxsel::is_crossing(self.press_at, self.cursor))
+            });
         let raw = self.egui_state.take_egui_input(&self.window);
         let mut actions = Vec::new();
         // the file dialog and the "save changes?" question are drawn over the chrome; taken out while drawn
@@ -3287,7 +3284,7 @@ impl State {
                 .get(i)
                 .and_then(|l| self.camera.project(DVec3::from(l.at), w, h))
                 .map(|(x, y)| egui::pos2(x / ppp, y / ppp)),
-            TextRef::Screen(i) => self.model.notes().screen_texts.get(i).map(|t| screen_text_pos(t, w, h, ppp)),
+            TextRef::Screen(i) => self.model.notes().screen_texts.get(i).map(|t| screen_text_pos([t.x, t.y], w, h, ppp)),
         });
         let mut label_done = false;
         // 3D Text: its window while it waits for the words
@@ -3409,13 +3406,16 @@ impl State {
                     },
                 );
             }
-            // typing into text: a box where the text stands; Enter or a click elsewhere finishes
+            // typing into text: a box over it, as many lines tall as the words; Enter starts a new line, and a click
+            // elsewhere (as in SketchUp), Ctrl+Enter or Esc finishes
             if let (Some((_, text)), Some(pos)) = (label_edit.as_mut(), label_pos) {
-                egui::Area::new(egui::Id::new("text-edit")).fixed_pos(pos - egui::vec2(80.0, 12.0)).order(egui::Order::Foreground).show(
-                    ctx,
-                    |ui| {
+                egui::Area::new(egui::Id::new("text-edit"))
+                    .fixed_pos(pos)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            let out = egui::TextEdit::singleline(text).desired_width(160.0).hint_text("Text").show(ui);
+                            let out = egui::TextEdit::multiline(text).desired_width(200.0).desired_rows(1).hint_text("Text").show(ui);
                             if label_fresh {
                                 // the words it starts with are selected, so typing replaces them (as in SketchUp)
                                 let mut st = out.state.clone();
@@ -3432,12 +3432,14 @@ impl State {
                             if label_fresh {
                                 r.request_focus();
                             }
-                            if r.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)) {
+                            let finish = |i: &egui::InputState| {
+                                (i.modifiers.command && i.key_pressed(egui::Key::Enter)) || i.key_pressed(egui::Key::Escape)
+                            };
+                            if r.lost_focus() || ui.input(finish) {
                                 label_done = true;
                             }
                         });
-                    },
-                );
+                    });
             }
             if ask.is_some() {
                 egui::Window::new("Save changes?")
@@ -3591,9 +3593,9 @@ impl State {
     }
 }
 
-/// Where screen text is on the window, in points: its fractions of the view's size.
-fn screen_text_pos(t: &daedalus_core::scene::ScreenText, w: f32, h: f32, ppp: f32) -> egui::Pos2 {
-    egui::pos2(t.x as f32 * w / ppp, t.y as f32 * h / ppp)
+/// Where screen text at `x`, `y` (fractions of the view's size) is on the window, in points.
+fn screen_text_pos([x, y]: [f64; 2], w: f32, h: f32, ppp: f32) -> egui::Pos2 {
+    egui::pos2(x as f32 * w / ppp, y as f32 * h / ppp)
 }
 
 /// A model to edit, or (when its top level is not a valid surface) its geometry shown read-only.
@@ -3642,13 +3644,53 @@ fn from_sketchup(path: &Path) -> Result<Scene, String> {
 /// Each face's triangles.
 type Tris = Vec<Vec<[u32; 3]>>;
 
-/// Convert to Sheet Metal under way: the solid's instance, the point on its face that stays put, the points on the bend edges.
-type Converting = (usize, Option<[f64; 3]>, Vec<[f64; 3]>);
-
 /// An Outliner row: depth, name, component, path of instance numbers from the top.
 type OutlineRow = (usize, String, bool, Vec<usize>);
 
-/// A file's name for a message (the whole path would run into the Measurements box).
+/// What tells a saved document from a changed one: how many times the whole document was replaced (`doc`), the model's
+/// state and the Stress Test study kept with it.
+fn document_key(doc: u64, model: &Model, study: Option<&stressui::Stress>) -> (u64, u64, u64) {
+    (doc, model.state(), study.map_or(0, |s| s.saved_key()))
+}
+
+/// Whether a file chosen for `purpose` comes too late: an Open or Import that would throw away, unasked, what was changed
+/// while the chooser was open (each a [`document_key`]: `saved` the document when last saved, `asked` when the chooser
+/// opened, `now` now).
+fn stale_choice(purpose: Purpose, saved: (u64, u64, u64), asked: (u64, u64, u64), now: (u64, u64, u64)) -> bool {
+    matches!(purpose, Purpose::Open | Purpose::Import) && now != saved && now != asked
+}
+
+/// What Entity Info shows when only edges are selected (vertex pairs of `mesh`, the geometry being edited as shown): the arc
+/// or circle they make up, else one edge's length, else how many. `model` is None for a read-only import, which is only
+/// shown (the model is empty then): its curves are not worked out.
+fn edge_info(model: Option<&Model>, mesh: &Mesh, edges: &[[u32; 2]], units: daedalus_core::units::Units, key: u64) -> Option<ui::Info> {
+    let curve = model.and_then(|m| m.curve_at(edges[0][0], edges[0][1])).filter(|c| {
+        let mut ce = c.edges();
+        ce.sort_unstable();
+        ce == edges
+    });
+    match curve {
+        Some(c) => Some(ui::Info::Curve {
+            arc: !c.closed,
+            segments: c.segments(),
+            radius: daedalus_core::units::format(c.radius, units),
+            length: daedalus_core::units::format(c.length(mesh), units),
+            editable: daedalus_core::curve::reshapeable(mesh, &c),
+            key,
+        }),
+        None if edges.len() == 1 => {
+            let [a, b] = edges[0];
+            match (mesh.positions.get(a as usize), mesh.positions.get(b as usize)) {
+                (Some(&p), Some(&q)) => {
+                    Some(ui::Info::Edge { length: daedalus_core::units::format(DVec3::from(p).distance(DVec3::from(q)), units) })
+                }
+                _ => None,
+            }
+        }
+        None => Some(ui::Info::Many(edges.len())),
+    }
+}
+
 /// Volume and surface area of a group or component placed with `xf`, as Entity Info shows them: only when its own faces are
 /// a closed solid (None otherwise, and when it holds other groups too).
 fn solid_info(
@@ -3673,6 +3715,7 @@ fn solid_info(
     Some((daedalus_core::units::format_volume(p.volume, units), daedalus_core::units::format_area(p.surface_area, units)))
 }
 
+/// A file's name for a message (the whole path would run into the Measurements box).
 fn short(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
 }
@@ -3687,6 +3730,55 @@ fn saved_notice(path: &Path, left_out: &[String]) -> Option<Notice> {
             .collect(),
         copy: Some(path.with_extension(daedalus_io::formats::Format::Native.extension())),
     })
+}
+
+/// What a key does for Hide and the Mirror tool, before the other keys are looked at.
+#[derive(Debug, PartialEq)]
+enum KeyCommand {
+    /// Hide on the selection.
+    Hide,
+    /// Mirror on the selection across the red, green or blue plane (`axis` 0, 1, 2) through its middle, or a copy.
+    Mirror { axis: usize, copy: bool },
+}
+
+/// The [`KeyCommand`] of `key` with `tool` in hand and Shift and Ctrl as held: Shift+H ([`ui::HIDE_SHORTCUT`]) hides, as H
+/// alone is Pan; with the Mirror tool the Right, Left and Up arrow keys flip across the red, green and blue planes, as
+/// SketchUp's Flip tool does, and Ctrl copies.
+fn key_command(key: &Key, tool: Tool, shift: bool, ctrl: bool) -> Option<KeyCommand> {
+    match key {
+        Key::Character(c) if shift && !ctrl && c.eq_ignore_ascii_case("h") => Some(KeyCommand::Hide),
+        Key::Named(arrow) if tool == Tool::Mirror => {
+            let axis = match arrow {
+                NamedKey::ArrowRight => 0,
+                NamedKey::ArrowLeft => 1,
+                NamedKey::ArrowUp => 2,
+                _ => return None,
+            };
+            Some(KeyCommand::Mirror { axis, copy: ctrl })
+        }
+        _ => None,
+    }
+}
+
+/// What a click does while mirroring.
+#[derive(Debug, PartialEq)]
+enum MirrorClick {
+    /// Selects what is under the mouse.
+    Select,
+    /// Flips the selection across the face clicked, or a copy.
+    Flip { copy: bool },
+}
+
+/// The [`MirrorClick`] of a click, if it is one: `pick` is Edit > Mirror > across a face waiting for its face (copying or
+/// not), else the Mirror tool counts when it is `tool`. The tool's first click with nothing selected selects what is
+/// clicked; after that a click flips the selection, and Ctrl copies.
+fn mirror_click(pick: Option<bool>, tool: Tool, has_selection: bool, ctrl: bool) -> Option<MirrorClick> {
+    match pick {
+        Some(copy) => Some(MirrorClick::Flip { copy: copy || ctrl }),
+        None if tool != Tool::Mirror => None,
+        None if !has_selection => Some(MirrorClick::Select),
+        None => Some(MirrorClick::Flip { copy: ctrl }),
+    }
 }
 
 /// Whether a key typed after a number belongs to the value: the units (mm, cm, m, km, in, ft, ' and "), a fraction's
@@ -3708,6 +3800,18 @@ mod tests {
     }
 
     #[test]
+    fn a_click_away_from_words_being_typed_only_finishes_them() {
+        use TextRef::{Model, Screen};
+        let press = LeftPress::new;
+        assert_eq!(press(true, true, None), LeftPress::FinishTyping, "the Text tool on bare ground makes no more text");
+        assert_eq!(press(true, true, Some(Screen(1))), LeftPress::FinishTyping, "nor does Select or Move take hold of text");
+        assert_eq!(press(false, true, None), LeftPress::Tool(None));
+        assert_eq!(press(false, true, Some(Screen(1))), LeftPress::Tool(Some(1)), "screen text is offered to the tool");
+        assert_eq!(press(false, true, Some(Model(0))), LeftPress::Tool(None), "text with a leader is not moved");
+        assert_eq!(press(false, false, Some(Screen(1))), LeftPress::Tool(None), "nor is a read-only model's");
+    }
+
+    #[test]
     fn every_unit_letter_can_be_typed_after_a_number() {
         let typed = |text: &str| text.chars().all(|ch| ch.is_ascii_digit() || continues_a_value(&ch.to_string()));
         for t in ["6in", "6IN", "2ft", "300mm", "30cm", "1km", "4'", "6\"", "1/2", "24s"] {
@@ -3720,6 +3824,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_is_hidden_inside_a_group_is_drawn_as_that_group_s_and_moves_with_it() {
+        // a square hidden inside group 3, and a hidden group (a triangle), drawn after one face already there
+        let square = |x: f64| {
+            let mut m = Mesh::new();
+            for p in [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x + 1.0, 1.0, 0.0], [x, 1.0, 0.0]] {
+                m.add_vertex(p);
+            }
+            m.add_face(vec![0, 1, 2, 3]);
+            m
+        };
+        let mut rest = square(5.0);
+        rest.faces[0].pop();
+        let hidden: HiddenParts = (vec![(3, square(0.0))], rest);
+        let draw = |moving: Option<&(Vec<usize>, daedalus_core::scene::Xform, bool)>| {
+            let (mut display, mut tris, mut edges) = (square(-5.0), vec![vec![[0, 1, 2], [0, 2, 3]]], Vec::new());
+            let owners = append_hidden(&mut display, &mut tris, &mut edges, &hidden, moving);
+            assert_eq!(tris.len(), display.faces.len(), "every face drawn");
+            (display, owners, edges.len())
+        };
+        let (display, owners, edges) = draw(None);
+        assert_eq!((display.faces.len(), edges), (3, 7), "the square and the triangle, with their outlines");
+        assert_eq!(owners, vec![3], "the square is group 3's; the hidden group's triangle after it is nobody's");
+        // moved with its group, and with a copy both
+        let shift = daedalus_core::scene::Xform::translation([0.0, 0.0, 2.0]);
+        let (display, owners, _) = draw(Some(&(vec![3], shift, false)));
+        assert_eq!(owners, vec![3]);
+        assert!(display.faces[1].iter().all(|&v| display.positions[v as usize][2] == 2.0));
+        let (display, owners, _) = draw(Some(&(vec![3], shift, true)));
+        assert_eq!((display.faces.len(), owners), (4, vec![3, 3]));
+        let (display, _, _) = draw(Some(&(vec![4], shift, false)));
+        assert!(display.faces[1].iter().all(|&v| display.positions[v as usize][2] == 0.0), "another group moving leaves it");
+    }
+
+    #[test]
+    fn shift_h_hides_and_the_arrow_keys_mirror_with_the_mirror_tool() {
+        let char_key = |c: &str| Key::Character(c.into());
+        assert_eq!(ui::HIDE_SHORTCUT, "Shift+H", "the key the menus and the toolbar name");
+        assert_eq!(key_command(&char_key("H"), Tool::Select, true, false), Some(KeyCommand::Hide));
+        assert_eq!(key_command(&char_key("h"), Tool::Line, true, false), Some(KeyCommand::Hide), "with any tool");
+        assert_eq!(key_command(&char_key("h"), Tool::Select, false, false), None, "H alone is Pan");
+        assert_eq!(Tool::from_key("h"), Some(Tool::Pan));
+        assert_eq!(key_command(&char_key("H"), Tool::Select, true, true), None);
+        // the Mirror tool's arrow keys: Right red, Left green, Up blue, Ctrl copies
+        let arrow = |k: NamedKey, ctrl: bool| key_command(&Key::Named(k), Tool::Mirror, false, ctrl);
+        assert_eq!(arrow(NamedKey::ArrowRight, false), Some(KeyCommand::Mirror { axis: 0, copy: false }));
+        assert_eq!(arrow(NamedKey::ArrowLeft, false), Some(KeyCommand::Mirror { axis: 1, copy: false }));
+        assert_eq!(arrow(NamedKey::ArrowUp, true), Some(KeyCommand::Mirror { axis: 2, copy: true }));
+        assert_eq!(arrow(NamedKey::ArrowDown, false), None);
+        assert_eq!(key_command(&Key::Named(NamedKey::ArrowRight), Tool::Walk, false, false), None, "Walk's own arrows");
+    }
+
+    #[test]
+    fn the_mirror_tool_s_first_click_selects_and_the_next_flips() {
+        assert_eq!(mirror_click(None, Tool::Mirror, false, false), Some(MirrorClick::Select));
+        assert_eq!(mirror_click(None, Tool::Mirror, true, false), Some(MirrorClick::Flip { copy: false }));
+        assert_eq!(mirror_click(None, Tool::Mirror, true, true), Some(MirrorClick::Flip { copy: true }));
+        // Edit > Mirror > across a face (its copy choice, or Ctrl) with whatever tool in hand
+        assert_eq!(mirror_click(Some(true), Tool::Select, true, false), Some(MirrorClick::Flip { copy: true }));
+        assert_eq!(mirror_click(Some(false), Tool::Move, true, true), Some(MirrorClick::Flip { copy: true }));
+        assert_eq!(mirror_click(None, Tool::Select, true, true), None, "an ordinary click");
+    }
+
+    #[test]
     fn a_save_that_left_something_out_says_what_and_offers_a_full_copy() {
         assert!(saved_notice(Path::new("/m/house.step"), &[]).is_none(), "nothing left out: no notice");
         let n = saved_notice(Path::new("/m/house.step"), &["1 guide".to_string(), "2 textures".to_string()]).unwrap();
@@ -3727,6 +3894,119 @@ mod tests {
         assert_eq!(n.lines[1..], ["•  1 guide".to_string(), "•  2 textures".to_string()]);
         assert_eq!(n.copy, Some(PathBuf::from("/m/house.ddls")), "the copy goes beside the file, as .ddls");
     }
+
+    #[test]
+    fn an_open_or_import_answered_after_the_model_changed_while_choosing_is_refused() {
+        let mut m = Model::new();
+        let saved = document_key(1, &m, None);
+        // a line not saved, asked about when Open was chosen
+        m.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        let asked = document_key(1, &m, None);
+        // another line drawn while the file chooser was open (the window still takes clicks)
+        m.add_line([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+        let now = document_key(1, &m, None);
+        assert!(stale_choice(Purpose::Open, saved, asked, now), "the second line is not thrown away unasked");
+        assert!(stale_choice(Purpose::Import, saved, asked, now));
+        let save = Purpose::SaveAs(daedalus_io::formats::Format::Native);
+        assert!(!stale_choice(save, saved, asked, now), "a save keeps the lines: it goes ahead");
+        assert!(!stale_choice(Purpose::Open, now, asked, now), "saved meanwhile: nothing is lost");
+        assert!(!stale_choice(Purpose::Open, saved, now, now), "changes made before the chooser opened were asked about then");
+        assert!(m.undo());
+        assert!(!stale_choice(Purpose::Open, saved, asked, document_key(1, &m, None)), "undone: the model is as it was when asked");
+        // File > New meanwhile: nothing to lose until the new model is changed too
+        let mut new = Model::new();
+        let renewed = document_key(2, &new, None);
+        assert!(!stale_choice(Purpose::Open, renewed, asked, renewed));
+        new.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        assert!(stale_choice(Purpose::Open, renewed, asked, document_key(2, &new, None)), "a new document meanwhile, changed since");
+    }
+
+    #[test]
+    fn an_open_or_import_answered_after_the_stress_test_study_changed_while_choosing_is_refused() {
+        // a bar as a group, and its Stress Test study as saved with it
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0]).unwrap();
+        m.push_pull(0, 0.01).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        let mut study = stressui::Stress::new(&m, g).unwrap();
+        let saved = document_key(1, &m, Some(&study));
+        // the force changed in the Stress Test panel while the file chooser was open; the model itself is as it was
+        study.set_settings(stressui::Settings { force: 300.0, ..study.settings() });
+        let now = document_key(1, &m, Some(&study));
+        assert!(stale_choice(Purpose::Open, saved, saved, now), "the new force is not thrown away unasked");
+        assert!(stale_choice(Purpose::Import, saved, saved, now));
+    }
+
+    #[test]
+    fn entity_info_on_a_read_only_import_s_edges_reads_the_import_and_offers_nothing_to_type_into() {
+        // a circle of 24 segments, radius 1 m, as one face
+        let mut circle = Mesh::new();
+        let ring = (0..24)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 24.0;
+                circle.add_vertex([a.cos(), a.sin(), 0.0])
+            })
+            .collect();
+        circle.add_face(ring);
+        let whole = |mesh: &Mesh| {
+            let mut e = daedalus_core::curve::curve_through(mesh, 0, 1).unwrap().edges();
+            e.sort_unstable();
+            e
+        };
+        let units = daedalus_core::units::Units::Metres;
+        // in the model, the whole circle selected: its radius and segments can be typed
+        let model = Model::from_scene(Scene::from_mesh(circle.clone())).unwrap();
+        let shown = model.mesh().to_mesh();
+        let info = edge_info(Some(&model), &shown, &whole(&shown), units, 0);
+        assert!(matches!(info, Some(ui::Info::Curve { editable: true, segments: 24, .. })), "{info:?}");
+        // a read-only import (the model is empty then): its own edges are read, and only shown
+        assert_eq!(edge_info(None, &circle, &whole(&circle), units, 0), Some(ui::Info::Many(24)));
+        let side = daedalus_core::units::format(2.0 * (std::f64::consts::PI / 24.0).sin(), units);
+        assert_eq!(edge_info(None, &circle, &[[0, 1]], units, 0), Some(ui::Info::Edge { length: side }));
+        assert_eq!(edge_info(None, &circle, &[[0, 99]], units, 0), None, "an edge the import does not have shows nothing");
+    }
+}
+
+/// What View > Hidden Geometry draws: what is hidden inside each group of the open context (by its number), and the rest
+/// ([`Model::hidden_parts`]).
+type HiddenParts = (Vec<(usize, Mesh)>, Mesh);
+
+/// Adds `m` to what is drawn: its faces to `display`, with their triangles to `tris` and its edges to `edges`.
+fn append_drawn(display: &mut Mesh, tris: &mut Tris, edges: &mut Vec<(u32, u32)>, m: &Mesh) {
+    let base = display.positions.len() as u32;
+    tris.extend(m.face_triangles().iter().map(|ts| ts.iter().map(|t| t.map(|v| v + base)).collect::<Vec<_>>()));
+    edges.extend(m.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
+    display.append(m);
+}
+
+/// Adds what View > Hidden Geometry draws to what is drawn ([`append_drawn`]): what is hidden inside each group of the open
+/// context, where the group is (and where `moving` shows it going, while Move, Rotate or Scale is under way), then the rest.
+/// Returns whose each face added inside a group is, in order: a click on it is a click on that group (the rest come after
+/// them and are nobody's).
+fn append_hidden(
+    display: &mut Mesh,
+    tris: &mut Tris,
+    edges: &mut Vec<(u32, u32)>,
+    (inside, rest): &HiddenParts,
+    moving: Option<&(Vec<usize>, daedalus_core::scene::Xform, bool)>,
+) -> Vec<usize> {
+    let mut owners = Vec::new();
+    for (i, m) in inside {
+        let from = display.faces.len();
+        match moving.filter(|(ids, _, _)| ids.contains(i)) {
+            Some((_, xf, copy)) => {
+                if *copy {
+                    append_drawn(display, tris, edges, m);
+                }
+                append_drawn(display, tris, edges, &m.transformed(xf));
+            }
+            None => append_drawn(display, tris, edges, m),
+        }
+        owners.extend(std::iter::repeat_n(*i, display.faces.len() - from));
+    }
+    append_drawn(display, tris, edges, rest);
+    owners
 }
 
 /// Events from outside the window: the desktop switched between light and dark; the file chooser answered.
@@ -3755,6 +4035,28 @@ impl TextRef {
             (Some(TextRef::Model(g)), TextRef::Model(j)) if g < j => Some(TextRef::Model(j - 1)),
             (Some(TextRef::Screen(g)), TextRef::Screen(j)) if g < j => Some(TextRef::Screen(j - 1)),
             _ => Some(self),
+        }
+    }
+}
+
+/// What a left press on the view is for, before the tool has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LeftPress {
+    /// Words are being typed into text: the press finishes them and is nothing else (a click away from them, as in
+    /// SketchUp; the Text tool's click on bare ground would make more text).
+    FinishTyping,
+    /// The tool's, with the screen text under the mouse (its number) when the model can be changed, for Select and Move to
+    /// take hold of.
+    Tool(Option<usize>),
+}
+
+impl LeftPress {
+    /// `typing`: words are being typed into text; `writable`: the model can be changed; `under`: the text under the mouse.
+    fn new(typing: bool, writable: bool, under: Option<TextRef>) -> LeftPress {
+        match under {
+            _ if typing => LeftPress::FinishTyping,
+            Some(TextRef::Screen(i)) if writable => LeftPress::Tool(Some(i)),
+            _ => LeftPress::Tool(None),
         }
     }
 }
@@ -3872,11 +4174,29 @@ impl ApplicationHandler<AppEvent> for App {
                 match button {
                     MouseButton::Left => {
                         if down {
-                            s.press_at = s.cursor;
-                            s.left_down = true;
-                            if s.tools.tool == Tool::Freehand && s.readonly.is_none() {
-                                let c = s.resolve_cursor();
-                                s.tools.freehand_press(&c);
+                            match LeftPress::new(s.label_edit.is_some(), s.readonly.is_none(), s.label_at()) {
+                                LeftPress::FinishTyping => {
+                                    let _ = s.finish_label();
+                                }
+                                LeftPress::Tool(text) => {
+                                    s.press_at = s.cursor;
+                                    s.left_down = true;
+                                    if s.tools.tool == Tool::Freehand && s.readonly.is_none() {
+                                        let c = s.resolve_cursor();
+                                        s.tools.freehand_press(&c);
+                                    }
+                                    // Select and Move take hold of the screen text under the mouse, to drag it (Move carries
+                                    // it after a click too); text Move carries is put down by this press
+                                    s.tools.press_screen_text(&s.model, text, s.cursor);
+                                }
+                            }
+                        } else if s.left_down && s.tools.screen_text_pressed() {
+                            s.left_down = false;
+                            let (moved, view) = (s.dragged(), s.size());
+                            if s.tools.release_screen_text(&mut s.model, s.cursor, view, moved) {
+                                s.window.request_redraw();
+                            } else {
+                                s.click();
                             }
                         } else if s.left_down && s.tools.tool == Tool::Freehand {
                             s.left_down = false;
@@ -3943,8 +4263,8 @@ impl ApplicationHandler<AppEvent> for App {
                     s.camera.pan(dx, dy);
                 } else if s.left_down && tool == Tool::Zoom {
                     s.camera.zoom(-dy * 0.05, None);
-                } else if s.left_down && (tool == Tool::ZoomWindow || tool == Tool::Select) {
-                    // the rectangle is drawn in render()
+                } else if s.left_down && (tool == Tool::ZoomWindow || tool == Tool::Select || s.tools.holds_screen_text()) {
+                    // the rectangle, or the screen text being dragged, is drawn in render()
                 } else if s.left_down && tool == Tool::LookAround {
                     s.camera.look_around(-dx, dy);
                 } else if s.left_down && tool == Tool::Walk {

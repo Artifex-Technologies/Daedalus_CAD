@@ -7,7 +7,8 @@
 //! left are welded back together, edges that end part-way along another are split there (T-junctions), and pieces lying in
 //! one plane are merged back into whole faces.
 //!
-//! A piece keeps the paint of the face it came from. Everything is f64, with a tolerance from the solids' size.
+//! A piece keeps the paint, Hide flag and layer of the face it came from, and an edge lying along a hidden edge or one on a
+//! layer takes its flag and layer, so what was hidden stays hidden. Everything is f64, with a tolerance from the solids' size.
 
 use crate::{Mesh, Paint};
 
@@ -46,12 +47,45 @@ impl Plane {
     }
 }
 
-/// A convex piece of a face: its corners (counter-clockwise from outside), its plane, and the paint of its face.
+/// A convex piece of a face: its corners (counter-clockwise from outside), its plane, and its face's paint, Hide flag and
+/// layer.
 #[derive(Debug, Clone)]
 struct Poly {
     pts: Vec<V>,
     plane: Plane,
     paint: Option<Paint>,
+    hidden: bool,
+    layer: u16,
+}
+
+/// An edge of a solid that is hidden or on a layer: the result's edges lying along it take its Hide flag and layer.
+struct Marked {
+    from: V,
+    to: V,
+    hidden: bool,
+    layer: u16,
+}
+
+/// The edges of `m` that are hidden or on a layer.
+fn marked(m: &Mesh) -> Vec<Marked> {
+    if m.hidden_edges.is_empty() && m.edge_layers.is_empty() {
+        return Vec::new();
+    }
+    let there: std::collections::HashSet<(u32, u32)> = m.edges().into_iter().collect();
+    let mut ends: Vec<(u32, u32)> =
+        m.hidden_edges.iter().chain(m.edge_layers.iter().map(|(e, _)| e)).map(|&[a, b]| (a.min(b), a.max(b))).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    ends.into_iter()
+        .filter(|e| there.contains(e))
+        .map(|(a, b)| Marked {
+            from: m.positions[a as usize],
+            to: m.positions[b as usize],
+            hidden: m.edge_hide_flag(a, b),
+            layer: m.edge_layer(a, b),
+        })
+        .filter(|e| e.hidden || e.layer != 0)
+        .collect()
 }
 
 impl Poly {
@@ -231,11 +265,11 @@ pub enum Op {
 fn pieces(m: &Mesh) -> Vec<Poly> {
     let mut out = Vec::new();
     for f in 0..m.faces.len() {
-        let paint = m.color_of(f);
+        let (paint, hidden, layer) = (m.color_of(f), m.hide_flag(f), m.layer_of(f));
         for t in m.triangulate_face(f) {
             let pts = t.map(|v| m.positions[v as usize]);
             if let Some(plane) = Plane::through(pts[0], pts[1], pts[2]) {
-                out.push(Poly { pts: pts.to_vec(), plane, paint });
+                out.push(Poly { pts: pts.to_vec(), plane, paint, hidden, layer });
             }
         }
     }
@@ -299,7 +333,11 @@ fn boolean_here(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
             p.flip();
         }
     }
-    assemble(all, eps)
+    let mut out = assemble(all, eps);
+    let mut edges = marked(a);
+    edges.extend(marked(b));
+    mark_edges(&mut out, &edges, eps);
+    out
 }
 
 /// The pieces as one surface: corners within `eps` welded, T-junctions split, then pieces in one plane merged.
@@ -338,10 +376,40 @@ fn assemble(polys: Vec<Poly>, eps: f64) -> Mesh {
         m.faces.push(ring);
         let f = m.faces.len() - 1;
         m.set_color(f, p.paint);
+        if p.hidden {
+            m.set_hidden(f, true);
+        }
+        if p.layer != 0 {
+            m.set_layer(f, p.layer);
+        }
     }
     split_t_junctions(&mut m, eps);
     let (merged, _) = crate::merge::merge_coplanar(&m, eps);
     merged
+}
+
+/// Each edge of `m` lying along one of `marked` (both its ends within `eps` of it) takes that one's Hide flag and layer.
+fn mark_edges(m: &mut Mesh, marked: &[Marked], eps: f64) {
+    if marked.is_empty() {
+        return;
+    }
+    let near = |e: &Marked, p: V| {
+        let d = sub(e.to, e.from);
+        let t = (dot(sub(p, e.from), d) / dot(d, d).max(1e-300)).clamp(0.0, 1.0);
+        let off = sub(p, lerp(e.from, e.to, t));
+        dot(off, off).sqrt() <= eps
+    };
+    for (a, b) in m.edges() {
+        let (p, q) = (m.positions[a as usize], m.positions[b as usize]);
+        if let Some(e) = marked.iter().find(|e| near(e, p) && near(e, q)) {
+            if e.hidden {
+                m.set_edge_hidden(a, b, true);
+            }
+            if e.layer != 0 {
+                m.set_edge_layer(a, b, e.layer);
+            }
+        }
+    }
 }
 
 /// Every corner lying part-way along another face's edge goes into that edge too, so neighbouring pieces share whole edges.
@@ -482,6 +550,61 @@ mod tests {
         // the outside is red; the faces of the notch came from b and are unpainted
         assert!((0..s.faces.len()).any(|f| s.color_of(f).is_some()));
         assert!((0..s.faces.len()).any(|f| s.color_of(f).is_none()));
+    }
+
+    /// DAE-46: each face of the result is on the layer of the face it came from, as its paint is.
+    #[test]
+    fn layers_follow_the_pieces() {
+        let mut a = cuboid([0.0; 3], [2.0, 2.0, 2.0]);
+        for f in 0..6 {
+            a.set_layer(f, 1);
+        }
+        let mut b = cuboid([1.0, 1.0, 1.0], [3.0, 3.0, 3.0]);
+        for f in 0..6 {
+            b.set_layer(f, 2);
+        }
+        for op in [Op::Union, Op::Subtract, Op::Intersect] {
+            let s = boolean(&a, &b, op);
+            let on: Vec<u16> = (0..s.faces.len()).map(|f| s.layer_of(f)).collect();
+            assert!(on.contains(&1) && on.contains(&2) && !on.contains(&0), "{op:?}: {on:?}");
+            // a face from the first box lies on one of its planes, at 0 or 2 (the notch's at 1 or 3 came from the second)
+            for f in 0..s.faces.len() {
+                let p = s.faces[f].iter().map(|&v| s.positions[v as usize]).collect::<Vec<_>>();
+                let flat = (0..3).find(|&k| p.iter().all(|q| (q[k] - p[0][k]).abs() < 1e-9)).unwrap();
+                let from_a = p[0][flat].abs() < 1e-9 || (p[0][flat] - 2.0).abs() < 1e-9;
+                assert_eq!(s.layer_of(f), if from_a { 1 } else { 2 }, "{op:?}: face {f} at {:?}", p[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn hide_flags_and_layers_follow_the_pieces_and_the_edges() {
+        // a's side at x = 0 hidden, and an upright edge of it; b's side at x = 3 on layer 2, and its top edge on layer 5
+        let on = |m: &Mesh, f: usize, x: f64| m.faces[f].iter().all(|&v| (m.positions[v as usize][0] - x).abs() < 1e-9);
+        let mut a = cuboid([0.0; 3], [2.0, 2.0, 2.0]);
+        let side = (0..6).find(|&f| on(&a, f, 0.0)).unwrap();
+        a.set_hidden(side, true);
+        a.set_edge_hidden(0, 4, true);
+        let mut b = cuboid([1.0, 0.0, 0.0], [3.0, 2.0, 2.0]);
+        let far = (0..6).find(|&f| on(&b, f, 3.0)).unwrap();
+        b.set_layer(far, 2);
+        b.set_edge_layer(5, 7, 5);
+        let u = boolean(&a, &b, Op::Union);
+        assert_eq!(u.faces.len(), 6, "the shown faces merged whole");
+        let hidden: Vec<usize> = (0..6).filter(|&f| u.hide_flag(f)).collect();
+        assert!(hidden.len() == 1 && on(&u, hidden[0], 0.0), "the side at x = 0 is still hidden");
+        let layered: Vec<(usize, u16)> = (0..6).map(|f| (f, u.layer_of(f))).filter(|&(_, l)| l != 0).collect();
+        assert!(layered.len() == 1 && layered[0].1 == 2 && on(&u, layered[0].0, 3.0), "the side at x = 3 is still on layer 2");
+        let edge = |p: V, q: V| {
+            let at = |c: V| u.positions.iter().position(|&x| dot(sub(x, c), sub(x, c)) < 1e-18).unwrap() as u32;
+            (at(p), at(q))
+        };
+        let (a0, a1) = edge([0.0; 3], [0.0, 0.0, 2.0]);
+        assert!(u.edge_hide_flag(a0, a1));
+        assert_eq!(u.hidden_edges.len(), 1, "no other edge hidden");
+        let (b0, b1) = edge([3.0, 0.0, 2.0], [3.0, 2.0, 2.0]);
+        assert_eq!(u.edge_layer(b0, b1), 5);
+        assert_eq!(u.edges().into_iter().filter(|&(p, q)| u.edge_layer(p, q) != 0).count(), 1);
     }
 
     #[test]

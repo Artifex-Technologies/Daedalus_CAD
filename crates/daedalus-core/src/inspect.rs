@@ -429,6 +429,15 @@ pub fn repair(mesh: &Mesh, tol: f64) -> (Mesh, RepairSummary) {
     (out, s)
 }
 
+/// Tools > Repair Solid: [`repair`] at ten times the mesh's own tolerance (imports, STL in particular, are rougher than a
+/// model drawn here), then the faces in one plane merged, so an import's triangle pairs become the faces they were drawn as.
+/// What [`repair`] keeps of each face (identity, paint, Hide flag, layer) the merge keeps too.
+pub fn repair_solid(mesh: &Mesh) -> (Mesh, RepairSummary) {
+    let (fixed, summary) = repair(mesh, mesh.tolerance() * 10.0);
+    let (merged, _) = crate::merge::merge_coplanar(&fixed, fixed.tolerance() * 10.0);
+    (merged, summary)
+}
+
 /// Every edge of face `f`, its outline's and its openings', each as its ring runs.
 fn face_edges<'a>(faces: &'a [Vec<u32>], holes: &'a [Vec<Vec<u32>>], f: usize) -> impl Iterator<Item = (u32, u32)> + 'a {
     ring_edges(&faces[f]).chain(holes.get(f).into_iter().flatten().flat_map(|h| ring_edges(h)))
@@ -854,6 +863,36 @@ mod tests {
         assert!(!fixed.hide_flag(at(100)));
         assert_eq!(fixed.layer_of(at(100)), 0);
         assert_eq!(fixed.layers_off, vec![3]);
+    }
+
+    #[test]
+    fn repair_solid_keeps_a_hidden_face_hidden() {
+        // a box drawn as a model, its top hidden; then the top split in two triangles and a side left open (as an import
+        // could have it): Repair Solid fills the side, joins the triangles again, and the top is still hidden
+        let mut model = crate::Model::new();
+        model.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        model.push_pull(0, 1.0).unwrap();
+        let top = (0..model.mesh().face_count()).find(|&f| model.mesh().face_normal(f)[2] > 0.9).unwrap();
+        let top_id = model.mesh().face_id(top);
+        model.hide(&[top], &[], &[]).unwrap();
+        let mut mesh = model.mesh().to_mesh();
+        let side = (0..mesh.faces.len()).find(|&f| f != top && !mesh.hide_flag(f)).unwrap();
+        let ring = mesh.faces[top].clone();
+        mesh.faces[top] = vec![ring[0], ring[1], ring[2]];
+        mesh.faces.push(vec![ring[0], ring[2], ring[3]]);
+        mesh.set_hidden(mesh.faces.len() - 1, true);
+        mesh.remove_face(side);
+        let (fixed, s) = repair_solid(&mesh);
+        assert!(s.changed_anything() && s.filled_holes == 1, "{s:?}");
+        let h = crate::HalfEdgeMesh::from_mesh(&fixed).unwrap();
+        model.set_mesh(h);
+        let after = model.mesh().to_mesh();
+        assert_eq!(after.faces.len(), 6, "the top's halves are one face again");
+        let hidden: Vec<usize> = (0..after.faces.len()).filter(|&f| after.hide_flag(f)).collect();
+        assert_eq!(hidden.len(), 1);
+        assert!(model.mesh().face_normal(hidden[0])[2] > 0.9, "the top");
+        assert_eq!(after.face_id(hidden[0]), top_id, "and still that face");
+        assert!(inspect(&after, TOL).is_solid());
     }
 
     #[test]

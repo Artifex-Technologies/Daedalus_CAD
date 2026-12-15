@@ -31,6 +31,9 @@ pub enum Tool {
     Move,
     Rotate,
     Scale,
+    /// Mirror (SketchUp's Flip): click a face to flip the selection across its plane, or press an arrow key for the red,
+    /// green or blue plane through the selection's middle; Ctrl copies.
+    Mirror,
     Eraser,
     TapeMeasure,
     Protractor,
@@ -44,7 +47,8 @@ pub enum Tool {
     Text,
     Axes,
     Text3D,
-    /// Solid Tools: click one solid group or component, then another.
+    /// Solid Tools: click one solid group or component, then another (Outer Shell, Union and Intersect also take a
+    /// selection of several: [`Tools::solid_click`]).
     OuterShell,
     SolidIntersect,
     SolidUnion,
@@ -85,7 +89,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 54] = [
+    pub const ALL: [Tool; 55] = [
         Tool::Select,
         Tool::Line,
         Tool::Rectangle,
@@ -106,6 +110,7 @@ impl Tool {
         Tool::Move,
         Tool::Rotate,
         Tool::Scale,
+        Tool::Mirror,
         Tool::Eraser,
         Tool::TapeMeasure,
         Tool::Protractor,
@@ -164,6 +169,7 @@ impl Tool {
             Tool::Move => "Move",
             Tool::Rotate => "Rotate",
             Tool::Scale => "Scale",
+            Tool::Mirror => "Mirror",
             Tool::Eraser => "Eraser",
             Tool::TapeMeasure => "Tape Measure",
             Tool::Protractor => "Protractor",
@@ -221,6 +227,7 @@ impl Tool {
             Tool::Pan => Some("H"),
             Tool::Zoom => Some("Z"),
             Tool::Polygon
+            | Tool::Mirror
             | Tool::RotatedRectangle
             | Tool::Pie
             | Tool::Arc
@@ -345,6 +352,21 @@ const RUBBER_BAND: [f32; 4] = [0.05, 0.05, 0.05, 1.0];
 const PUSH_GUIDE: [f32; 4] = [0.2, 0.4, 0.9, 1.0];
 const PROTRACTOR: [f32; 4] = [0.3, 0.3, 0.75, 1.0];
 
+/// The sizes (points) text is drawn in: text with a leader, on its plate, and screen text.
+pub const LABEL_FONT: f32 = 13.0;
+pub const SCREEN_TEXT_FONT: f32 = 18.0;
+
+/// Whether the mouse at `cursor` is on text drawn centred at `centre` (both in pixels) in a font `size` points tall, `ppp`
+/// pixels to a point: inside the box its words fill, from its longest line (a character a little over half the size wide)
+/// and how many lines it has (each a quarter taller than the size), with some room round it. Words shorter than four
+/// characters get the box of four, so they are not too small to take hold of.
+pub fn on_text(text: &str, size: f32, centre: (f32, f32), cursor: (f32, f32), ppp: f32) -> bool {
+    let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(4) as f32;
+    let half_wide = (longest * size * 0.55 / 2.0 + 6.0) * ppp;
+    let half_tall = (text.lines().count().max(1) as f32 * size * 1.25 / 2.0 + 4.0) * ppp;
+    (cursor.0 - centre.0).abs() <= half_wide && (cursor.1 - centre.1).abs() <= half_tall
+}
+
 /// The mouse resolved by the viewer: hits on geometry, snaps, or the ground.
 #[derive(Debug, Clone, Copy)]
 pub struct Hit {
@@ -422,6 +444,8 @@ enum Op {
         base: [f64; 3],
         normal: [f64; 3],
         distance: f64,
+        /// Why the push cannot be made at `distance` (the edit's own error), found by the preview, for the status bar.
+        refused: Option<String>,
     },
     /// 2 Point Arc: the ends `a` and `b` (once set), then the bulge toward the cursor.
     Arc2 {
@@ -543,6 +567,29 @@ enum Op {
     },
 }
 
+/// Screen text taken hold of by Select or Move, to move it.
+#[derive(Debug, Clone, Copy)]
+struct HeldText {
+    /// Its number in the notes, and where it was (fractions of the view's width and height).
+    index: usize,
+    from: [f64; 2],
+    /// Where the mouse took hold of it, in pixels.
+    grab: (f32, f32),
+    /// Move clicked it without a drag: it follows the mouse until the next click, as SketchUp's Move does.
+    carried: bool,
+}
+
+/// Convert to Sheet Metal under way: the solid's instance, the point on its face that stays put, the points on the bend edges.
+pub type Converting = (usize, Option<[f64; 3]>, Vec<[f64; 3]>);
+
+/// The Sheet Metal tools' picks, held by instance number: Convert to Sheet Metal under way (its own coordinates, metres),
+/// and the Fold tool's first point once picked (the part's instance and the point, part mm).
+#[derive(Default)]
+pub struct SheetPicks {
+    pub convert: Option<Converting>,
+    pub fold_first: Option<(usize, [f64; 3])>,
+}
+
 pub struct Tools {
     pub tool: Tool,
     pub circle_segments: u32,
@@ -570,6 +617,12 @@ pub struct Tools {
     pub axes: Axes,
     /// Solid Tools, Stamp and Drape: the first group clicked (an instance of the open context), waiting for the second.
     pub solid_first: Option<usize>,
+    /// The groups the last Solid Tool made, left selected to show them: as long as the selection is just these, it is no
+    /// selection the user made, and Subtract, Trim and Split take the next click as a new first pick.
+    solid_made: Vec<usize>,
+    /// Convert to Sheet Metal's and the Fold tool's picks: they go with another tool (Convert's stay while Convert is taken
+    /// again) and with any change to the model, as `solid_first` does.
+    pub sheet: SheetPicks,
     /// Sandbox: From Scratch's grid spacing and Smoove's radius (metres; typed before the first click).
     pub grid_spacing: f64,
     pub smoove_radius: f64,
@@ -579,6 +632,11 @@ pub struct Tools {
     pub edit_label: Option<usize>,
     /// Screen text just placed (its number in the notes): the viewer opens it for typing.
     pub edit_screen_text: Option<usize>,
+    /// Screen text being moved: dragged with Select or Move, or carried by Move after a click.
+    held_text: Option<HeldText>,
+    /// The left button went down for screen text (to take hold of it, or to put down what Move carries): its release is the
+    /// text's, even when the text was let go meanwhile (Esc, an undo, another tool), and so no tool's click and no Select box.
+    text_press: bool,
     op: Op,
     /// Last push/pull (original face, distance, and the model's state it left), so a value typed right after it re-does it
     /// at that distance, as in SketchUp; only while the model is still as the push left it (else the undo would take back
@@ -605,7 +663,11 @@ impl Default for Tools {
             axes: Axes::default(),
             edit_label: None,
             edit_screen_text: None,
+            held_text: None,
+            text_press: false,
             solid_first: None,
+            solid_made: Vec::new(),
+            sheet: SheetPicks::default(),
             grid_spacing: 1.0,
             smoove_radius: 3.0,
             fillet_segments: daedalus_core::fillet::FILLET_SEGMENTS,
@@ -619,19 +681,29 @@ impl Tools {
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
         self.solid_first = None;
+        self.sheet.fold_first = None;
+        if tool != Tool::SheetConvert {
+            self.sheet.convert = None;
+        }
         self.op = Op::Idle;
         self.hover_face = None;
         self.hover_instance = None;
         self.last_push = None;
         self.copy = false;
         self.last_copy = None;
+        self.held_text = None;
     }
 
     /// Esc: abandons the current operation (or clears the selection).
     pub fn cancel(&mut self) {
+        // screen text being moved goes back where it was, and nothing else is let go
+        if self.held_text.take().is_some() {
+            return;
+        }
         if matches!(self.op, Op::Idle) {
             self.selected.clear();
             self.instances.clear();
+            self.solid_made.clear();
             self.edges.clear();
         }
         self.op = Op::Idle;
@@ -651,8 +723,79 @@ impl Tools {
         self.hover_instance = None;
         self.last_push = None;
         self.last_copy = None;
-        // an instance number may mean another group now
+        // an instance number may mean another group now, and a screen text's number another text
         self.solid_first = None;
+        self.held_text = None;
+        self.sheet = SheetPicks::default();
+        self.solid_made.clear();
+    }
+
+    /// A Solid Tool's click on instance `clicked` of the open context. With two or more groups selected, Outer Shell, Union
+    /// and Intersect work on all of them and the clicked one, as SketchUp does with a selection of several (if that fails,
+    /// the selection stays, to be put right); Subtract, Trim and Split take two solids, so with more than two selected by
+    /// the user they say so and nothing changes. Otherwise the first click picks a solid and the second applies the tool to
+    /// the two. Returns the message for the status bar (None: the hint says what comes next).
+    pub fn solid_click(&mut self, model: &mut Model, clicked: usize) -> Option<String> {
+        use daedalus_core::model::SolidTool;
+        let kind = self.tool.solid()?;
+        let label = self.tool.label();
+        let selected = self.instances.len();
+        if selected >= 2 && kind.takes_many() {
+            self.solid_first = None;
+            let n = selected + usize::from(!self.instances.contains(&clicked));
+            let mut members = self.instances.clone();
+            members.push(clicked);
+            return Some(match model.solid_tool_all(&members, kind) {
+                Ok(made) => {
+                    self.show_made(vec![made]);
+                    match kind {
+                        SolidTool::OuterShell => format!("Outer Shell: the {n} solids' outer shell is one group."),
+                        SolidTool::Intersect => format!("Intersect: what all {n} solids share is one group."),
+                        _ => format!("{label}: the {n} solids are joined into one group."),
+                    }
+                }
+                Err(e) => format!("{label}: {e}."),
+            });
+        }
+        if self.too_many_for_two() {
+            return Some(format!("{label}: pick two solids: it works on two at a time, and {selected} are selected (Esc lets them go)."));
+        }
+        match self.solid_first.take() {
+            None => {
+                self.solid_first = Some(clicked);
+                self.selected.clear();
+                self.edges.clear();
+                self.instances = vec![clicked];
+                None
+            }
+            Some(first) => Some(match model.solid_tool(first, clicked, kind) {
+                Ok(made) => {
+                    let msg = match made.len() {
+                        1 => format!("{label}: one solid group."),
+                        n => format!("{label}: {n} solid groups."),
+                    };
+                    self.show_made(made);
+                    msg
+                }
+                Err(e) => {
+                    self.instances.clear();
+                    format!("{label}: {e}.")
+                }
+            }),
+        }
+    }
+
+    /// After a Solid Tool changed the model: the groups it made are selected, to show them.
+    fn show_made(&mut self, made: Vec<usize>) {
+        self.model_changed();
+        self.instances = made.clone();
+        self.solid_made = made;
+    }
+
+    /// More than two groups are selected, and not just as the last Solid Tool's results: too many for Subtract, Trim and
+    /// Split, which take two.
+    fn too_many_for_two(&self) -> bool {
+        self.instances.len() > 2 && self.instances != self.solid_made
     }
 
     /// The identities of the selected faces, to find them again after an edit (see [`Tools::reselect`]).
@@ -795,6 +938,24 @@ impl Tools {
         self.instances = (0..model.instances().len())
             .filter(|&i| !model.layer_off(model.instances()[i].layer) && (show_hidden || !model.instances()[i].hidden))
             .collect();
+    }
+
+    /// Mirror on the selection across the face under the mouse (the Mirror tool's click, and Edit > Mirror > across a face):
+    /// the plane of the face `hit` is on, a face of the geometry being edited, of a group or component (as it is placed in
+    /// the model) or of what lies outside the open group; copied with `copy`. One undo step; the selection is let go, as
+    /// its faces are numbered anew. Returns the number of things flipped, or why nothing was.
+    pub fn mirror_across(&mut self, model: &mut Model, hit: Option<&Hit>, copy: bool) -> Result<usize, String> {
+        if !self.has_selection() {
+            return Err("Mirror: select what to flip first.".into());
+        }
+        let Some(h) = hit.filter(|h| h.face.is_some() || h.instance.is_some() || h.snap == Snap::OnFace) else {
+            return Err("Mirror: click a face to flip across; nothing was changed.".into());
+        };
+        let n = model
+            .mirror(&self.selected, &self.edges, &self.instances, h.point, h.plane.normal, copy)
+            .map_err(|e| format!("Not mirrored: {e}."))?;
+        self.model_changed();
+        Ok(n)
     }
 
     /// What Move, Rotate and Scale work on: the selection, else the face or group under the mouse.
@@ -965,7 +1126,10 @@ impl Tools {
     pub fn highlight_instances(&self) -> Vec<usize> {
         match (self.tool, &self.op) {
             (Tool::Eraser, Op::Idle) => self.hover_instance.into_iter().collect(),
-            (t, Op::Idle) if t.transforms() && !self.has_selection() => self.hover_instance.into_iter().collect(),
+            // what Move would take under the mouse is not lit while it moves screen text
+            (t, Op::Idle) if t.transforms() && !self.has_selection() && self.held_text.is_none() => {
+                self.hover_instance.into_iter().collect()
+            }
             (t, _) if t.transforms() && !self.has_selection() => self.live_transform().map(|(t, _)| t.inst.clone()).unwrap_or_default(),
             _ => self.instances.clone(),
         }
@@ -976,7 +1140,7 @@ impl Tools {
             (Tool::PushPull, Op::Idle) => self.hover_face.into_iter().collect(),
             (Tool::Eraser, Op::Idle) => Vec::new(),
             (Tool::PushPull, _) => Vec::new(),
-            (t, Op::Idle) if t.transforms() && !self.has_selection() => self.hover_face.into_iter().collect(),
+            (t, Op::Idle) if t.transforms() && !self.has_selection() && self.held_text.is_none() => self.hover_face.into_iter().collect(),
             _ => self.selected.clone(),
         }
     }
@@ -1092,8 +1256,12 @@ impl Tools {
                     }
                 }
             }
-            Op::Push { base, normal, distance, .. } => {
+            Op::Push { base, normal, distance, refused, .. } => {
                 if let Some(d) = closest_on_line(*base, *normal, c.origin, c.dir) {
+                    // a reason belongs to the distance it was found at
+                    if d != *distance {
+                        *refused = None;
+                    }
                     *distance = d;
                 }
             }
@@ -1113,7 +1281,6 @@ impl Tools {
         }
     }
 
-    /// Left click. Returns a status message for errors the user should see.
     /// Whether a click here would make screen text: the Text tool, at its first click, in empty space (nothing of the model
     /// under the mouse, only the ground or the sky), as SketchUp's Text tool does.
     pub fn makes_screen_text(&self, c: &Cursor) -> bool {
@@ -1129,6 +1296,70 @@ impl Tools {
         self.edit_screen_text = Some(model.notes().screen_texts.len() - 1);
     }
 
+    /// The left button goes down, the mouse at `at` (pixels), on screen text `under` (its number) if any. Select and Move
+    /// take hold of that text to drag it (and Move to carry it after a click), when no move is under way; while Move carries
+    /// text, the press is the click that puts it down. Returns whether the press is the text's (see
+    /// [`Tools::screen_text_pressed`]).
+    pub fn press_screen_text(&mut self, model: &Model, under: Option<usize>, at: (f32, f32)) -> bool {
+        if self.held_text.is_none() && matches!(self.tool, Tool::Select | Tool::Move) && matches!(self.op, Op::Idle) {
+            let text = under.and_then(|i| Some((i, model.notes().screen_texts.get(i)?)));
+            self.held_text = text.map(|(i, t)| HeldText { index: i, from: [t.x, t.y], grab: at, carried: false });
+        }
+        self.text_press = self.held_text.is_some();
+        self.text_press
+    }
+
+    /// Whether screen text is being moved (dragged, or carried by Move).
+    pub fn holds_screen_text(&self) -> bool {
+        self.held_text.is_some()
+    }
+
+    /// Whether the left button is down for screen text: until it comes up, the mouse is the text's, even when Esc, an undo
+    /// or another tool let the text go meanwhile.
+    pub fn screen_text_pressed(&self) -> bool {
+        self.text_press
+    }
+
+    /// The screen text being moved, with the mouse at `cursor` in a view `view` pixels wide and tall: its number, and where
+    /// it is drawn (fractions of the view): as far from where it was as the mouse went from where it took hold, kept inside
+    /// the view.
+    pub fn held_screen_text(&self, cursor: (f32, f32), view: (f32, f32)) -> Option<(usize, [f64; 2])> {
+        let h = self.held_text?;
+        let x = h.from[0] + f64::from((cursor.0 - h.grab.0) / view.0.max(1.0));
+        let y = h.from[1] + f64::from((cursor.1 - h.grab.1) / view.1.max(1.0));
+        Some((h.index, [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]))
+    }
+
+    /// The left button comes up; `moved`: the mouse went far enough to make it a drag. A drag puts the screen text it held
+    /// down under the mouse, as one undo step, and so does the click after Move picked it up. A click picks it up with Move
+    /// (it follows the mouse until the next click) and lets it go where it was with Select. Returns whether the release was
+    /// the text's (false: a press that was not, or a plain click, for the tool to take); a press whose text was let go
+    /// meanwhile (Esc, an undo, another tool) ends here and does nothing more.
+    pub fn release_screen_text(&mut self, model: &mut Model, cursor: (f32, f32), view: (f32, f32), moved: bool) -> bool {
+        if !std::mem::take(&mut self.text_press) {
+            return false;
+        }
+        let Some(h) = self.held_text else { return true };
+        if !moved && !h.carried {
+            if self.tool == Tool::Move {
+                self.held_text = Some(HeldText { carried: true, ..h });
+                return true;
+            }
+            self.held_text = None;
+            return false;
+        }
+        let to = self.held_screen_text(cursor, view);
+        self.held_text = None;
+        if let Some((i, [x, y])) = to.filter(|&(i, p)| model.notes().screen_texts.get(i).is_some_and(|t| [t.x, t.y] != p)) {
+            model.edit_notes(|n| {
+                n.screen_texts[i].x = x;
+                n.screen_texts[i].y = y;
+            });
+        }
+        true
+    }
+
+    /// Left click. Returns a status message for errors the user should see.
     pub fn click(&mut self, model: &mut Model, c: &Cursor) -> Result<(), String> {
         self.hover(c);
         let marker = self.marker(c);
@@ -1427,7 +1658,7 @@ impl Tools {
                 if let Some(Hit { face: Some(face), point, .. }) = c.hit {
                     let normal = model.mesh().face_normal(face);
                     if normal != [0.0; 3] {
-                        self.op = Op::Push { face, base: point, normal, distance: 0.0 };
+                        self.op = Op::Push { face, base: point, normal, distance: 0.0, refused: None };
                     }
                 }
             }
@@ -1686,8 +1917,9 @@ impl Tools {
         self.op = Op::Idle;
     }
 
-    /// Mesh to draw instead of the model while push/pull, Move, Rotate or Scale is live.
-    pub fn preview_mesh(&self, model: &Model) -> Option<HalfEdgeMesh> {
+    /// Mesh to draw instead of the model while push/pull, Move, Rotate or Scale is live. A push/pull the model refuses at the
+    /// distance it is dragged to shows none, and leaves the reason in [`Tools::refusal`].
+    pub fn preview_mesh(&mut self, model: &Model) -> Option<HalfEdgeMesh> {
         let moved = |verts: &[u32], f: &dyn Fn([f64; 3]) -> [f64; 3]| {
             let mut m = model.mesh().clone();
             for &v in verts {
@@ -1697,10 +1929,19 @@ impl Tools {
             }
             Some(m)
         };
-        match &self.op {
-            Op::Push { face, distance, .. } if *distance != 0.0 => {
+        match &mut self.op {
+            Op::Push { face, distance, refused, .. } if *distance != 0.0 => {
                 // the same edit as the commit, merge included
-                model.push_pull_preview(*face, *distance).ok()
+                match model.push_pull_preview(*face, *distance) {
+                    Ok(m) => {
+                        *refused = None;
+                        Some(m)
+                    }
+                    Err(e) => {
+                        *refused = Some(format!("Cannot push or pull this far: {e}."));
+                        None
+                    }
+                }
             }
             // Move with Ctrl: the faces stay, and a copy follows the mouse
             Op::Move { t, base, cursor: Some(c), .. } if self.copy && !t.faces.is_empty() => {
@@ -1722,6 +1963,25 @@ impl Tools {
             }
             _ => None,
         }
+    }
+
+    /// Why the push/pull being dragged cannot be made where it is now (found by [`Tools::preview_mesh`]), for the status bar;
+    /// None while it can, and once the drag is over.
+    pub fn refusal(&self) -> Option<&str> {
+        match &self.op {
+            Op::Push { refused, .. } => refused.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Mouse moved ([`Tools::hover`]): whether the view must be built again for what the tool shows of the model. It must
+    /// while a preview follows the mouse, and once when a push/pull is first refused (its last preview gives way to the
+    /// model as it is). While it stays refused the view stays as it is; only the reason in the status bar changes.
+    pub fn hover_preview(&mut self, model: &Model, c: &Cursor) -> bool {
+        let was_refused = self.refusal().is_some();
+        self.hover(c);
+        let preview = self.preview_mesh(model).is_some() || self.preview_instances().is_some();
+        preview || (!was_refused && self.refusal().is_some())
     }
 
     /// Guides to draw: the ones placed, plus the one Tape Measure or Protractor would place now.
@@ -1878,6 +2138,11 @@ impl Tools {
 
     /// SketchUp-style hint for the status bar.
     pub fn status(&self) -> &'static str {
+        match self.held_text {
+            Some(HeldText { carried: true, .. }) => return "Click where the text goes. Esc puts it back.",
+            Some(_) => return "Let go where the text goes. Esc puts it back.",
+            None => {}
+        }
         match (self.tool, &self.op) {
             (Tool::Select, _) => "Click or drag to select (left to right: wholly inside; right to left: touching). Ctrl adds, Shift toggles, a triple-click takes everything joined. Double-click a group to edit it.",
             (Tool::RotatedRectangle, Op::Idle) => "Select first corner.",
@@ -1904,7 +2169,7 @@ impl Tools {
             (Tool::Offset, _) => "Move in to set the distance and click, or type it.",
             (Tool::Pie, Op::Pie { start: None, .. }) => "Select start of the arc, or type a radius.",
             (Tool::Pie, _) => "Select end of the arc, or type an angle in degrees.",
-            (Tool::Move, Op::Idle) => "Pick a point to move from. Moves the selection, or the face under the mouse.",
+            (Tool::Move, Op::Idle) => "Pick a point to move from. Moves the selection, or the face under the mouse. Screen text: drag it, or click it.",
             (Tool::Move, _) if self.copy => "Copy: pick where the copy goes, or type a distance. Then type x5 for an array, /5 to divide.",
             (Tool::Move, _) => "Pick the point to move to, or type a distance. Close to an axis it locks onto it. Ctrl copies.",
             (Tool::Rotate, Op::Idle) => "Pick the center of rotation. Turns the selection, or the face under the mouse.",
@@ -1912,6 +2177,10 @@ impl Tools {
             (Tool::Rotate, _) => "Turn to the angle and click, or type degrees. It snaps every 15 degrees.",
             (Tool::Scale, Op::Idle) => "Pick a grip: a corner or edge point. It scales from the opposite corner.",
             (Tool::Scale, _) => "Move to scale and click, or type a factor (2 doubles it) or a length.",
+            (Tool::Mirror, _) if !self.has_selection() => "Click what to mirror (or select it first).",
+            (Tool::Mirror, _) => {
+                "Click a face to flip the selection across its plane, or press the Right, Left or Up arrow key for the red, green or blue plane through its middle. Ctrl copies."
+            }
             (Tool::TapeMeasure, Op::Idle) => "Pick a point to measure from.",
             (Tool::TapeMeasure, _) => "Pick the point to measure to, or type a length. Leaves a guide line and a guide point.",
             (Tool::Protractor, Op::Idle) => "Pick the protractor's center.",
@@ -1921,7 +2190,7 @@ impl Tools {
             (Tool::Text, Op::Idle) => {
                 "Click what the text points at (a face shows its area, a corner its position), or empty space for text fixed to the view."
             }
-            (Tool::Text, _) => "Click where the text goes. Then type the words and press Enter.",
+            (Tool::Text, _) => "Click where the text goes. Type the words (Enter starts a new line), then click away or press Ctrl+Enter.",
             (Tool::Axes, Op::Idle) => "Pick the new origin of the drawing axes. Tools > Reset Axes puts them back.",
             (Tool::Axes, Op::Axes { red: None, .. }) => "Pick the direction of the red axis.",
             (Tool::Axes, _) => "Pick the direction of the green axis (blue follows).",
@@ -1943,10 +2212,27 @@ impl Tools {
             (Tool::Trim, _) => "Click a line where it is to go: the stretch between the crossings either side of the click is taken away (to the end of the line where nothing crosses that side).",
             (Tool::Extend, _) => "Click a line near the end to lengthen: it runs to the first line or edge it would meet, and closes the face that completes.",
             (Tool::Stress, _) => "Click a solid group or component to test, then the faces that hold it (supports) and the faces that are pushed (loads); then Run in the Stress Test panel.",
+            // with several groups selected, a click takes them all, or is refused by the tools that take two
+            (t, _) if t.solid().is_some_and(|k| k.takes_many()) && self.instances.len() >= 2 => match t {
+                Tool::OuterShell => "Click one of the selected solids: their outer shell becomes one group (a solid clicked outside the selection joins them).",
+                Tool::SolidIntersect => "Click one of the selected solids: what they all share becomes one group (a solid clicked outside the selection counts too).",
+                _ => "Click one of the selected solids: they all join into one group (a solid clicked outside the selection joins them).",
+            },
+            (t, _) if t.solid().is_some() && self.too_many_for_two() => {
+                "This tool works on two solids at a time: Esc lets the selection go, then click the two."
+            }
             (t, _) if t.solid().is_some() && self.solid_first.is_none() => match t {
                 Tool::SolidSubtract => "Click the solid to take away (it goes), then the solid to take it from.",
                 Tool::SolidTrim => "Click the solid to trim with (it stays), then the solid to trim.",
-                Tool::OuterShell => "Click a solid group or component, then another. Or select three or more first, then click one of them.",
+                Tool::OuterShell => {
+                    "Click a solid group or component, then another. Or select several first, then click one of them: their outer shell becomes one group."
+                }
+                Tool::SolidUnion => {
+                    "Click a solid group or component, then another. Or select several first, then click one of them: they all join into one group."
+                }
+                Tool::SolidIntersect => {
+                    "Click a solid group or component, then another: what they share is kept. Or select several first, then click one of them: what they all share is kept."
+                }
                 _ => "Click a solid group or component, then another.",
             },
             (Tool::OuterShell | Tool::SolidIntersect | Tool::SolidUnion | Tool::SolidSubtract | Tool::SolidTrim | Tool::SolidSplit, _) => {
@@ -2193,7 +2479,7 @@ fn target_points(model: &Model, t: &Target) -> Vec<[f64; 3]> {
 /// Every face joined to `face` through shared vertices.
 fn connected_faces(mesh: &HalfEdgeMesh, face: usize) -> Vec<usize> {
     let n = mesh.face_count();
-    if face >= n {
+    if face >= n || mesh.face_off(face) {
         return Vec::new();
     }
     let verts: Vec<Vec<u32>> = (0..n).map(|f| mesh.face_vertices(f)).collect();
@@ -2206,10 +2492,11 @@ fn connected_faces(mesh: &HalfEdgeMesh, face: usize) -> Vec<usize> {
     let mut seen = vec![false; n];
     let mut stack = vec![face];
     seen[face] = true;
+    // a face on a layer that is off is not there to pick, nor to reach others through
     while let Some(f) = stack.pop() {
         for v in &verts[f] {
             for &g in &by_vertex[v] {
-                if !seen[g] {
+                if !seen[g] && !mesh.face_off(g) {
                     seen[g] = true;
                     stack.push(g);
                 }
@@ -2496,6 +2783,55 @@ mod tests {
         assert_eq!(Tool::from_key("x"), None);
     }
 
+    #[test]
+    fn the_mirror_tool_flips_the_selection_across_a_face_of_a_group_as_it_is_placed() {
+        // a 2 x 1 x 1 box group made at x 5 and moved 1 m on (x 6 to 8), and a loose 1 m square at the origin
+        let mut m = Model::new();
+        let f = m.add_rectangle([5.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(f, 1.0).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        m.transform_instances(&[g], &Xform::translation([1.0, 0.0, 0.0])).unwrap();
+        let square = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        // the mouse on the group's near side, found as the viewer finds it: on the group as it is drawn, placed in the model
+        let (parts, _) = m.parts();
+        let placed = &parts.iter().find(|(i, _)| *i == g).unwrap().1;
+        let (origin, dir) = ([3.0, 0.5, 0.5], [1.0, 0.0, 0.0]);
+        let (face, d) = placed.pick_face(origin, dir).unwrap();
+        let point = [origin[0] + d, 0.5, 0.5];
+        let normal = HalfEdgeMesh::from_mesh(placed).unwrap().face_normal(face);
+        let on_group = Hit {
+            point,
+            plane: Plane::from_point_normal(point, normal).unwrap(),
+            face: None,
+            line: None,
+            instance: Some(g),
+            snap: Snap::OnFace,
+        };
+        // the geometry being edited, its bounds to a nanometre (the plane is found by a ray, exact only to rounding)
+        let edited = |m: &Model| {
+            let r = |p: [f64; 3]| p.map(|c| (c * 1e9).round() / 1e9 + 0.0);
+            m.mesh().to_mesh().bounds().map(|(lo, hi)| (r(lo), r(hi)))
+        };
+        let (mut t, _) = with(Tool::Mirror);
+        assert!(t.mirror_across(&mut m, Some(&on_group), false).is_err(), "nothing selected");
+        t.select(&m, Some(square), None, false, false, false);
+        // the ground is no face to flip across: nothing changes
+        let ground = at(0.5, 0.5).hit.unwrap();
+        assert!(t.mirror_across(&mut m, Some(&ground), false).is_err());
+        assert!(t.mirror_across(&mut m, None, false).is_err());
+        assert_eq!(edited(&m), Some(([0.0; 3], [1.0, 1.0, 0.0])));
+        // across the group's side at x = 6: the square lands at x 11 to 12
+        assert_eq!(t.mirror_across(&mut m, Some(&on_group), false), Ok(1));
+        assert_eq!(edited(&m), Some(([11.0, 0.0, 0.0], [12.0, 1.0, 0.0])));
+        assert!(!t.has_selection(), "let go: its faces are numbered anew");
+        // with Ctrl a copy: both stay
+        t.select(&m, Some(0), None, false, false, false);
+        t.mirror_across(&mut m, Some(&on_group), true).unwrap();
+        assert_eq!(m.mesh().face_count(), 2);
+        assert_eq!(edited(&m), Some(([0.0; 3], [12.0, 1.0, 0.0])));
+    }
+
     /// A 2 x 2 x 2 box standing on the ground at the origin, and the cursor on its top face.
     fn box_model() -> (Model, Cursor) {
         let mut m = Model::new();
@@ -2583,6 +2919,20 @@ mod tests {
         assert_eq!(t.selected.len(), 6, "the selection stays after a move");
         assert!(m.undo());
         assert_eq!(bounds(&m), ([0.0; 3], [2.0, 2.0, 2.0]));
+    }
+
+    /// DAE-46: a triple-click takes the faces joined to the one clicked, but none on a layer that is off.
+    #[test]
+    fn triple_click_leaves_out_faces_on_a_layer_that_is_off() {
+        let (mut m, top) = box_model();
+        let bottom = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] < -0.9).unwrap();
+        let l = m.add_layer("Floor").unwrap();
+        m.assign_layer(&[bottom], &[], &[], l).unwrap();
+        m.set_layer_visible(l, false).unwrap();
+        let mut t = Tools::default();
+        t.select(&m, top.hit.unwrap().face, None, false, false, true);
+        assert_eq!(t.selected.len(), 5);
+        assert!(!t.selected.contains(&bottom));
     }
 
     #[test]
@@ -3158,6 +3508,75 @@ mod tests {
         );
     }
 
+    /// A 2 m box with a pocket 0.5 deep in its top, and Push/Pull started on the pocket's floor (at 1.5).
+    fn pushing_a_pocket_floor() -> (Model, Tools) {
+        let (mut m, _) = box_model();
+        m.add_outline(&[[0.5, 0.5, 2.0], [1.5, 0.5, 2.0], [1.5, 1.5, 2.0], [0.5, 1.5, 2.0]]).unwrap();
+        let inner = (0..m.mesh().face_count())
+            .find(|&f| m.mesh().face_vertices(f).len() == 4 && m.mesh().face_normal(f)[2] > 0.9 && m.mesh().face_holes(f).is_empty())
+            .unwrap();
+        let floor = m.push_pull(inner, -0.5).unwrap();
+        let (mut t, _) = with(Tool::PushPull);
+        let on_floor = Cursor {
+            origin: [1.0, 1.0, 10.0],
+            dir: [0.0, 0.0, -1.0],
+            hit: Some(Hit {
+                point: [1.0, 1.0, 1.5],
+                plane: Plane::from_point_normal([1.0, 1.0, 1.5], [0.0, 0.0, 1.0]).unwrap(),
+                face: Some(floor),
+                line: None,
+                instance: None,
+                snap: Snap::OnFace,
+            }),
+        };
+        t.click(&mut m, &on_floor).unwrap();
+        (m, t)
+    }
+
+    /// The mouse seen from the side at height `z`: the pocket's floor is dragged to that height (by `z` less 1.5).
+    fn from_the_side(z: f64) -> Cursor {
+        Cursor { origin: [1.0, -10.0, z], dir: [0.0, 1.0, 0.0], hit: None }
+    }
+
+    #[test]
+    fn a_push_dragged_to_a_refused_distance_says_why() {
+        let (m, mut t) = pushing_a_pocket_floor();
+        // down 0.5: a deeper pocket, shown, nothing refused
+        t.hover(&from_the_side(1.0));
+        assert!(t.preview_mesh(&m).is_some());
+        assert_eq!(t.refusal(), None);
+        // down 5, out through the bottom: no preview, and the reason for the status bar
+        t.hover(&from_the_side(-3.5));
+        assert!(t.preview_mesh(&m).is_none());
+        let why = t.refusal().expect("a reason to show").to_string();
+        assert!(why.contains(&daedalus_core::TopologyError::PushedThrough.to_string()), "{why}");
+        // back to a distance that works: the reason goes
+        t.hover(&from_the_side(1.0));
+        assert!(t.preview_mesh(&m).is_some());
+        assert_eq!(t.refusal(), None);
+        // and with the push given up
+        t.hover(&from_the_side(-3.5));
+        t.preview_mesh(&m);
+        assert!(t.refusal().is_some());
+        t.cancel();
+        assert_eq!(t.refusal(), None);
+    }
+
+    #[test]
+    fn a_push_that_stays_refused_builds_the_view_again_only_when_first_refused() {
+        let (m, mut t) = pushing_a_pocket_floor();
+        // a deeper pocket follows the mouse
+        assert!(t.hover_preview(&m, &from_the_side(1.0)));
+        // out through the bottom: the last preview gives way to the model as it is
+        assert!(t.hover_preview(&m, &from_the_side(-3.5)));
+        // further out, still refused: the view stays as it is, only the reason is found again
+        assert!(!t.hover_preview(&m, &from_the_side(-4.0)));
+        assert!(t.refusal().is_some());
+        // back to a pocket: its preview is drawn
+        assert!(t.hover_preview(&m, &from_the_side(1.0)));
+        assert_eq!(t.refusal(), None);
+    }
+
     #[test]
     fn a_push_retyped_after_another_change_takes_nothing_back() {
         let mut m = Model::new();
@@ -3221,6 +3640,178 @@ mod tests {
         m.undo();
         t.model_changed();
         assert!(t.solid_first.is_none(), "after an undo the number may mean another group");
+    }
+
+    /// `n` 2 m cube groups in a row along x, each `step` m after the one before; nothing selected.
+    fn cube_row(n: usize, step: f64) -> (Tools, Model, Vec<usize>) {
+        let mut m = Model::new();
+        let mut ids = Vec::new();
+        for k in 0..n {
+            let f = m.add_rectangle([k as f64 * step, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+            m.push_pull(f, 2.0).unwrap();
+            let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+            ids.push(m.make_group(&all, &[], false).unwrap());
+        }
+        (Tools::default(), m, ids)
+    }
+
+    /// Groups `ids` selected as the Select tool does with Ctrl held.
+    fn select_groups(t: &mut Tools, m: &Model, ids: &[usize]) {
+        for &i in ids {
+            t.select(m, None, Some(i), true, false, false);
+        }
+    }
+
+    fn volume_of(m: &Model) -> f64 {
+        daedalus_core::inspect::signed_volume(&m.flatten())
+    }
+
+    #[test]
+    fn outer_shell_union_and_intersect_take_a_selection_of_two_three_or_four_solids() {
+        // 2 m cubes every 0.5 m along x: n of them make one bar 2 + 0.5 (n - 1) m long, and what all n share is a block
+        // 2 - 0.5 (n - 1) m long, both 2 x 2 across
+        for n in 2..=4 {
+            let (joined, shared) = (2.0 + 0.5 * (n - 1) as f64, 2.0 - 0.5 * (n - 1) as f64);
+            for (tool, long) in [(Tool::OuterShell, joined), (Tool::SolidUnion, joined), (Tool::SolidIntersect, shared)] {
+                let (mut t, mut m, ids) = cube_row(n, 0.5);
+                // two or three selected; the click is on the last of them, or (the fourth) on one outside the selection
+                select_groups(&mut t, &m, &ids[..n.min(3)]);
+                t.set_tool(tool);
+                assert!(t.status().starts_with("Click one of the selected solids"), "{}", t.status());
+                let msg = t.solid_click(&mut m, ids[n - 1]).unwrap();
+                assert!(msg.starts_with(tool.label()) && msg.contains(&format!("{n} solids")), "{msg}");
+                assert_eq!(m.instances().len(), 1, "{msg}");
+                assert_eq!((t.instances.clone(), t.solid_first), (vec![0], None), "the result is selected");
+                let v = volume_of(&m);
+                assert!((v - long * 4.0).abs() < 1e-9, "{msg}: {v}");
+                assert!(m.undo());
+                assert_eq!(m.instances().len(), n, "one undo step");
+            }
+        }
+        // with nothing selected, the hint says what a selection of several does
+        let mut t = Tools::default();
+        for tool in [Tool::OuterShell, Tool::SolidUnion, Tool::SolidIntersect] {
+            t.set_tool(tool);
+            assert!(t.status().contains("select several first"), "{}", t.status());
+        }
+    }
+
+    #[test]
+    fn subtract_trim_and_split_with_more_than_two_selected_say_so_and_change_nothing() {
+        for tool in [Tool::SolidSubtract, Tool::SolidTrim, Tool::SolidSplit] {
+            let (mut t, mut m, ids) = cube_row(3, 1.0);
+            select_groups(&mut t, &m, &ids);
+            t.set_tool(tool);
+            assert!(t.status().contains("two solids at a time"), "{}", t.status());
+            let state = m.state();
+            let msg = t.solid_click(&mut m, ids[1]).unwrap();
+            assert!(msg.starts_with(&format!("{}: pick two solids", tool.label())) && msg.contains("3 are selected"), "{msg}");
+            assert_eq!((m.state(), m.instances().len()), (state, 3), "nothing changed");
+            assert_eq!((t.instances.clone(), t.solid_first), (ids.clone(), None), "the selection stays");
+        }
+    }
+
+    #[test]
+    fn subtract_with_two_selected_still_takes_one_click_after_the_other() {
+        // cubes at x 0..2 and 1..3: the first clicked is taken from the second, leaving 1 x 2 x 2
+        let (mut t, mut m, ids) = cube_row(2, 1.0);
+        select_groups(&mut t, &m, &ids);
+        t.set_tool(Tool::SolidSubtract);
+        assert_eq!(t.solid_click(&mut m, ids[0]), None);
+        assert_eq!((t.solid_first, t.instances.clone()), (Some(ids[0]), vec![ids[0]]));
+        assert_eq!(t.solid_click(&mut m, ids[1]).as_deref(), Some("Subtract: one solid group."));
+        assert!((volume_of(&m) - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_selection_with_a_group_that_is_no_solid_names_it_and_changes_nothing() {
+        let (mut t, mut m, mut ids) = cube_row(2, 1.0);
+        // a lone face, grouped: an open surface
+        let f = m.add_rectangle([9.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        ids.push(m.make_group(&[f], &[], false).unwrap());
+        let name = m.definition(m.instances()[ids[2]].def).unwrap().name.clone();
+        select_groups(&mut t, &m, &ids);
+        for tool in [Tool::OuterShell, Tool::SolidUnion, Tool::SolidIntersect] {
+            t.set_tool(tool);
+            let state = m.state();
+            let msg = t.solid_click(&mut m, ids[0]).unwrap();
+            assert!(msg.starts_with(tool.label()) && msg.contains(&format!("{name} is not a solid")), "{msg}");
+            assert_eq!((m.state(), m.instances().len()), (state, 3), "nothing changed");
+            assert_eq!(t.instances, ids, "the selection stays, to be put right");
+        }
+    }
+
+    #[test]
+    fn intersect_over_a_selection_that_shares_nothing_keeps_the_selection() {
+        // 2 m cubes at x 0, 2.5 and 5: none overlaps the next
+        let (mut t, mut m, ids) = cube_row(3, 2.5);
+        select_groups(&mut t, &m, &ids);
+        t.set_tool(Tool::SolidIntersect);
+        let state = m.state();
+        let msg = t.solid_click(&mut m, ids[0]).unwrap();
+        assert!(msg.starts_with("Intersect: they do not all overlap"), "{msg}");
+        assert_eq!((m.state(), t.instances.clone(), t.solid_first), (state, ids, None), "nothing changed");
+    }
+
+    #[test]
+    fn split_twice_in_a_row_takes_the_next_click_as_a_new_first_pick() {
+        // 2 m cubes at x 0, 1.5 and 3: the first two split into parts at x 0..1.5, 1.5..2 and 2..3.5, left selected
+        let (mut t, mut m, ids) = cube_row(3, 1.5);
+        t.set_tool(Tool::SolidSplit);
+        assert_eq!(t.solid_click(&mut m, ids[0]), None);
+        assert_eq!(t.solid_click(&mut m, ids[1]).as_deref(), Some("Split: 3 solid groups."));
+        assert_eq!(t.instances.len(), 3, "the parts are selected");
+        assert!(!t.status().contains("two solids at a time"), "{}", t.status());
+        // the third cube, untouched, is the first group now: a click on it starts the next Split
+        assert_eq!(t.solid_click(&mut m, 0), None);
+        assert_eq!((t.solid_first, t.instances.clone()), (Some(0), vec![0]));
+        // the part at x 2..3.5 overlaps it at 3..3.5
+        let corner = |m: &Model, i: usize| m.instances()[i].xf.apply([0.0; 3]);
+        let part = (1..m.instances().len()).find(|&i| (corner(&m, i)[0] - 2.0).abs() < 1e-9).unwrap();
+        assert_eq!(t.solid_click(&mut m, part).as_deref(), Some("Split: 3 solid groups."));
+        assert_eq!((m.instances().len(), t.instances.len()), (5, 3));
+        // nothing lost or doubled: 1.5 + 0.5 + 1 + 0.5 + 1.5 m along x, 2 x 2 across
+        assert!((volume_of(&m) - 20.0).abs() < 1e-9, "{}", volume_of(&m));
+        // a group added to the parts by hand makes it a selection the user made, of four
+        select_groups(&mut t, &m, &[0]);
+        let msg = t.solid_click(&mut m, 0).unwrap();
+        assert!(msg.contains("4 are selected"), "{msg}");
+    }
+
+    #[test]
+    fn convert_to_sheet_metal_s_picks_go_with_another_tool_and_with_any_change_to_the_model() {
+        let (mut t, mut m) = grouped_box();
+        let pick = |t: &mut Tools| t.sheet.convert = Some((0, Some([0.0, 0.0, 0.01]), vec![[0.01, 0.0, 0.0]]));
+        t.set_tool(Tool::SheetConvert);
+        pick(&mut t);
+        t.set_tool(Tool::SheetConvert);
+        assert!(t.sheet.convert.is_some(), "Convert taken again keeps what is picked");
+        for tool in [Tool::Fold, Tool::Select] {
+            pick(&mut t);
+            t.set_tool(tool);
+            assert!(t.sheet.convert.is_none(), "{tool:?} lets it go");
+        }
+        // the picked solid deleted while Convert is under way (Delete, as every edit, undo and redo, calls model_changed)
+        t.set_tool(Tool::SheetConvert);
+        pick(&mut t);
+        m.erase_all(&[], &[], &[0]).unwrap();
+        t.model_changed();
+        assert!(t.sheet.convert.is_none(), "its number may mean another solid now");
+    }
+
+    #[test]
+    fn the_fold_tool_s_first_point_goes_with_any_tool_and_with_any_change_to_the_model() {
+        let (mut t, mut m) = grouped_box();
+        for tool in [Tool::Fold, Tool::SheetConvert, Tool::Select] {
+            t.sheet.fold_first = Some((0, [0.0, 10.0, 0.0]));
+            t.set_tool(tool);
+            assert!(t.sheet.fold_first.is_none(), "{tool:?} starts the line again");
+        }
+        t.set_tool(Tool::Fold);
+        t.sheet.fold_first = Some((0, [0.0, 10.0, 0.0]));
+        m.undo();
+        t.model_changed();
+        assert!(t.sheet.fold_first.is_none(), "after an undo the number may mean another part");
     }
 
     #[test]
@@ -3316,6 +3907,9 @@ mod tests {
         assert!(t.makes_screen_text(&sky) && t.makes_screen_text(&ground), "the sky and the bare ground are empty space");
         assert!(!t.makes_screen_text(&top), "a face is something to point at");
         assert!(!t.makes_screen_text(&ground_hit([2.0, 0.0, 0.0], Snap::Endpoint)), "so is a corner");
+        let on = |line, instance| Cursor { hit: ground.hit.map(|h| Hit { line, instance, ..h }), ..ground };
+        assert!(!t.makes_screen_text(&on(Some(0), None)), "and a line lying on the ground");
+        assert!(!t.makes_screen_text(&on(None, Some(0))), "and a group");
         let before = m.flatten();
         t.add_screen_text(&mut m, 0.25, 1.5);
         let n = m.notes();
@@ -3329,6 +3923,144 @@ mod tests {
         // and a Text click already under way (the second, placing the words) does not
         t.click(&mut m, &top).unwrap();
         assert!(!t.makes_screen_text(&sky));
+    }
+
+    #[test]
+    fn the_mouse_is_on_text_inside_the_box_its_words_fill() {
+        let at = (400.0, 300.0);
+        let on = |text: &str, size: f32, dx: f32, dy: f32, ppp: f32| on_text(text, size, at, (at.0 + dx, at.1 + dy), ppp);
+        assert!(on("Enter text", SCREEN_TEXT_FONT, 0.0, 0.0, 1.0), "its middle");
+        assert!(on("Enter text", SCREEN_TEXT_FONT, -45.0, 10.0, 1.0), "the start of its words");
+        assert!(!on("Enter text", SCREEN_TEXT_FONT, 80.0, 0.0, 1.0), "past their end");
+        assert!(!on("Enter text", SCREEN_TEXT_FONT, 0.0, 25.0, 1.0), "below its line");
+        // a second line makes it taller, a longer line wider
+        assert!(on("Enter\ntext", SCREEN_TEXT_FONT, 0.0, 25.0, 1.0));
+        assert!(on("Enter some longer text", SCREEN_TEXT_FONT, 80.0, 0.0, 1.0));
+        // smaller words (text with a leader) fill a smaller box; two pixels to a point make it twice as big
+        assert!(!on("Enter text", LABEL_FONT, 45.0, 0.0, 1.0));
+        assert!(on("Enter text", LABEL_FONT, 45.0, 0.0, 2.0));
+    }
+
+    #[test]
+    fn screen_text_dragged_with_select_follows_the_mouse_and_lands_as_one_undo_step() {
+        let (mut t, mut m) = with(Tool::Text);
+        t.add_screen_text(&mut m, 0.25, 0.5);
+        t.set_tool(Tool::Select);
+        let view = (1024.0, 512.0);
+        let place = |m: &Model| (m.notes().screen_texts[0].x, m.notes().screen_texts[0].y);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        assert!(t.holds_screen_text() && t.screen_text_pressed());
+        assert_eq!(t.status(), "Let go where the text goes. Esc puts it back.");
+        // while dragged it is drawn as far from where it was as the mouse went, kept inside the view; the model waits
+        assert_eq!(t.held_screen_text((512.0, 384.0), view), Some((0, [0.5, 0.75])));
+        assert_eq!(t.held_screen_text((5000.0, -50.0), view), Some((0, [1.0, 0.0])));
+        assert_eq!(place(&m), (0.25, 0.5));
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, true));
+        assert!(!t.holds_screen_text() && !t.screen_text_pressed());
+        assert_eq!(place(&m), (0.5, 0.75));
+        // dragged away and back again: nothing changed, so no undo step
+        assert!(t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, true));
+        // a drag that did not start on text is Select's box
+        assert!(!t.press_screen_text(&m, None, (100.0, 100.0)));
+        assert!(!t.release_screen_text(&mut m, (300.0, 300.0), view, true));
+        // one undo step: undo puts it back, and the step before it takes the text out
+        assert!(m.undo());
+        assert_eq!(place(&m), (0.25, 0.5));
+        assert!(m.undo() && m.notes().screen_texts.is_empty() && !m.can_undo());
+    }
+
+    #[test]
+    fn screen_text_let_go_during_a_drag_takes_the_rest_of_the_press_with_it() {
+        let (mut m, top) = box_model();
+        let mut t = Tools::default();
+        t.set_tool(Tool::Text);
+        t.add_screen_text(&mut m, 0.25, 0.5);
+        let view = (1024.0, 512.0);
+        let place = |m: &Model| (m.notes().screen_texts[0].x, m.notes().screen_texts[0].y);
+        let face: Vec<usize> = top.hit.and_then(|h| h.face).into_iter().collect();
+        // Esc: the text goes back and the selection stays; the release is neither Select's box nor its click
+        t.set_tool(Tool::Select);
+        t.select(&m, face.first().copied(), None, false, false, false);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        t.cancel();
+        assert!(!t.holds_screen_text() && t.screen_text_pressed());
+        assert_eq!(t.selected, face, "Esc lets go of the text, nothing else");
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, true));
+        assert!(!t.screen_text_pressed());
+        assert_eq!(place(&m), (0.25, 0.5));
+        // an undo (the text's number may mean another text then) and another tool let go of it the same way
+        let let_go: [fn(&mut Tools); 2] = [Tools::model_changed, |t| t.set_tool(Tool::Line)];
+        for let_go in let_go {
+            t.set_tool(Tool::Select);
+            assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+            let_go(&mut t);
+            assert!(!t.holds_screen_text());
+            assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, true), "the release is still the text's");
+            assert_eq!(place(&m), (0.25, 0.5));
+        }
+        // Move carrying it: Esc between the press that puts it down and its release puts it back, and the release does
+        // nothing more
+        t.set_tool(Tool::Move);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        assert!(t.release_screen_text(&mut m, (256.0, 256.0), view, false));
+        assert!(t.press_screen_text(&m, None, (512.0, 384.0)));
+        t.cancel();
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+        assert!(!t.holds_screen_text() && !t.screen_text_pressed());
+        assert_eq!(place(&m), (0.25, 0.5));
+        // the next press is a new one: off the text, its release is the tool's
+        assert!(!t.press_screen_text(&m, None, (512.0, 384.0)));
+        assert!(!t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+    }
+
+    #[test]
+    fn screen_text_clicked_with_move_is_carried_to_the_next_click() {
+        let (mut m, top) = box_model();
+        let mut t = Tools::default();
+        t.set_tool(Tool::Text);
+        t.add_screen_text(&mut m, 0.25, 0.5);
+        let view = (1024.0, 512.0);
+        let place = |m: &Model| (m.notes().screen_texts[0].x, m.notes().screen_texts[0].y);
+        // Select: a click lets go of it where it was, and is Select's own click (a double-click types into it)
+        t.set_tool(Tool::Select);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        assert!(!t.release_screen_text(&mut m, (257.0, 256.0), view, false));
+        assert!(!t.holds_screen_text());
+        assert_eq!(place(&m), (0.25, 0.5));
+        // Move: a click picks it up, it follows the mouse, and the next click puts it down
+        t.set_tool(Tool::Move);
+        assert!(t.press_screen_text(&m, Some(0), (256.0, 256.0)));
+        assert!(t.release_screen_text(&mut m, (256.0, 256.0), view, false));
+        assert!(t.holds_screen_text() && !t.screen_text_pressed());
+        assert_eq!(t.status(), "Click where the text goes. Esc puts it back.");
+        t.hover(&top);
+        assert!(t.highlight().is_empty(), "the face under the mouse is not lit as what Move would take");
+        assert_eq!(t.held_screen_text((512.0, 384.0), view), Some((0, [0.5, 0.75])));
+        assert!(t.press_screen_text(&m, None, (512.0, 384.0)), "the next press is the click that puts it down");
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+        assert!(!t.holds_screen_text());
+        assert_eq!(place(&m), (0.5, 0.75));
+        assert_eq!(t.highlight(), top.hit.and_then(|h| h.face).into_iter().collect::<Vec<_>>(), "and once it is down, it is again");
+        // Esc while it is carried puts it back
+        assert!(t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+        t.cancel();
+        assert!(!t.holds_screen_text());
+        assert_eq!(place(&m), (0.5, 0.75));
+        // so does an undo (its number may mean another text then)
+        assert!(t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        assert!(t.release_screen_text(&mut m, (512.0, 384.0), view, false));
+        t.model_changed();
+        assert!(!t.holds_screen_text());
+        // halfway through moving the box, a press is the move's own second click
+        t.click(&mut m, &top).unwrap();
+        assert!(t.is_busy() && !t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        // no other tool takes hold of it, and a text that is not there cannot be held
+        t.set_tool(Tool::Line);
+        assert!(!t.press_screen_text(&m, Some(0), (512.0, 384.0)));
+        t.set_tool(Tool::Move);
+        assert!(!t.press_screen_text(&m, Some(1), (512.0, 384.0)));
     }
 
     #[test]
