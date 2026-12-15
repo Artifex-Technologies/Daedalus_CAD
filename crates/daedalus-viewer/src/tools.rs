@@ -3602,6 +3602,62 @@ mod tests {
         assert!(t.edges.iter().any(|&e| on_top(&m, e, 2.0)), "and the other box's");
     }
 
+    /// The same over a sheet of 1600 faces in an opened group, where a push is made on the faces near it
+    /// (`HalfEdgeMesh::edit_near`): the welds are known there as on the whole mesh, so the edge is followed the same way,
+    /// through a typed distance that welds again, its undo and its redo too.
+    #[test]
+    fn a_selected_edge_a_push_on_a_part_welds_stays_selected_also_when_the_distance_is_typed_again() {
+        let n = 40;
+        let mut sheet = daedalus_core::Mesh::new();
+        for j in 0..=n {
+            for i in 0..=n {
+                sheet.add_vertex([i as f64, j as f64, 0.0]);
+            }
+        }
+        let at = |i: u32, j: u32| j * (n + 1) + i;
+        for j in 0..n {
+            for i in 0..n {
+                sheet.add_face(vec![at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        let mut m = Model::new();
+        let g = m.place_group(&sheet, false).unwrap();
+        m.open(g).unwrap();
+        // two boxes floating over the sheet
+        for x in [0.0, 2.0] {
+            let f = m.add_rectangle([x, 0.0, 3.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+            m.push_pull(f, 1.0).unwrap();
+        }
+        assert!(m.mesh().face_count() > 1600);
+        let p = |m: &Model, v: u32| m.mesh().positions[v as usize];
+        // an edge along y on top at `x`
+        let on_top = |m: &Model, e: [u32; 2], x: f64| e.iter().all(|&v| (p(m, v)[0] - x).abs() < 1e-9 && p(m, v)[2] == 4.0);
+        let edge = m.mesh().to_mesh().edges().into_iter().map(|(a, b)| [a, b]).find(|&e| on_top(&m, e, 1.0)).unwrap();
+        let side = (0..m.mesh().face_count()).find(|&f| m.mesh().face_vertices(f).iter().all(|&v| p(&m, v)[0] == 1.0)).unwrap();
+        let mut t = Tools::default();
+        t.set_tool(Tool::PushPull);
+        t.select_edge(edge, false, false);
+        t.push(&mut m, side, 1.0).unwrap();
+        assert!(t.edges.len() == 1 && on_top(&m, t.edges[0], 2.0), "on the edge the boxes share");
+        t.type_entry(&mut m, "0.5").unwrap();
+        assert!((m.mesh().signed_volume() - 2.5).abs() < 1e-9, "the push made again, short of the other box");
+        assert_eq!(t.edges.len(), 2);
+        assert!(t.edges.iter().any(|&e| on_top(&m, e, 1.5)), "where the new push leaves it");
+        assert!(t.edges.iter().any(|&e| on_top(&m, e, 2.0)), "and the other box's");
+        // typed again onto the other box: both are the shared edge once more, and two again when undone
+        t.type_entry(&mut m, "1").unwrap();
+        assert!(t.edges.len() == 1 && on_top(&m, t.edges[0], 2.0), "the shared edge");
+        for (undo, count) in [(true, 2), (false, 1)] {
+            let keep = t.selected_ids(&m);
+            assert!(if undo { m.undo() } else { m.redo() });
+            t.model_changed();
+            t.reselect(&m, &keep);
+            assert_eq!(t.edges.len(), count, "undo: {undo}");
+            assert!(t.edges.iter().any(|&e| on_top(&m, e, 2.0)), "the other box's edge (undo: {undo})");
+            assert!(undo == t.edges.iter().any(|&e| on_top(&m, e, 1.0)), "the side's own edge only when undone");
+        }
+    }
+
     #[test]
     fn push_pull_by_mouse_then_retype_distance() {
         let mut m = Model::new();

@@ -1,14 +1,17 @@
 //! Undo cost on a big model: time and memory of an edit and of undo/redo, on a scene of about 200 000 faces (one group of
-//! 100 000, three of 33 000, a little loose geometry). Slow and a measurement, not a check, so it is ignored:
+//! 100 000, three of 33 000, a little loose geometry). Slow and a measurement, so it is ignored:
 //! `cargo test --release -p daedalus-core --test undo_bench -- --ignored --nocapture`
+//! The edits inside the open group of 100 000 faces are held to under 10 ms and an undo step to under 1 MB: the step's
+//! memory is checked (it is the same on any machine), the time is shown.
 
 mod common;
 
 use common::big_scene;
 use daedalus_core::scene::Xform;
-use daedalus_core::Model;
+use daedalus_core::{FaceId, Model};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// The bytes the program holds right now.
@@ -38,6 +41,9 @@ fn held() -> usize {
     HELD.load(Ordering::Relaxed)
 }
 
+/// The count of bytes held is the program's: one measurement at a time.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
@@ -45,6 +51,7 @@ fn ms(t: Instant) -> f64 {
 #[test]
 #[ignore = "a measurement"]
 fn undo_memory_and_time_on_a_200k_face_model() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let scene = big_scene();
     let faces: usize = scene.root.mesh.faces.len() + scene.defs.iter().map(|d| d.ctx.mesh.faces.len()).sum::<usize>();
     let mut m = Model::from_scene(scene).unwrap();
@@ -121,4 +128,92 @@ fn undo_memory_and_time_on_a_200k_face_model() {
     let t = Instant::now();
     assert!(m.redo());
     println!("redo in group:    {:8.2} ms", ms(t));
+}
+
+/// The grid of the biggest group, opened: 316 x 316 faces 0.01 apart, its corner at (0, 5) in the model.
+const N: usize = 316;
+
+/// The face of the open grid in column `i` and row `j`, by its identity (edits move the numbers).
+fn grid_face(m: &Model, ids: &[FaceId], i: usize, j: usize) -> usize {
+    m.mesh().face_index(ids[j * N + i]).expect("the face is still there")
+}
+
+/// The corner of the open grid in column `i` and row `j`.
+fn grid_point(i: usize, j: usize) -> [f64; 3] {
+    [i as f64 * 0.01, 5.0 + j as f64 * 0.01, 0.0]
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn edits_inside_an_open_group_of_100k_faces() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = Model::from_scene(big_scene()).unwrap();
+    m.open(0).unwrap();
+    let ids: Vec<FaceId> = m.mesh().face_ids().to_vec();
+    println!("open group: {} faces", ids.len());
+    const STEPS: usize = 5;
+    type Edit<'a> = &'a dyn Fn(&mut Model, &[FaceId], usize);
+    // each edit on its own row of faces, `k` along it
+    let edits: [(&str, Edit); 9] = [
+        ("paint a face", &|m, ids, k| m.paint(&[grid_face(m, ids, 10 + k, 20)], Some([200, 40, 30].into())).unwrap()),
+        ("push/pull a face", &|m, ids, k| {
+            m.push_pull(grid_face(m, ids, 10 + 3 * k, 60), 0.01).unwrap();
+        }),
+        // the face pulled up just before, pushed back flush: its corners weld onto the grid's, and the step records the edges
+        // ending at them as known by other ends now (what `Model::edges_after` reads; not called here)
+        ("push a face back (welds)", &|m, ids, k| {
+            m.push_pull(grid_face(m, ids, 10 + 3 * k, 60), -0.01).unwrap();
+        }),
+        ("draw a line across a face", &|m, _, k| {
+            let (a, b) = (grid_point(10 + 3 * k, 100), grid_point(10 + 3 * k, 101));
+            let mid = |p: [f64; 3]| [p[0] + 0.005, p[1], p[2]];
+            m.add_line(mid(a), mid(b)).unwrap();
+        }),
+        ("draw a line into a face", &|m, _, k| {
+            let p = grid_point(10 + 3 * k, 220);
+            m.add_line([p[0] + 0.005, p[1], p[2]], [p[0] + 0.005, p[1] + 0.005, p[2]]).unwrap();
+        }),
+        ("draw a rectangle in a face", &|m, _, k| {
+            let p = grid_point(10 + 3 * k, 250);
+            let at = |x: f64, y: f64| [p[0] + x, p[1] + y, p[2]];
+            m.add_outline(&[at(0.002, 0.003), at(0.008, 0.003), at(0.008, 0.007), at(0.002, 0.007)]).unwrap();
+        }),
+        ("hide a face", &|m, ids, k| {
+            m.hide(&[grid_face(m, ids, 10 + k, 280)], &[], &[]).unwrap();
+        }),
+        ("erase a face", &|m, ids, k| m.erase_face(grid_face(m, ids, 10 + 3 * k, 140)).unwrap()),
+        ("move a corner", &|m, _, k| {
+            let p = grid_point(10 + 3 * k, 180);
+            let v = m.mesh().positions.iter().position(|&q| q == p).expect("a corner there") as u32;
+            m.transform_vertices(&[v], |q| [q[0], q[1], q[2] + 0.01]).unwrap();
+        }),
+    ];
+    let mut worst = 0.0f64;
+    for (name, edit) in edits {
+        // the first step of a kind holds what the edit before it changed: leave it out of what is measured
+        edit(&mut m, &ids, STEPS);
+        let (mut time, mut bytes) = (0.0, 0usize);
+        for k in 0..STEPS {
+            let base = held();
+            let t = Instant::now();
+            edit(&mut m, &ids, k);
+            time += ms(t);
+            bytes += held().saturating_sub(base);
+        }
+        let step = bytes as f64 / 1e6 / STEPS as f64;
+        worst = worst.max(step);
+        println!("{name:26} {:8.2} ms per edit, {step:8.3} MB held per step", time / STEPS as f64);
+    }
+    let steps = 6 * edits.len();
+    let t = Instant::now();
+    for _ in 0..steps {
+        assert!(m.undo());
+    }
+    println!("undo {steps} steps:            {:8.2} ms per step", ms(t) / steps as f64);
+    let t = Instant::now();
+    for _ in 0..steps {
+        assert!(m.redo());
+    }
+    println!("redo {steps} steps:            {:8.2} ms per step", ms(t) / steps as f64);
+    assert!(worst < 1.0, "an undo step of an edit inside the group holds {worst:.3} MB");
 }

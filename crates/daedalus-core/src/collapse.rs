@@ -89,11 +89,11 @@ pub(crate) fn settle(
     }
     let welded: Welded = weld.iter().map(|(&v, &w)| (m.vertex_id(v), m.vertex_id(w))).filter(|&(x, y)| x != 0 && y != 0).collect();
     let mut track = Some(face);
-    if !weld.is_empty() {
-        collapse_welded(m, &weld, &mut track);
-    }
     // the moved corners where they are now
     let landed: HashSet<u32> = moved.iter().map(|v| weld.get(v).copied().unwrap_or(*v)).collect();
+    if !weld.is_empty() {
+        collapse_welded(m, &weld, &landed, &mut track);
+    }
     split_at_corners(m, &landed, tol);
     unfold(m, &landed, facing, &mut track, tol)?;
     take_apart(m, &landed, &mut track, tol)?;
@@ -103,8 +103,9 @@ pub(crate) fn settle(
 }
 
 /// Welds the vertices as `weld` says and drops what collapsed: walls that shrank to a line, faces left back to back on the same
-/// corners, and openings exactly filled by a face.
-fn collapse_welded(m: &mut Mesh, weld: &HashMap<u32, u32>, track: &mut Option<usize>) {
+/// corners, and openings exactly filled by a face. Only faces at a corner the push moved (`landed`, where they are now) are
+/// looked at: a rectangle drawn on a face elsewhere is a face filling an opening too, and stays.
+fn collapse_welded(m: &mut Mesh, weld: &HashMap<u32, u32>, landed: &HashSet<u32>, track: &mut Option<usize>) {
     let map = |v: u32| weld.get(&v).copied().unwrap_or(v);
     for ring in m.faces.iter_mut().chain(m.holes.iter_mut().flatten()) {
         ring.iter_mut().for_each(|v| *v = map(*v));
@@ -129,9 +130,10 @@ fn collapse_welded(m: &mut Mesh, weld: &HashMap<u32, u32>, track: &mut Option<us
         }
     }
     // two faces on the same corners, back to back: the solid is gone between them
+    let at_landed = |ring: &[u32]| ring.iter().any(|v| landed.contains(v));
     let mut a = 0;
     'next: while a < m.faces.len() {
-        if m.holes_of(a).is_empty() {
+        if m.holes_of(a).is_empty() && at_landed(&m.faces[a]) {
             for b in a + 1..m.faces.len() {
                 if m.holes_of(b).is_empty() && reverse_of(&m.faces[a], &m.faces[b]) {
                     remove(m, b, track);
@@ -145,7 +147,7 @@ fn collapse_welded(m: &mut Mesh, weld: &HashMap<u32, u32>, track: &mut Option<us
     // a face that exactly fills an opening of another face closes it
     let mut x = 0;
     while x < m.faces.len() {
-        let filler = (0..m.holes_of(x).len()).find_map(|h| {
+        let filler = (0..m.holes_of(x).len()).filter(|&h| at_landed(&m.holes_of(x)[h])).find_map(|h| {
             let hole = &m.holes_of(x)[h];
             (0..m.faces.len()).find(|&g| g != x && m.holes_of(g).is_empty() && reverse_of(hole, &m.faces[g])).map(|g| (h, g))
         });
