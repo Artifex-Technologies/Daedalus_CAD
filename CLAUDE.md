@@ -72,7 +72,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   both (a line's end joined to an arc's, a point put on the line and the circle) is held as a radius square to the line, or
   two radii in line: as a distance it is a double root there and the solve ends only near it. `to_mesh`/`update_mesh` give loose
   lines, arcs as equal segments that `curve` recognises; no viewer tools and no `.ddls` lines yet), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
-  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair; `TangledFace` is the check that every face is one a solid can have: loops not crossing, folding back or touching (within a thousandth of the tolerance, so a sliver thinner than the tolerance is a face) but at shared corners, openings inside the outline and outside each other; repair leaves it), `sheetmetal` (flat patterns), `printcheck` (3D print check: bed fit,
+  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair; `TangledFace` is the check that every face is one a solid can have: loops not crossing, folding back or touching (within a thousandth of the tolerance, so a sliver thinner than the tolerance is a face) but at shared corners, openings inside the outline and outside each other; repair leaves it; `fillet` asks `tangled` of the faces with openings its cuts change), `sheetmetal` (flat patterns), `printcheck` (3D print check: bed fit,
   filament, overhangs (a face resting all over on the bed or another part's top is none), thin walls by rays cast inward
   through a box tree of the triangles (`bvh`, private, shared with `scan`: a ray's first hit, triangles near a point, and
   the nearest triangle with where on it the nearest point is, corner, edge or inside, by Ericson's regions); parts are
@@ -180,7 +180,9 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   it, are not new, nor are the pieces of a face cut only along edges that were there, lying where it was and facing its
   way; a piece a new edge cuts off, as the half of a face a line is drawn across, and a part a push turns round are new)
   still on Layer0 on the current layer. Explode and Mirror in place make nothing new. Trim's pieces and an edge a fillet's
-  strip cuts back keep the line's or edge's colour, layer and Hide flag.
+  strip cuts back keep the line's or edge's colour, layer and Hide flag (Trim on a face edge splits it at the cuts, which
+  carries them, then erases the stretch with `HalfEdgeMesh::erase_edges`; what else of a border two joined faces shared
+  stays as a line).
 - The Stress Test study in a `.ddls` (its `stress` lines) is the viewer's own text with its own version
   (`daedalus-viewer/src/stressui/save.rs`): a change there leaves the `.ddls` version alone, and an older Daedalus opens the
   model without a study it cannot read. Version 2 finds a part inside groups by its path of instance numbers and writes a
