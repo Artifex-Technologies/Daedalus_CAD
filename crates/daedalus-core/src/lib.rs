@@ -21,6 +21,7 @@ pub mod sandbox;
 pub mod scan;
 pub mod scene;
 pub mod section;
+mod settle;
 pub mod sheetmetal;
 pub mod sketch;
 pub mod split;

@@ -17,14 +17,26 @@ const REACH: f64 = 1000.0;
 /// The faces taken out of a mesh for an edit made on them alone ([`HalfEdgeMesh::edit_near`]), and where they went back.
 #[derive(Debug)]
 pub(crate) struct Part {
-    /// Face k of the part was face `faces[k]` of the mesh (lowest first, as they were ordered in the mesh).
+    /// Face k of the part was face `faces[k]` of the mesh (lowest first, as they were ordered in the mesh), and corner k of
+    /// the part corner `verts[k]` (lowest first).
     faces: Vec<usize>,
+    verts: Vec<u32>,
     /// Face k of the part, once edited, is face `placed[k]` of the mesh.
     placed: Vec<usize>,
     /// The box in which every corner of the mesh has all its faces and lines in the part.
     round: Bounds,
     /// The identities the part gave the corners that had none (see `Taken::ids`), sorted.
     given: Vec<VertexId>,
+    /// The part as it was taken out, its corners known as the mesh knew them (one the part gave an identity by none), and
+    /// the part as the edit left it.
+    was: Mesh,
+    now: HalfEdgeMesh,
+    /// Corner k of the edited part is corner `corners[k]` of the mesh.
+    corners: Vec<u32>,
+    /// The edges of the part as it was (by their ends' identities) that faces outside it share, and the corners of the part
+    /// the edit left unused that the mesh keeps (lines or faces outside it use them), by identity, where they are.
+    shared: Vec<[VertexId; 2]>,
+    stayed: Vec<(VertexId, [f64; 3])>,
 }
 
 impl Part {
@@ -48,6 +60,30 @@ impl Part {
     /// edited, so what an edit says of it by identity (a push's welds) is left out, as there.
     pub(crate) fn gave(&self, id: VertexId) -> bool {
         self.given.binary_search(&id).is_ok()
+    }
+
+    /// The number corner `v` of the mesh has in the part, if it is one of its corners.
+    pub(crate) fn corner_of(&self, v: u32) -> Option<u32> {
+        self.verts.binary_search(&v).ok().map(|k| k as u32)
+    }
+
+    /// Whether every face of the part that the edit took away (its identity gone from `now`, the part as edited) lay where
+    /// the part holds every face round its corners ([`Part::whole_within`]): what went with it then went as on the whole
+    /// mesh (the faces across its edges are in the part).
+    pub(crate) fn took_within(&self, now: &HalfEdgeMesh) -> bool {
+        let left: HashSet<FaceId> = now.face_ids.iter().copied().collect();
+        (0..self.was.faces.len())
+            .filter(|&k| !left.contains(&self.was.face_id(k)))
+            .all(|k| bounds_of(self.was.faces[k].iter().map(|&v| &self.was.positions[v as usize])).is_some_and(|b| meet(b, self.round)))
+    }
+
+    /// What the edit made on the part that is still on Layer0 ([`crate::settle::made`] of the part as it was and as it is):
+    /// its faces, and the loose lines and edges it made, by their numbers in the mesh. What lies outside the part is as it
+    /// was, so this is what the same edit made on the whole mesh made. `tol`: the mesh's tolerance, ten times over.
+    pub(crate) fn made_on_layer0(&self, tol: f64) -> (Vec<usize>, Vec<[u32; 2]>) {
+        let outside = crate::settle::Outside { kept: &self.shared, at: &self.stayed };
+        let (faces, edges) = crate::settle::made(&self.was, &self.now.to_mesh(), outside, tol);
+        (faces.into_iter().map(|k| self.placed[k]).collect(), edges.into_iter().map(|e| e.map(|v| self.corners[v as usize])).collect())
     }
 }
 
@@ -139,7 +175,7 @@ impl HalfEdgeMesh {
             return None;
         }
         let taken = self.take(region)?;
-        let mut part = self.part(&taken)?;
+        let (mut part, mut was) = self.part(&taken)?;
         // the part's tolerance takes in the bounds of everything else
         let mut k = 0;
         let rest = self.positions.iter().enumerate().filter(|&(v, _)| {
@@ -151,9 +187,26 @@ impl HalfEdgeMesh {
         let mut given: Vec<VertexId> =
             taken.verts.iter().zip(&taken.ids).filter(|&(&v, _)| self.vertex_id(v) == 0).map(|(_, &id)| id).collect();
         given.sort_unstable();
-        let mut info = Part { faces: taken.faces.clone(), placed: Vec::new(), round: taken.round, given };
+        for id in &mut was.vertex_ids {
+            if given.binary_search(id).is_ok() {
+                *id = 0;
+            }
+        }
+        let mut info = Part {
+            faces: taken.faces.clone(),
+            verts: taken.verts.clone(),
+            placed: Vec::new(),
+            round: taken.round,
+            given,
+            was,
+            now: HalfEdgeMesh::default(),
+            corners: Vec::new(),
+            shared: Vec::new(),
+            stayed: Vec::new(),
+        };
         let done = with_around(around, || op(&mut part, &info))?;
-        info.placed = self.put_back(&part, &taken)?;
+        self.put_back(&part, &taken, &mut info)?;
+        info.now = part;
         Some((done, info))
     }
 
@@ -257,8 +310,9 @@ impl HalfEdgeMesh {
         }
     }
 
-    /// The part `taken` as a mesh of its own, numbered as `taken` lists its faces and corners.
-    fn part(&self, taken: &Taken) -> Option<HalfEdgeMesh> {
+    /// The part `taken` as a mesh of its own, numbered as `taken` lists its faces and corners, as a half-edge mesh and as the
+    /// mesh it is made from.
+    fn part(&self, taken: &Taken) -> Option<(HalfEdgeMesh, Mesh)> {
         let at = |v: u32| taken.verts.binary_search(&v).expect("a corner of the part") as u32;
         let mut sub = Mesh::new();
         sub.positions = taken.verts.iter().map(|&v| self.positions[v as usize]).collect();
@@ -285,13 +339,14 @@ impl HalfEdgeMesh {
             .map(|i| (self.edge_colors[i].0.map(at), self.edge_colors[i].1))
             .collect();
         sub.layers_off = self.layers_off.clone();
-        HalfEdgeMesh::from_mesh(&sub).ok()
+        Some((HalfEdgeMesh::from_mesh(&sub).ok()?, sub))
     }
 
-    /// Puts the edited part `r` back where `taken` came from (see [`HalfEdgeMesh::edit_near`]). Returns where each of its
-    /// faces went; None, and the mesh as it was, when one of its edges runs the same way as an edge of a face outside it
-    /// (the edit needs the whole mesh to say what then happens).
-    fn put_back(&mut self, r: &HalfEdgeMesh, taken: &Taken) -> Option<Vec<usize>> {
+    /// Puts the edited part `r` back where `taken` came from (see [`HalfEdgeMesh::edit_near`]), and tells `info` where each
+    /// of its faces and corners went and what outside it holds of the part as it was. None, and the mesh as it was, when one
+    /// of its edges runs the same way as an edge of a face outside it (the edit needs the whole mesh to say what then
+    /// happens).
+    fn put_back(&mut self, r: &HalfEdgeMesh, taken: &Taken, info: &mut Part) -> Option<()> {
         // the part's corners by identity: those that were in it are where they were, new ones go after the last
         let by_id: HashMap<VertexId, u32> = taken.ids.iter().copied().zip(taken.verts.iter().copied()).collect();
         let mut fresh = self.positions.len() as u32;
@@ -330,6 +385,13 @@ impl HalfEdgeMesh {
         if (0..r.half_edges.len() as u32).any(|h| across.contains_key(&ends(h))) {
             return None;
         }
+        let shared: Vec<[VertexId; 2]> = across
+            .keys()
+            .filter_map(|&(a, b)| {
+                let (x, y) = (self.vertex_id(a), self.vertex_id(b));
+                (x != 0 && y != 0).then_some([x.min(y), x.max(y)])
+            })
+            .collect();
 
         // corners: moved ones in place, new ones after the last
         for (v, &w) in at.iter().enumerate() {
@@ -482,6 +544,8 @@ impl HalfEdgeMesh {
 
         // corners of the part the edit no longer uses, and nothing outside it either, go
         let gone: Vec<u32> = taken.verts.iter().zip(&kept).filter(|(_, k)| !**k).map(|(&v, _)| v).collect();
+        let mut corners = at;
+        let mut stayed = Vec::new();
         if !gone.is_empty() {
             // a flag per corner: the whole mesh is read once, with no lookup slower than an index
             let mut unused = vec![false; self.positions.len()];
@@ -499,11 +563,23 @@ impl HalfEdgeMesh {
             ) {
                 unused[v as usize] = false;
             }
+            stayed = gone
+                .iter()
+                .filter(|&&v| !unused[v as usize] && self.vertex_id(v) != 0)
+                .map(|&v| (self.vertex_id(v), self.positions[v as usize]))
+                .collect();
             for &v in gone.iter().rev().filter(|&&v| unused[v as usize]) {
+                // the last corner takes its place
+                let last = self.positions.len() as u32 - 1;
                 self.drop_vertex(v);
+                corners.iter_mut().filter(|c| **c == last).for_each(|c| *c = v);
             }
         }
-        Some(slot)
+        info.placed = slot;
+        info.corners = corners;
+        info.shared = shared;
+        info.stayed = stayed;
+        Some(())
     }
 
     /// Takes out vertex `v`, used by nothing, the last vertex taking its place.
@@ -766,6 +842,12 @@ mod tests {
         /// Erase of the face a ray meets first.
         Erase([f64; 3], [f64; 3]),
         Polygon(Vec<[f64; 3]>),
+        /// A line across the face a ray meets first, from the middle of its `k`th edge to the middle of the next.
+        Cut([f64; 3], [f64; 3], usize),
+        /// Erase of the `k`th edge of the face a ray meets first, and of the edge after it too (`two`).
+        EraseEdges([f64; 3], [f64; 3], usize, bool),
+        /// Merge Coplanar Faces.
+        Merge,
     }
 
     /// The corners a push welded, in order.
@@ -774,11 +856,34 @@ mod tests {
         welded
     }
 
+    /// What an edit made put on `layer` as [`crate::model::Model`] puts it on the current layer: found on the part the edit
+    /// was made on (`part`), else on the whole mesh (`before` it and now `m`). Nothing is found on the whole mesh when the
+    /// chunks of it that changed show nothing was made.
+    fn settle(before: &HalfEdgeMesh, m: &mut HalfEdgeMesh, part: Option<&Part>, layer: u16) {
+        let tol = crate::mesh::tolerance_within(crate::mesh::bounds_of(m.positions.iter())) * 10.0;
+        let (faces, edges) = match part {
+            Some(part) => part.made_on_layer0(tol),
+            None => {
+                let made = crate::settle::made(&before.to_mesh(), &m.to_mesh(), crate::settle::Outside::default(), tol);
+                let nothing = made.0.is_empty() && made.1.is_empty();
+                assert!(nothing || crate::halfedge::KeptMesh::keep(before, None).may_have_made(m), "the chunks that changed show it");
+                made
+            }
+        };
+        for f in faces {
+            crate::mesh::set_face_layer(&mut m.face_layers, f, layer);
+        }
+        for [a, b] in edges {
+            crate::mesh::set_edge_layer_in(&mut m.edge_layers, a, b, layer);
+        }
+    }
+
     /// Makes `steps` edits drawn by `next` on `start`, one after the other, each on a part of the mesh and on the whole of a
-    /// copy. After each made on a part, that mesh is valid, the same as the copy and the edit returned the same face (a push
-    /// the same corners welded, by identity); one not made on a part left the mesh as it was, and goes on from the copy. Most
-    /// are made on a part, and some pushes made there weld.
-    fn same_on_a_part_as_whole(start: HalfEdgeMesh, seed: u64, steps: usize, mut next: impl FnMut(&mut Draw) -> Edit) {
+    /// copy, and puts what each made on a layer (see [`settle`]). After each made on a part, that mesh is valid, the same as
+    /// the copy and the edit returned the same face (a push the same corners welded, by identity; an erase of edges as many
+    /// kept); one not made on a part left the mesh as it was, and goes on from the copy. A merge changes the mesh just when it
+    /// says it does. Most are made on a part. Returns how many pushes made on a part welded.
+    fn same_on_a_part_as_whole(start: HalfEdgeMesh, seed: u64, steps: usize, mut next: impl FnMut(&mut Draw) -> Edit) -> usize {
         let mut near = start;
         let mut draw = Draw(seed);
         // the face pushed last, by its identity, and how far
@@ -791,7 +896,7 @@ mod tests {
             let edit = next(&mut draw);
             let what = format!("step {step}: {edit:?}");
             // the edit on a part, then on the whole copy; the face each returns
-            let (part, done): (Option<Option<usize>>, Option<usize>) = match edit {
+            let (part, done): (Option<(Option<usize>, Part)>, Option<usize>) = match edit {
                 Edit::Push(..) | Edit::Back | Edit::Erase(..) => {
                     let face = match edit {
                         Edit::Push(from, along, _) | Edit::Erase(from, along) => before.pick_face(from, along).map(|(f, _)| f),
@@ -802,7 +907,7 @@ mod tests {
                         Edit::Erase(..) => {
                             let part = near.erase_near(face);
                             whole.erase_face_whole(face).unwrap();
-                            (part.map(|()| None), None)
+                            (part.map(|p| (None, p)), None)
                         }
                         _ => {
                             let d = match edit {
@@ -813,12 +918,12 @@ mod tests {
                             let done = pushed_whole(&mut whole, face, d);
                             assert!(part.is_none() || done.is_ok(), "{what}: a push on a part that fails on the whole mesh");
                             let (done, welded) = done.unwrap_or_default();
-                            let part = part.map(|(f, got)| {
+                            let part = part.map(|(f, got, p)| {
                                 assert_eq!(sorted(got.clone()), sorted(welded.clone()), "{what}: the corners welded");
                                 welding += !got.is_empty() as usize;
-                                f
+                                (f, p)
                             });
-                            last = done.map(|w| (part.flatten().map_or(whole.face_id(w), |f| near.face_id(f)), d));
+                            last = done.map(|w| (part.as_ref().and_then(|p| p.0).map_or(whole.face_id(w), |f| near.face_id(f)), d));
                             (part, done)
                         }
                     }
@@ -827,13 +932,54 @@ mod tests {
                 Edit::Outline(pts) => (near.lines_near(&pts, true), lines_whole(&mut whole, &pts, true)),
                 Edit::Polygon(pts) => {
                     let part = near.polygon_near(&pts);
-                    (part.map(Some), whole.add_polygon_whole(&pts).ok())
+                    (part.map(|(f, p)| (Some(f), p)), whole.add_polygon_whole(&pts).ok())
+                }
+                Edit::Cut(from, along, k) => {
+                    let Some((face, _)) = before.pick_face(from, along) else { continue };
+                    let vs = before.face_vertices(face);
+                    let mid = |i: usize| {
+                        let (a, b) = (before.positions[vs[i % vs.len()] as usize], before.positions[vs[(i + 1) % vs.len()] as usize]);
+                        [0, 1, 2].map(|c| (a[c] + b[c]) / 2.0)
+                    };
+                    let line = [mid(k), mid(k + 1)];
+                    (near.lines_near(&line, false), lines_whole(&mut whole, &line, false))
+                }
+                Edit::EraseEdges(from, along, k, two) => {
+                    let Some((face, _)) = before.pick_face(from, along) else { continue };
+                    let vs = before.face_vertices(face);
+                    let edges: Vec<[u32; 2]> = (k..=k + two as usize).map(|i| [vs[i % vs.len()], vs[(i + 1) % vs.len()]]).collect();
+                    let part = near.erase_edges_near(&edges);
+                    let done = whole.erase_edges_whole(&edges);
+                    assert!(part.is_none() || done.is_ok(), "{what}: an erase on a part that fails on the whole mesh");
+                    if done.is_err() {
+                        whole = before.clone();
+                    }
+                    let part = part.map(|(kept, p)| {
+                        assert_eq!(done.as_ref().ok(), Some(&kept), "{what}: the edges kept");
+                        (None, p)
+                    });
+                    (part, None)
+                }
+                Edit::Merge => {
+                    let mesh = whole.to_mesh();
+                    whole = HalfEdgeMesh::from_mesh(&crate::merge::merge_coplanar(&mesh, mesh.tolerance()).0).unwrap();
+                    let changed = canon(&whole, &ids, &vids) != canon(&before, &ids, &vids);
+                    let Some(merging) = before.merge_changes() else {
+                        assert!(!changed, "{what}: a merge said to change nothing changed the mesh");
+                        continue;
+                    };
+                    assert!(changed, "{what}: a merge said to change the mesh changed nothing");
+                    (near.merge_near(&merging).map(|p| (None, p)), None)
                 }
             };
             made += 1;
+            // what it made goes on a layer: Layer0 (so what it cut may merge back), or one of two others
+            let layer = [0, 4, 5][step % 3];
+            settle(&before, &mut whole, None, layer);
             match part {
-                Some(got) => {
+                Some((got, p)) => {
                     on_part += 1;
+                    settle(&before, &mut near, Some(&p), layer);
                     check(&near);
                     same(&canon(&near, &ids, &vids), &canon(&whole, &ids, &vids), &what);
                     assert_eq!(got.map(|f| face_of(&near, f, &ids)), done.map(|f| face_of(&whole, f, &ids)), "{what}: the face made");
@@ -845,7 +991,7 @@ mod tests {
             }
         }
         assert!(on_part * 3 > made * 2, "most edits were made on a part: {on_part} of {made}");
-        assert!(welding > 0, "a push made on a part welded corners");
+        welding
     }
 
     /// The lines from each of `points` to the next (and from the last to the first when `closed`) drawn on the whole mesh, as
@@ -913,7 +1059,155 @@ mod tests {
 
     #[test]
     fn an_edit_made_on_the_faces_near_it_leaves_what_the_same_edit_on_the_whole_mesh_leaves() {
-        same_on_a_part_as_whole(sheet(), 7, 120, on_the_sheet);
+        assert!(same_on_a_part_as_whole(sheet(), 7, 120, on_the_sheet) > 0, "a push made on a part welded corners");
+    }
+
+    /// An erase of edges somewhere on [`sheet`] (two cells joined, a face gone, a loose line erased), else another edit.
+    fn edges_on_the_sheet(draw: &mut Draw) -> Edit {
+        if draw.next(2) == 0 {
+            return on_the_sheet(draw);
+        }
+        let (x, y) = ((draw.next(N as usize) as f64) + draw.within(0.0, 1.0), (draw.next(N as usize) as f64) + draw.within(0.0, 1.0));
+        let z = [50.0, 50.0, 4.0][draw.next(3)];
+        Edit::EraseEdges([x, y, z], [0.0, 0.0, -1.0], draw.next(4), draw.next(3) == 0)
+    }
+
+    #[test]
+    fn an_erase_of_edges_made_on_the_faces_near_them_leaves_what_it_leaves_on_the_whole_mesh() {
+        same_on_a_part_as_whole(sheet(), 11, 100, edges_on_the_sheet);
+    }
+
+    /// How many cells along each side of [`terrain`].
+    const T: u32 = 24;
+
+    /// A mesh of over a thousand faces no two of which lie in one plane: a sheet of [`T`] x [`T`] cells 1 apart, each cut
+    /// corner to corner into two triangles, its corners at heights drawn by `draw`.
+    fn terrain(draw: &mut Draw) -> HalfEdgeMesh {
+        let mut m = Mesh::new();
+        for j in 0..=T {
+            for i in 0..=T {
+                m.add_vertex([i as f64, j as f64, draw.within(0.0, 0.5)]);
+            }
+        }
+        let at = |i: u32, j: u32| j * (T + 1) + i;
+        for j in 0..T {
+            for i in 0..T {
+                m.add_face(vec![at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                m.add_face(vec![at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        for f in (0..m.faces.len()).step_by(9) {
+            m.set_color(f, Some([90, (f % 250) as u8, 40].into()));
+        }
+        HalfEdgeMesh::from_mesh(&m).unwrap()
+    }
+
+    /// An edit somewhere on [`terrain`], or on flat faces floating over it: a face cut in two and merged back, edges erased,
+    /// faces drawn, pushed and erased.
+    fn on_the_terrain(draw: &mut Draw) -> Edit {
+        let (x, y) = ((draw.next(T as usize) as f64) + draw.within(0.0, 1.0), (draw.next(T as usize) as f64) + draw.within(0.0, 1.0));
+        let down = ([x, y, 50.0], [0.0, 0.0, -1.0]);
+        match draw.next(8) {
+            0 | 1 => Edit::Cut(down.0, down.1, draw.next(4)),
+            2 => Edit::Merge,
+            3 => Edit::EraseEdges(down.0, down.1, draw.next(4), draw.next(3) == 0),
+            4 => Edit::Polygon(rectangle([x, y, 3.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], (0.6, 0.5), true)),
+            5 => grid_line(draw, |s, t| [s, t, 3.0], (x, y)),
+            6 => Edit::Push(down.0, down.1, [0.5, 1.0, -0.4][draw.next(3)]),
+            _ => Edit::Erase(down.0, down.1),
+        }
+    }
+
+    #[test]
+    fn a_merge_and_cuts_made_on_the_faces_near_them_leave_what_they_leave_on_the_whole_mesh() {
+        // a merge often comes right after a cut, so it is made near it
+        let mut cut = false;
+        same_on_a_part_as_whole(terrain(&mut Draw(5)), 13, 160, |draw| {
+            let edit = if std::mem::take(&mut cut) && draw.next(3) > 0 { Edit::Merge } else { on_the_terrain(draw) };
+            cut = matches!(edit, Edit::Cut(..));
+            edit
+        });
+    }
+
+    #[test]
+    fn an_erase_taking_away_faces_seamed_past_the_part_is_made_on_the_whole_mesh() {
+        // the cells of the sheet's first row seamed together: erasing the edge under the first takes them all away, those
+        // past the part too, which the part cannot do
+        let mut m = sheet();
+        let at = |m: &HalfEdgeMesh, x: u32, y: u32| m.positions.iter().position(|&p| p == [x as f64, y as f64, 0.0]).unwrap() as u32;
+        for i in 1..N {
+            let seam = [at(&m, i, 0), at(&m, i, 1)];
+            m.seams.push(seam);
+        }
+        let (ids, vids) = (Ids::of(&m.face_ids), Ids::of(&m.vertex_ids));
+        let (mut whole, faces) = (m.clone(), m.face_count());
+        let edge = [at(&m, 0, 0), at(&m, 1, 0)];
+        let (kept, part) = m.erase_edges_with_part(&[edge]).unwrap();
+        assert_eq!(whole.erase_edges_whole(&[edge]).ok(), Some(kept));
+        check(&m);
+        same(&canon(&m, &ids, &vids), &canon(&whole, &ids, &vids), "the erase");
+        assert_eq!(m.face_count(), faces - N as usize, "the whole row gone");
+        assert!(part.is_none(), "made on the whole mesh");
+    }
+
+    /// Unit cells 40 along in rows below and above two strips across them, every face painted apart (so none join): the strip
+    /// below has a corner at each cell's along its bottom edge, the strip above at each cell's along its top edge alone, where
+    /// the cells above are the corners' third neighbours. Just over the cells below, a rectangle cut in two, which joins.
+    fn strips() -> Mesh {
+        let mut m = Mesh::new();
+        let mut at = HashMap::new();
+        let mut v = |m: &mut Mesh, x: i32, y: i32| *at.entry((x, y)).or_insert_with(|| m.add_vertex([x as f64, y as f64, 0.0]));
+        for y in (-5..-1).chain(2..30) {
+            for x in 0..40 {
+                let cell = vec![v(&mut m, x, y), v(&mut m, x + 1, y), v(&mut m, x + 1, y + 1), v(&mut m, x, y + 1)];
+                m.add_face(cell);
+            }
+        }
+        let mut below: Vec<u32> = (0..=40).map(|x| v(&mut m, x, -1)).collect();
+        below.extend([v(&mut m, 40, 1), v(&mut m, 0, 1)]);
+        m.add_face(below);
+        let mut above = vec![v(&mut m, 0, 1), v(&mut m, 40, 1)];
+        above.extend((0..=40).rev().map(|x| v(&mut m, x, 2)));
+        m.add_face(above);
+        for f in 0..m.faces.len() {
+            m.set_color(f, Some([(f % 256) as u8, (f / 256) as u8, 60].into()));
+        }
+        let r = m.positions.len() as u32;
+        for [x, y] in [[20.2, -1.8], [20.5, -1.8], [20.8, -1.8], [20.8, -1.2], [20.5, -1.2], [20.2, -1.2]] {
+            m.add_vertex([x, y, 0.003]);
+        }
+        m.add_face(vec![r, r + 1, r + 4, r + 5]);
+        m.add_face(vec![r + 1, r + 2, r + 3, r + 4]);
+        m
+    }
+
+    /// Merges the coplanar faces of `m` on a part and of a copy on the whole: made on a part, the same, and one face fewer.
+    fn merged_on_a_part_as_on_the_whole_mesh(m: Mesh, what: &str) {
+        let mut near = HalfEdgeMesh::from_mesh(&m).unwrap();
+        let (ids, vids) = (Ids::of(&near.face_ids), Ids::of(&near.vertex_ids));
+        let mesh = near.to_mesh();
+        let whole = HalfEdgeMesh::from_mesh(&crate::merge::merge_coplanar(&mesh, mesh.tolerance()).0).unwrap();
+        let merging = near.merge_changes().expect("two faces join");
+        near.merge_near(&merging).expect("made on a part");
+        check(&near);
+        same(&canon(&near, &ids, &vids), &canon(&whole, &ids, &vids), what);
+        assert_eq!(near.face_count(), m.faces.len() - 1, "{what}: the halves joined");
+    }
+
+    #[test]
+    fn a_merge_on_a_part_keeps_the_corners_of_a_face_beside_it_that_faces_past_the_part_share() {
+        // the strip above lies across an edge of the strip below, so it is in the part, but the cells over its top edge are
+        // not: there its corners look straight, yet on the whole mesh they stay
+        merged_on_a_part_as_on_the_whole_mesh(strips(), "the merge");
+    }
+
+    #[test]
+    fn two_loose_lines_meeting_in_line_far_off_leave_a_merge_on_a_part() {
+        // only faces' loops lose points, so where the lines meet is nothing the merge changes, and the part stays small
+        let mut m = strips();
+        let ends: Vec<u32> = [35.2, 35.5, 35.8].iter().map(|&x| m.add_vertex([x, 25.5, 0.0])).collect();
+        m.lines.extend([[ends[0], ends[1]], [ends[1], ends[2]]]);
+        merged_on_a_part_as_on_the_whole_mesh(m, "the merge beside the lines");
     }
 
     /// How many cells along each side of [`cube`].
@@ -987,7 +1281,7 @@ mod tests {
     fn an_edit_made_on_the_faces_of_a_closed_solid_near_it_leaves_what_the_same_edit_on_the_whole_solid_leaves() {
         let solid = cube();
         assert!(solid.is_closed() && (solid.signed_volume() - (S * S * S) as f64).abs() < 1e-6);
-        same_on_a_part_as_whole(solid, 3, 100, on_the_cube);
+        assert!(same_on_a_part_as_whole(solid, 3, 100, on_the_cube) > 0, "a push made on a part welded corners");
     }
 
     #[test]
@@ -998,7 +1292,7 @@ mod tests {
         let (ids, vids) = (Ids::of(&m.face_ids), Ids::of(&m.vertex_ids));
         let mut whole = m.clone();
         let pts = rectangle([3.3, 3.3, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], (2.5, 1.5), true);
-        let got = m.lines_near(&pts, true).expect("drawn on a part");
+        let (got, _) = m.lines_near(&pts, true).expect("drawn on a part");
         let made = lines_whole(&mut whole, &pts, true);
         check(&m);
         same(&canon(&m, &ids, &vids), &canon(&whole, &ids, &vids), "the rectangle");
@@ -1022,7 +1316,7 @@ mod tests {
         let (mut m, up) = block_and_cell_pulled_up();
         let (ids, vids) = (Ids::of(&m.face_ids), Ids::of(&m.vertex_ids));
         let mut whole = m.clone();
-        let (got, welded) = push_near(&mut m, up, -0.5).expect("made on a part");
+        let (got, welded, _) = push_near(&mut m, up, -0.5).expect("made on a part");
         let (made, welded_whole) = pushed_whole(&mut whole, up, -0.5).unwrap();
         check(&m);
         same(&canon(&m, &ids, &vids), &canon(&whole, &ids, &vids), "the push back");
@@ -1042,7 +1336,7 @@ mod tests {
         let corner = m.positions.iter().position(|&p| p == [8.0, 11.0, 0.0]).expect("a corner of the cell's");
         m.vertex_ids[corner] = 0;
         let mut whole = m.clone();
-        let (_, welded) = push_near(&mut m, up, -0.5).expect("made on a part");
+        let (_, welded, _) = push_near(&mut m, up, -0.5).expect("made on a part");
         let (_, welded_whole) = pushed_whole(&mut whole, up, -0.5).unwrap();
         assert_ne!(m.vertex_id(corner as u32), 0, "the corner has the identity the part gave it");
         assert_eq!(welded.len(), 3, "the other three corners welded");

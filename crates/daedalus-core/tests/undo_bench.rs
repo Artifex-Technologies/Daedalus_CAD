@@ -143,68 +143,130 @@ fn grid_point(i: usize, j: usize) -> [f64; 3] {
     [i as f64 * 0.01, 5.0 + j as f64 * 0.01, 0.0]
 }
 
+/// The corner of the open grid in column `i` and row `j`, by its number (a scan of the corners).
+fn grid_corner(m: &Model, i: usize, j: usize) -> u32 {
+    let p = grid_point(i, j);
+    m.mesh().positions.iter().position(|&q| q == p).expect("a corner there") as u32
+}
+
+/// The layer the rows "with another layer current" draw on.
+const OTHER: usize = 1;
+
+/// An edit made with another layer current: what it makes goes on that layer.
+fn on_other_layer<R>(m: &mut Model, edit: impl FnOnce(&mut Model) -> R) -> R {
+    assert!(m.set_current_layer(OTHER));
+    let r = edit(m);
+    m.set_current_layer(0);
+    r
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn edits_inside_an_open_group_of_100k_faces() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = Model::from_scene(big_scene()).unwrap();
     m.open(0).unwrap();
+    assert_eq!(m.add_layer("Other"), Ok(OTHER));
     let ids: Vec<FaceId> = m.mesh().face_ids().to_vec();
     println!("open group: {} faces", ids.len());
     const STEPS: usize = 5;
     type Edit<'a> = &'a dyn Fn(&mut Model, &[FaceId], usize);
-    // each edit on its own row of faces, `k` along it
-    let edits: [(&str, Edit); 9] = [
-        ("paint a face", &|m, ids, k| m.paint(&[grid_face(m, ids, 10 + k, 20)], Some([200, 40, 30].into())).unwrap()),
-        ("push/pull a face", &|m, ids, k| {
+    // each edit on its own row of faces, `k` along it; some made ready by an edit before each one, which is not measured
+    let edits: [(&str, Option<Edit>, Edit); 17] = [
+        ("paint a face", None, &|m, ids, k| m.paint(&[grid_face(m, ids, 10 + k, 20)], Some([200, 40, 30].into())).unwrap()),
+        ("push/pull a face", None, &|m, ids, k| {
             m.push_pull(grid_face(m, ids, 10 + 3 * k, 60), 0.01).unwrap();
         }),
         // the face pulled up just before, pushed back flush: its corners weld onto the grid's, and the step records the edges
         // ending at them as known by other ends now (what `Model::edges_after` reads; not called here)
-        ("push a face back (welds)", &|m, ids, k| {
+        ("push a face back (welds)", None, &|m, ids, k| {
             m.push_pull(grid_face(m, ids, 10 + 3 * k, 60), -0.01).unwrap();
         }),
-        ("draw a line across a face", &|m, _, k| {
+        ("draw a line across a face", None, &|m, _, k| {
             let (a, b) = (grid_point(10 + 3 * k, 100), grid_point(10 + 3 * k, 101));
             let mid = |p: [f64; 3]| [p[0] + 0.005, p[1], p[2]];
             m.add_line(mid(a), mid(b)).unwrap();
         }),
-        ("draw a line into a face", &|m, _, k| {
+        ("draw a line into a face", None, &|m, _, k| {
             let p = grid_point(10 + 3 * k, 220);
             m.add_line([p[0] + 0.005, p[1], p[2]], [p[0] + 0.005, p[1] + 0.005, p[2]]).unwrap();
         }),
-        ("draw a rectangle in a face", &|m, _, k| {
+        ("draw a rectangle in a face", None, &|m, _, k| {
             let p = grid_point(10 + 3 * k, 250);
             let at = |x: f64, y: f64| [p[0] + x, p[1] + y, p[2]];
             m.add_outline(&[at(0.002, 0.003), at(0.008, 0.003), at(0.008, 0.007), at(0.002, 0.007)]).unwrap();
         }),
-        ("hide a face", &|m, ids, k| {
+        ("hide a face", None, &|m, ids, k| {
             m.hide(&[grid_face(m, ids, 10 + k, 280)], &[], &[]).unwrap();
         }),
-        ("erase a face", &|m, ids, k| m.erase_face(grid_face(m, ids, 10 + 3 * k, 140)).unwrap()),
-        ("move a corner", &|m, _, k| {
-            let p = grid_point(10 + 3 * k, 180);
-            let v = m.mesh().positions.iter().position(|&q| q == p).expect("a corner there") as u32;
+        ("erase a face", None, &|m, ids, k| m.erase_face(grid_face(m, ids, 10 + 3 * k, 140)).unwrap()),
+        ("move a corner", None, &|m, _, k| {
+            let v = grid_corner(m, 10 + 3 * k, 180);
             m.transform_vertices(&[v], |q| [q[0], q[1], q[2] + 0.01]).unwrap();
         }),
+        ("push/pull, other layer", None, &|m, ids, k| {
+            let f = grid_face(m, ids, 10 + 3 * k, 40);
+            on_other_layer(m, |m| m.push_pull(f, 0.01)).unwrap();
+        }),
+        ("line across, other layer", None, &|m, _, k| {
+            let (a, b) = (grid_point(10 + 3 * k, 80), grid_point(10 + 3 * k, 81));
+            let mid = |p: [f64; 3]| [p[0] + 0.005, p[1], p[2]];
+            on_other_layer(m, |m| m.add_line(mid(a), mid(b))).unwrap();
+        }),
+        ("paint a face, other layer", None, &|m, ids, k| {
+            let f = grid_face(m, ids, 10 + k, 24);
+            on_other_layer(m, |m| m.paint(&[f], Some([30, 40, 200].into()))).unwrap();
+        }),
+        // the edge between two cells: they become one face
+        ("erase an edge (join)", None, &|m, _, k| {
+            let e = [grid_corner(m, 11 + 3 * k, 120), grid_corner(m, 11 + 3 * k, 121)];
+            assert_eq!(m.erase_all(&[], &[e], &[]), Ok(0));
+        }),
+        // an edge on the grid's border: the cell on it goes with it
+        ("erase an edge (face goes)", None, &|m, _, k| {
+            let e = [grid_corner(m, 10 + 3 * k, 0), grid_corner(m, 11 + 3 * k, 0)];
+            assert_eq!(m.erase_all(&[], &[e], &[]), Ok(0));
+        }),
+        ("put faces on a layer", None, &|m, ids, k| {
+            let faces: Vec<usize> = (0..4).map(|i| grid_face(m, ids, 10 + 5 * k + i, 160)).collect();
+            assert_eq!(m.assign_layer(&faces, &[], &[], OTHER), Ok(4));
+        }),
+        // a face floating over the grid, cut in two by a line: merged back into one
+        (
+            "merge two coplanar faces",
+            Some(&|m, _, k| {
+                let p = grid_point(10 + 3 * k, 200);
+                let at = |x: f64, y: f64| [p[0] + x, p[1] + y, 0.5];
+                m.add_outline(&[at(0.002, 0.002), at(0.008, 0.002), at(0.008, 0.008), at(0.002, 0.008)]).unwrap();
+                m.add_line(at(0.005, 0.002), at(0.005, 0.008)).unwrap();
+            }),
+            &|m, _, _| assert_eq!(m.merge_coplanar(), Ok(1)),
+        ),
+        ("merge, nothing to merge", None, &|m, _, _| assert_eq!(m.merge_coplanar(), Ok(0))),
     ];
+    // every step adds one to the state (nothing is undone until the end)
+    let first = m.state();
     let mut worst = 0.0f64;
-    for (name, edit) in edits {
-        // the first step of a kind holds what the edit before it changed: leave it out of what is measured
-        edit(&mut m, &ids, STEPS);
+    for (name, ready, edit) in edits {
         let (mut time, mut bytes) = (0.0, 0usize);
-        for k in 0..STEPS {
+        // the first step of a kind holds what the edit before it changed: leave it out of what is measured
+        for k in std::iter::once(STEPS).chain(0..STEPS) {
+            if let Some(ready) = ready {
+                ready(&mut m, &ids, k);
+            }
             let base = held();
             let t = Instant::now();
             edit(&mut m, &ids, k);
-            time += ms(t);
-            bytes += held().saturating_sub(base);
+            if k < STEPS {
+                time += ms(t);
+                bytes += held().saturating_sub(base);
+            }
         }
         let step = bytes as f64 / 1e6 / STEPS as f64;
         worst = worst.max(step);
         println!("{name:26} {:8.2} ms per edit, {step:8.3} MB held per step", time / STEPS as f64);
     }
-    let steps = 6 * edits.len();
+    let steps = (m.state() - first) as usize;
     let t = Instant::now();
     for _ in 0..steps {
         assert!(m.undo());
