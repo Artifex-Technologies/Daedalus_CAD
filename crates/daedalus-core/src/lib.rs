@@ -12,6 +12,7 @@ pub mod merge;
 pub mod mesh;
 pub mod model;
 pub mod opening;
+pub mod printcheck;
 pub mod profile;
 pub mod props;
 pub mod sandbox;
