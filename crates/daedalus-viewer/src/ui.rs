@@ -303,10 +303,10 @@ pub struct UiView<'a> {
     pub textures: Vec<String>,
     /// Dimension labels: where on screen (points) and the text.
     pub labels: Vec<(Pos2, String)>,
-    /// Text (the Text tool): where on screen (points) and the words.
-    pub texts: Vec<(Pos2, String)>,
-    /// Screen text: where on screen (points, its centre) and the words.
-    pub screen_texts: Vec<(Pos2, String)>,
+    /// Text (the Text tool): where on screen (points), the words, and whether it is lit (what Move would take, or is moving).
+    pub texts: Vec<(Pos2, String, bool)>,
+    /// Screen text: where on screen (points, its centre), the words, and whether it is lit.
+    pub screen_texts: Vec<(Pos2, String, bool)>,
     /// A section plane is placed, and whether it cuts.
     pub section: Option<bool>,
     /// Every section plane: whether it cuts.
@@ -1298,25 +1298,27 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
     // text, on a plate with a thin border (several lines allowed)
     if !v.texts.is_empty() {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("text-labels")));
-        for (pos, text) in &v.texts {
-            let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(LABEL_FONT), Color32::from_gray(25));
+        for (pos, text, lit) in &v.texts {
+            let (ink, border) = if *lit { (selection_blue(), selection_blue()) } else { (Color32::from_gray(25), Color32::from_gray(120)) };
+            let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(LABEL_FONT), ink);
             let r = egui::Rect::from_center_size(*pos, galley.size() + egui::vec2(10.0, 6.0));
             painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
-            painter.rect_stroke(r, 2.0, Stroke::new(1.0_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
-            painter.galley(r.min + egui::vec2(5.0, 3.0), galley, Color32::from_gray(25));
+            painter.rect_stroke(r, 2.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+            painter.galley(r.min + egui::vec2(5.0, 3.0), galley, ink);
         }
     }
 
     // screen text: over the view, no plate and no leader, fixed to the window
     if !v.screen_texts.is_empty() {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("screen-texts")));
-        for (pos, text) in &v.screen_texts {
+        for (pos, text, lit) in &v.screen_texts {
+            let ink = if *lit { selection_blue() } else { Color32::from_gray(25) };
             let font = egui::FontId::proportional(SCREEN_TEXT_FONT);
             let shadow = painter.layout_no_wrap(text.clone(), font.clone(), Color32::from_rgba_unmultiplied(255, 255, 255, 200));
-            let galley = painter.layout_no_wrap(text.clone(), font, Color32::from_gray(25));
+            let galley = painter.layout_no_wrap(text.clone(), font, ink);
             let at = *pos - galley.size() / 2.0;
             painter.galley(at + egui::vec2(1.0, 1.0), shadow, Color32::WHITE);
-            painter.galley(at, galley, Color32::from_gray(25));
+            painter.galley(at, galley, ink);
         }
     }
 
@@ -1361,6 +1363,12 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
     // the scene tabs along the top of the view, as SketchUp has them (after the tray, so they span the view alone)
     crate::layersui::scene_tabs(ctx, &v.scenes, v.scene_now, &mut actions);
     actions
+}
+
+/// SketchUp's selection blue, as selected edges are drawn: lit text's colour.
+fn selection_blue() -> Color32 {
+    let [r, g, b, _] = crate::render::SELECTED_EDGE.map(|c| (c * 255.0).round() as u8);
+    Color32::from_rgb(r, g, b)
 }
 
 const BUTTON: f32 = 13.0; // diameter of a window button

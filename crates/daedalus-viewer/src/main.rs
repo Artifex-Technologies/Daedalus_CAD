@@ -30,7 +30,7 @@ use glam::DVec3;
 use render::{FaceStyle, LineVertex, Renderer, Style, UiFrame};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tools::{on_text, Cursor, Guide, Hit, Snap, Tool, Tools, AXIS_COLORS, LABEL_FONT, SCREEN_TEXT_FONT};
+use tools::{on_text, Cursor, Guide, Hit, Pointer, Snap, TextAt, TextRef, Tool, Tools, AXIS_COLORS, LABEL_FONT, SCREEN_TEXT_FONT};
 use ui::{UiAction, UiView};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -1155,6 +1155,16 @@ impl State {
             })
     }
 
+    /// What a left press where the mouse is would be for.
+    fn left_press(&self) -> LeftPress {
+        LeftPress::new(self.label_edit.is_some(), self.readonly.is_none(), self.label_at())
+    }
+
+    /// The mouse, for moving text: where it is, the view's size, and the camera.
+    fn pointer(&self) -> Pointer {
+        Pointer { at: self.cursor, view: self.size(), camera: self.camera }
+    }
+
     /// The screen as the edge pick sees it: the display, its triangles and the edges drawn.
     fn screen(&self) -> edgepick::Screen<'_> {
         edgepick::Screen {
@@ -1834,6 +1844,12 @@ impl State {
         }
         let c = self.resolve_cursor();
         self.last_cursor = Some(c);
+        // the text a press here would offer the tool: Move lights it, not the face or group behind it
+        let text = match self.left_press() {
+            LeftPress::Tool(text) => text,
+            LeftPress::FinishTyping => None,
+        };
+        self.tools.hover_text(text);
         // a push just refused shows the model as it is (the last preview would look like it could be made)
         if self.tools.hover_preview(&self.model, &c) || self.highlight_changed() {
             self.refresh();
@@ -3052,8 +3068,8 @@ impl State {
             Key::Named(NamedKey::Escape) => {
                 if !self.typed.is_empty() {
                     self.typed.clear();
-                } else if self.tools.holds_screen_text() {
-                    // the screen text being moved goes back (the rest of a drag that held it does nothing)
+                } else if self.tools.holds_text() {
+                    // the text being moved goes back (the rest of a drag that held it does nothing)
                     self.tools.cancel();
                 } else if self.tools.tool == Tool::Select && !self.tools.has_selection() && self.model.open_depth() > 0 {
                     // nothing left to cancel: Esc closes the open group
@@ -3133,11 +3149,16 @@ impl State {
             }
         }
         out.extend_from_slice(&self.cut_lines);
-        // text leaders, from the point to the text
-        for l in &self.model.notes().labels {
-            if l.point != l.at {
+        // text leaders, from the point to the words (where the mouse has them while they are moved)
+        let held = self.tools.held_text_at(self.pointer());
+        for (i, l) in self.model.notes().labels.iter().enumerate() {
+            let at = match held {
+                Some((j, TextAt::Model(at))) if j == i => at,
+                _ => l.at,
+            };
+            if l.point != at {
                 out.push(LineVertex::at(l.point, [0.15, 0.15, 0.18, 1.0]));
-                out.push(LineVertex::at(l.at, [0.15, 0.15, 0.18, 1.0]));
+                out.push(LineVertex::at(at, [0.15, 0.15, 0.18, 1.0]));
             }
         }
         // dimensions, in dark grey
@@ -3219,7 +3240,7 @@ impl State {
             | Tool::Protractor
             | Tool::Text
             | Tool::Axes
-                if !self.over_ui && !self.tools.holds_screen_text() =>
+                if !self.over_ui && !self.tools.holds_text() =>
             {
                 self.last_cursor
                     .and_then(|c| self.tools.marker(&c))
@@ -3233,8 +3254,8 @@ impl State {
         let dc = if self.attributes_open || self.options_open { self.dc_view() } else { None };
         let sheet = if self.sheet_open || self.context_at.is_some() { self.sheet_view() } else { None };
         let face_for_part = self.readonly.is_none() && self.tools.selected.len() == 1 && self.tools.instances.is_empty();
-        // screen text being moved is drawn where the mouse has it
-        let held = self.tools.held_screen_text(self.cursor, (w, h));
+        // text being moved is drawn where the mouse has it, and lit as what Move would take is
+        let (held, lit) = (self.tools.held_text_at(self.pointer()), self.tools.lit_text());
         let view = UiView {
             tool: self.tools.tool,
             units: self.tools.units,
@@ -3316,8 +3337,13 @@ impl State {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| self.label_edit.as_ref().is_none_or(|e| e.0 != TextRef::Model(*i)))
-                .filter_map(|(_, l)| {
-                    self.camera.project(DVec3::from(l.at), w, h).map(|(x, y)| (egui::pos2(x / ppp, y / ppp), l.text.clone()))
+                .filter_map(|(i, l)| {
+                    let at = match held {
+                        Some((j, TextAt::Model(at))) if j == i => at,
+                        _ => l.at,
+                    };
+                    let lit = lit == Some(TextRef::Model(i));
+                    self.camera.project(DVec3::from(at), w, h).map(|(x, y)| (egui::pos2(x / ppp, y / ppp), l.text.clone(), lit))
                 })
                 .collect(),
             screen_texts: self
@@ -3328,8 +3354,11 @@ impl State {
                 .enumerate()
                 .filter(|(i, _)| self.label_edit.as_ref().is_none_or(|e| e.0 != TextRef::Screen(*i)))
                 .map(|(i, t)| {
-                    let at = held.filter(|h| h.0 == i).map_or([t.x, t.y], |h| h.1);
-                    (screen_text_pos(at, w, h, ppp), t.text.clone())
+                    let at = match held {
+                        Some((j, TextAt::Screen(at))) if j == i => at,
+                        _ => [t.x, t.y],
+                    };
+                    (screen_text_pos(at, w, h, ppp), t.text.clone(), lit == Some(TextRef::Screen(i)))
                 })
                 .collect(),
             can_go_back: !self.views.is_empty(),
@@ -3346,14 +3375,13 @@ impl State {
             )
         });
         // Select: the box being dragged (dashed when it goes right to left: a crossing box)
-        let select_rect =
-            (self.left_down && self.tools.tool == Tool::Select && self.dragged() && !self.tools.screen_text_pressed()).then(|| {
-                let r = egui::Rect::from_two_pos(
-                    egui::pos2(self.press_at.0 / ppp, self.press_at.1 / ppp),
-                    egui::pos2(self.cursor.0 / ppp, self.cursor.1 / ppp),
-                );
-                (r, boxsel::is_crossing(self.press_at, self.cursor))
-            });
+        let select_rect = (self.left_down && self.tools.tool == Tool::Select && self.dragged() && !self.tools.text_pressed()).then(|| {
+            let r = egui::Rect::from_two_pos(
+                egui::pos2(self.press_at.0 / ppp, self.press_at.1 / ppp),
+                egui::pos2(self.cursor.0 / ppp, self.cursor.1 / ppp),
+            );
+            (r, boxsel::is_crossing(self.press_at, self.cursor))
+        });
         let raw = self.egui_state.take_egui_input(&self.window);
         let mut actions = Vec::new();
         // the file dialog and the "save changes?" question are drawn over the chrome; taken out while drawn
@@ -3873,25 +3901,15 @@ fn continues_a_value(c: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn text_emptied_before_another_is_typed_into_keeps_the_other_s_number_right() {
-        use TextRef::{Model, Screen};
-        assert_eq!(Model(3).after_taking_out(Some(Model(1))), Some(Model(2)));
-        assert_eq!(Model(1).after_taking_out(Some(Model(3))), Some(Model(1)));
-        assert_eq!(Screen(2).after_taking_out(Some(Model(0))), Some(Screen(2)), "the other list is not moved");
-        assert_eq!(Screen(2).after_taking_out(Some(Screen(2))), None, "the text itself was taken out");
-        assert_eq!(Model(0).after_taking_out(None), Some(Model(0)));
-    }
-
-    #[test]
     fn a_click_away_from_words_being_typed_only_finishes_them() {
         use TextRef::{Model, Screen};
         let press = LeftPress::new;
         assert_eq!(press(true, true, None), LeftPress::FinishTyping, "the Text tool on bare ground makes no more text");
         assert_eq!(press(true, true, Some(Screen(1))), LeftPress::FinishTyping, "nor does Select or Move take hold of text");
         assert_eq!(press(false, true, None), LeftPress::Tool(None));
-        assert_eq!(press(false, true, Some(Screen(1))), LeftPress::Tool(Some(1)), "screen text is offered to the tool");
-        assert_eq!(press(false, true, Some(Model(0))), LeftPress::Tool(None), "text with a leader is not moved");
-        assert_eq!(press(false, false, Some(Screen(1))), LeftPress::Tool(None), "nor is a read-only model's");
+        assert_eq!(press(false, true, Some(Screen(1))), LeftPress::Tool(Some(Screen(1))), "screen text is offered to the tool");
+        assert_eq!(press(false, true, Some(Model(0))), LeftPress::Tool(Some(Model(0))), "and so is text with a leader");
+        assert_eq!(press(false, false, Some(Model(0))), LeftPress::Tool(None), "but not a read-only model's");
     }
 
     #[test]
@@ -4102,44 +4120,23 @@ enum AppEvent {
     Picked(Purpose, portal::Answer),
 }
 
-/// A text note of the model: pointing at a place in it, or fixed to the view (screen text); its number in the notes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum TextRef {
-    Model(usize),
-    Screen(usize),
-}
-
-impl TextRef {
-    /// The same text once text `gone` was taken out of the notes: one number lower when it came after it in the same
-    /// list, nothing when it was that text.
-    fn after_taking_out(self, gone: Option<TextRef>) -> Option<TextRef> {
-        match (gone, self) {
-            (Some(g), _) if g == self => None,
-            (Some(TextRef::Model(g)), TextRef::Model(j)) if g < j => Some(TextRef::Model(j - 1)),
-            (Some(TextRef::Screen(g)), TextRef::Screen(j)) if g < j => Some(TextRef::Screen(j - 1)),
-            _ => Some(self),
-        }
-    }
-}
-
 /// What a left press on the view is for, before the tool has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LeftPress {
     /// Words are being typed into text: the press finishes them and is nothing else (a click away from them, as in
     /// SketchUp; the Text tool's click on bare ground would make more text).
     FinishTyping,
-    /// The tool's, with the screen text under the mouse (its number) when the model can be changed, for Select and Move to
-    /// take hold of.
-    Tool(Option<usize>),
+    /// The tool's, with the text under the mouse when the model can be changed, for Select and Move to take hold of.
+    Tool(Option<TextRef>),
 }
 
 impl LeftPress {
     /// `typing`: words are being typed into text; `writable`: the model can be changed; `under`: the text under the mouse.
     fn new(typing: bool, writable: bool, under: Option<TextRef>) -> LeftPress {
-        match under {
-            _ if typing => LeftPress::FinishTyping,
-            Some(TextRef::Screen(i)) if writable => LeftPress::Tool(Some(i)),
-            _ => LeftPress::Tool(None),
+        if typing {
+            LeftPress::FinishTyping
+        } else {
+            LeftPress::Tool(under.filter(|_| writable))
         }
     }
 }
@@ -4257,7 +4254,7 @@ impl ApplicationHandler<AppEvent> for App {
                 match button {
                     MouseButton::Left => {
                         if down {
-                            match LeftPress::new(s.label_edit.is_some(), s.readonly.is_none(), s.label_at()) {
+                            match s.left_press() {
                                 LeftPress::FinishTyping => {
                                     let _ = s.finish_label();
                                 }
@@ -4268,15 +4265,16 @@ impl ApplicationHandler<AppEvent> for App {
                                         let c = s.resolve_cursor();
                                         s.tools.freehand_press(&c);
                                     }
-                                    // Select and Move take hold of the screen text under the mouse, to drag it (Move carries
-                                    // it after a click too); text Move carries is put down by this press
-                                    s.tools.press_screen_text(&s.model, text, s.cursor);
+                                    // Select and Move take hold of the text under the mouse, to drag it (Move carries it
+                                    // after a click too); text Move carries is put down by this press
+                                    let pointer = s.pointer();
+                                    s.tools.press_text(&s.model, text, pointer);
                                 }
                             }
-                        } else if s.left_down && s.tools.screen_text_pressed() {
+                        } else if s.left_down && s.tools.text_pressed() {
                             s.left_down = false;
-                            let (moved, view) = (s.dragged(), s.size());
-                            if s.tools.release_screen_text(&mut s.model, s.cursor, view, moved) {
+                            let (moved, pointer) = (s.dragged(), s.pointer());
+                            if s.tools.release_text(&mut s.model, pointer, moved) {
                                 s.window.request_redraw();
                             } else {
                                 s.click();
@@ -4346,8 +4344,8 @@ impl ApplicationHandler<AppEvent> for App {
                     s.camera.pan(dx, dy);
                 } else if s.left_down && tool == Tool::Zoom {
                     s.camera.zoom(-dy * 0.05, None);
-                } else if s.left_down && (tool == Tool::ZoomWindow || tool == Tool::Select || s.tools.holds_screen_text()) {
-                    // the rectangle, or the screen text being dragged, is drawn in render()
+                } else if s.left_down && (tool == Tool::ZoomWindow || tool == Tool::Select || s.tools.holds_text()) {
+                    // the rectangle, or the text being dragged, is drawn in render()
                 } else if s.left_down && tool == Tool::LookAround {
                     s.camera.look_around(-dx, dy);
                 } else if s.left_down && tool == Tool::Walk {
