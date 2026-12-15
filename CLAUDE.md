@@ -55,11 +55,12 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 
 ### Layout
 - `crates/daedalus-core`: `Mesh` (interchange, `pick_face`, `edges`), `HalfEdgeMesh` (topology, `push_pull`,
-  `split_face`, `erase_face`), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
-  (ear clipping), `inspect` (solid checks and repair), `sheetmetal` (flat patterns)
+  `split_face`, `erase_face`), `collapse` (what a push leaves tidied: welds, corners landed along edges, faces landed on
+  faces back to back taken apart), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
+  (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair), `sheetmetal` (flat patterns)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
-  invisible "Soft edges" layer; STL, OBJ, DXF, DAE; FBX meshes in `fbx.rs` behind the `fbx` feature, off by default), `formats.rs` (where Save writes, what each format leaves out),
+  invisible "Soft edges" layer; STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down); FBX in `fbx.rs` behind the `fbx` feature, off by default, binary through `fbxcel` and the text form through our own `fbx/ascii.rs` into the same tree; run its tests with `--features fbx`), `open_scene_read` (a model and what its file holds that is not read, for the import notice), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
 - `crates/daedalus-app`: CLI (`inspect`, `flatten`, stats)
 - `crates/daedalus-sheet`: exact solids (B-rep) on SolidCraft's kernel (MIT/Apache, git dependency pinned to commit
@@ -86,7 +87,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - Every kernel or format feature gets a unit test. Solids are verified with **signed volume and Euler
   characteristic**; flat patterns are cross-checked against bend deduction by hand-computed numbers.
 - Edits are atomic undo steps; a failed edit must leave the model unchanged (`Model::edit`). An undo step keeps the model in parts (the geometry being edited, the loose geometry, each definition, the notes, layers and scenes), and a part an edit did not change is shared with the step before it (`Arc`, found by comparing), so a step costs what the edit changed. Measure with `cargo test --release -p daedalus-core --test undo_bench -- --ignored --nocapture`.
-- Face indices are not stable (every edit that removes or adds faces renumbers them); a face's identity is (`FaceId`, `HalfEdgeMesh::face_id`). It stays with the face through Push/Pull (the pushed face keeps it on its far side; new walls and the base left behind get new ones), merging coplanar faces (the merged face keeps the first joined face's), repair, collapse, fillet and erasing other faces; a split gives the new half a new one. `face_index` and `face_indices` find a face again by identity: use them where a face is tracked across an edit (the selection, Stress Test picks, `Model::settle_layers`). Numbers are never given out twice in a session (a global counter, kept ahead of what a file holds).
+- Face indices are not stable (every edit that removes or adds faces renumbers them); a face's identity is (`FaceId`, `HalfEdgeMesh::face_id`). It stays with the face through Push/Pull (the pushed face keeps it on its far side; new walls and the base left behind get new ones; a face that another lands on back to back keeps it on its largest piece left, the other pieces get new ones), merging coplanar faces (the merged face keeps the first joined face's), repair, collapse, fillet and erasing other faces; a split gives the new half a new one. `face_index` and `face_indices` find a face again by identity: use them where a face is tracked across an edit (the selection, Stress Test picks, `Model::settle_layers`). Numbers are never given out twice in a session (a global counter, kept ahead of what a file holds).
 - Importers/exporters stay behind the traits. Formats with licence or SDK constraints (DWG, SKP, FBX) go in
   optional, feature-gated modules.
 - Keep K-factor, bend radius and other fabricator values as inputs, never constants.
@@ -96,9 +97,25 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   dialog (`formats::save_target`); new models default to STEP. `.skp`/`.dskp`, and STEP files read only in part, are saved
   beside themselves as STEP. A lossy save names what was left out and offers a full `.ddls` copy.
 - `.ddls` is versioned: a model with soft edges must be written as version 4 or later (versions 2 and 3 join faces across
-  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); a file
+  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); a file
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
-  (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag.
+  (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag. Hiding changes what is
+  drawn, picked and exported, not the solid: the Solid Tools work on `Scene::flatten_instance_whole` and `csg` carries the
+  faces' and edges' Hide flags and layers into what they make (the Stress Test reads `Model::parts`, what is shown). View >
+  Hidden Geometry draws what is hidden outside the open context faded from `Scene::hidden_geometry` (`Mesh::hidden_only`);
+  what is hidden inside a group picks as that group.
+  The open path never
+  passes through an instance on a layer that is off (`Model::open` refuses one, `Model::leave_off` closes back out after an
+  edit, undo, redo or `show_page`). Going to a scene (`Model::show_page`) is not an undo step: it gives every undo and redo
+  snapshot the layers' visibility, a layer followed a step at a time (`layer_across`: the same place, or the same name
+  across a step that added or deleted one), so stepping through the history keeps the scene's layers; steps that then
+  change nothing are dropped. A tool that makes faces from a face carries its layer (as its paint), and a Solid Tool's
+  result goes on its source solid's layer; `Model::settle_layers` puts only new faces still on Layer0 on the current layer.
+- The Stress Test study in a `.ddls` (its `stress` lines) is the viewer's own text with its own version
+  (`daedalus-viewer/src/stressui/save.rs`): a change there leaves the `.ddls` version alone, and an older Daedalus opens the
+  model without a study it cannot read. Version 2 finds a part inside groups by its path of instance numbers and writes a
+  result's surface as shared corners, squares and each case's values at the corners (four significant digits); a study
+  version 1 holds (a part in the top level, no result) is still written as version 1.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
   AP214 reader and writer (writes flat faces).
 - STEP's curved faces (`daedalus-io/src/step/curved.rs`; B-splines in `step/nurbs.rs`, from Cox-de Boor): faces on cylinders,

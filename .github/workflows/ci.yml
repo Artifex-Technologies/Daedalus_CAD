@@ -57,6 +57,9 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked
+      # the optional FBX import, which the default build leaves out
+      - name: Test FBX
+        run: cargo test -p daedalus-io --features fbx --locked
 
   # the lock file against RustSec's advisories
   audit:

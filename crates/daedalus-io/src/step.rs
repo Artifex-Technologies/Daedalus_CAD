@@ -1071,6 +1071,14 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
     if !n.axes.is_default() {
         out.push("the drawing axes".into());
     }
+    // a STEP file has layers of its own, but Daedalus writes none (besides the soft edges'): what is on them is written
+    // together (a save leaves out what is on a layer that is off first, as what Hide hides: `save_scene_with`)
+    if scene.has_layers() {
+        out.push(format!("layers ({}, everything is written together)", count(scene.layers.len(), "layer", "layers")));
+    }
+    if !scene.pages.is_empty() {
+        out.push(count(scene.pages.len(), "scene", "scenes"));
+    }
     if n.stress.is_some() {
         out.push("the Stress Test study and its results".into());
     }

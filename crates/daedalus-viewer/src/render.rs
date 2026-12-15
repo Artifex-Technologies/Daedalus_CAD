@@ -118,6 +118,8 @@ pub struct Style {
 /// Flat-shaded triangle list: every face gets its own vertices and normal.
 /// `tiles`: each texture's tile size (width, height, metres), by number; a face painted with one gets its place on it, the
 /// tiles lined up with the face (across: level in the face; up: square to that in it).
+/// `by_layer`: with View > Colour by Layer, each face's colour (its layer's), drawn instead of its paint or texture (none
+/// for a face that keeps its own, as the Stress Test's colours); empty when it is off.
 fn face_vertices(
     mesh: &Mesh,
     tris: &[Vec<[u32; 3]>],
@@ -125,6 +127,7 @@ fn face_vertices(
     flagged: &[usize],
     faded_from: usize,
     tiles: &[[f64; 2]],
+    by_layer: &[Option<[u8; 3]>],
 ) -> Vec<Vertex> {
     let mut out = Vec::new();
     for (fi, face) in mesh.faces.iter().enumerate() {
@@ -140,8 +143,9 @@ fn face_vertices(
         } else {
             0.0
         };
-        let paint = mesh.color_of(fi);
-        let color = paint.map_or(DEFAULT_FACE, |c| c.rgb.map(|x| x as f32 / 255.0));
+        let layer_color = by_layer.get(fi).copied().flatten().map(|c| c.map(|x| x as f32 / 255.0));
+        let paint = mesh.color_of(fi).filter(|_| layer_color.is_none());
+        let color = layer_color.unwrap_or_else(|| paint.map_or(DEFAULT_FACE, |c| c.rgb.map(|x| x as f32 / 255.0)));
         // the texture's axes on this face: across level (or along x when it lies flat), up square to that
         let texture = paint.and_then(|p| p.texture).filter(|&t| (t as usize) < tiles.len());
         let n = newell(mesh, face);
@@ -527,7 +531,8 @@ impl Renderer {
     /// `tris`: each face's triangles (`Mesh::face_triangles`), and `edges` its edges to draw (`Mesh::visible_edges`), kept
     /// by the caller so a highlight change does not work them out again.
     /// `selected_edges`: edges drawn in the selection colour (vertex pairs, lower number first, sorted).
-    /// `tiles`: each texture's tile size, by number (see `face_vertices`).
+    /// `tiles`: each texture's tile size, by number, and `by_layer` each face's layer colour with Colour by Layer (see
+    /// `face_vertices`).
     #[allow(clippy::too_many_arguments)]
     pub fn set_scene(
         &mut self,
@@ -539,8 +544,9 @@ impl Renderer {
         flagged: &[usize],
         faded: (usize, u32),
         tiles: &[[f64; 2]],
+        by_layer: &[Option<[u8; 3]>],
     ) {
-        let faces = face_vertices(mesh, tris, selected, flagged, faded.0, tiles);
+        let faces = face_vertices(mesh, tris, selected, flagged, faded.0, tiles, by_layer);
         let edges = edge_vertices(mesh, edges, faded.1, selected_edges);
         self.faces = (self.buffer(bytemuck::cast_slice(&faces)), faces.len() as u32);
         self.edges = (self.buffer(bytemuck::cast_slice(&edges)), edges.len() as u32);
@@ -746,5 +752,27 @@ mod shader_tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
+    }
+
+    /// DAE-46: with Colour by Layer a face is drawn in its layer's colour instead of its paint or texture; without it, or
+    /// given no layer colour (the Stress Test's faces), in its paint.
+    #[test]
+    fn colour_by_layer_draws_each_face_in_its_layer_s_colour() {
+        let mut m = daedalus_core::Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2, 3]);
+        m.add_face(vec![1, 4, 5, 2]);
+        m.set_color(0, Some(daedalus_core::Paint { rgb: [255, 0, 0], texture: Some(0) }));
+        let tris = m.face_triangles();
+        let colors = |by_layer: &[Option<[u8; 3]>]| {
+            let v = super::face_vertices(&m, &tris, &[], &[], 2, &[[1.0, 1.0]], by_layer);
+            assert_eq!(v.len(), 12, "two triangles a face");
+            (v[0].color, v[0].layer, v[6].color)
+        };
+        assert_eq!(colors(&[]), ([1.0, 0.0, 0.0], 0.0, super::DEFAULT_FACE), "paint and texture, and the default");
+        assert_eq!(colors(&[Some([0, 255, 0]), Some([0, 0, 255])]), ([0.0, 1.0, 0.0], -1.0, [0.0, 0.0, 1.0]), "the layers' colours");
+        assert_eq!(colors(&[None, Some([0, 0, 255])]), ([1.0, 0.0, 0.0], 0.0, [0.0, 0.0, 1.0]), "the first keeps its paint");
     }
 }
