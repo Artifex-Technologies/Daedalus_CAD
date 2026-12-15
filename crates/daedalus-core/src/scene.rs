@@ -115,7 +115,8 @@ impl Xform {
 pub struct Instance {
     pub def: usize,
     pub xf: Xform,
-    /// Hidden (Hide on a group or component): not drawn, picked, exported or counted by the solid tools.
+    /// Hidden (Hide on a group or component): not drawn, picked or exported, and refused by the Solid Tools (they still count
+    /// a face hidden inside a solid).
     pub hidden: bool,
     /// The layer it is on (an index into `Scene::layers`); a layer switched off hides it like Hide does.
     pub layer: u16,
@@ -360,9 +361,21 @@ impl Piece<'_> {
     /// The geometry in the model, painted: what is added to a flattened model for this piece.
     pub fn placed(&self) -> Mesh {
         // what is hidden in it is left out
-        let mut m = if self.mesh.has_hidden() { self.mesh.without_hidden().transformed(&self.xf) } else { self.mesh.transformed(&self.xf) };
+        self.painted(if self.mesh.has_hidden() {
+            self.mesh.without_hidden().transformed(&self.xf)
+        } else {
+            self.mesh.transformed(&self.xf)
+        })
+    }
+
+    /// [`Piece::placed`] with what is hidden in it kept, its Hide flags and layers as they are.
+    pub fn placed_whole(&self) -> Mesh {
+        self.painted(self.mesh.transformed(&self.xf))
+    }
+
+    /// `m` with this piece's Material on its unpainted faces, as SketchUp's default material paints them.
+    fn painted(&self, mut m: Mesh) -> Mesh {
         if let Some(p) = self.paint {
-            // a Material paints what is left unpainted, as SketchUp's default material does
             for f in 0..m.faces.len() {
                 if m.color_of(f).is_none() {
                     m.set_color(f, Some(p));
@@ -481,6 +494,13 @@ impl Scene {
         self.place(inst, parent, 0, None, &HashMap::new(), &mut |p| out.append(&p.placed()));
     }
 
+    /// [`Scene::flatten_instance`] with what is hidden in the geometry kept, its Hide flags and layers as they are: a face
+    /// hidden, or on a layer that is off, is still part of the solid it closes (the Solid Tools work on this, as SketchUp's
+    /// do). A hidden group or component inside it stays out, as it does there.
+    pub fn flatten_instance_whole(&self, inst: &Instance, parent: &Xform, out: &mut Mesh) {
+        self.place(inst, parent, 0, None, &HashMap::new(), &mut |p| out.append(&p.placed_whole()));
+    }
+
     /// Definition `def`'s own content (its geometry and what is placed in it), in its own coordinates.
     pub fn flatten_contents(&self, def: usize, out: &mut Mesh) {
         self.walk_def(def, &Xform::IDENTITY, 0, None, &HashMap::new(), &mut |p| out.append(&p.placed()));
@@ -576,6 +596,71 @@ impl Scene {
         }
         s.purge();
         s
+    }
+
+    /// While the context at `path` is open: what Hide hid outside its own geometry, placed in the model, for View > Hidden
+    /// Geometry to draw faded (see [`Mesh::hidden_only`]): the hidden faces, edges and lines inside the groups and
+    /// components, closed ones too, and in the levels the open one sits in; and each hidden group or component whole. What
+    /// is on a layer that is off is not shown. Returns what is hidden inside each shown group or component of the open
+    /// context, by its number (a click on it is a click on that group), and the rest: the levels the open one sits in, and
+    /// the hidden groups and components whole.
+    pub fn hidden_geometry(&self, path: &[usize]) -> (Vec<(usize, Mesh)>, Mesh) {
+        let mut out = Mesh::new();
+        let mut c = &self.root;
+        let mut w = Xform::IDENTITY;
+        // the values of the component each level sits in, for its instances' Parent! references
+        let mut values = HashMap::new();
+        for &step in path {
+            out.append(&c.mesh.hidden_only().transformed(&w));
+            for (i, inst) in c.instances.iter().enumerate() {
+                if i != step {
+                    self.hidden_in(inst, &w, 0, &values, false, &mut out);
+                }
+            }
+            let Some(inst) = c.instances.get(step) else { break };
+            values = crate::model::dc_view(self, inst, &values).map(|v| v.values).unwrap_or_default();
+            w = w.after(&inst.xf);
+            c = &self.defs[inst.def].ctx;
+        }
+        let mut inside = Vec::new();
+        for (i, inst) in c.instances.iter().enumerate() {
+            if inst.hidden {
+                self.hidden_in(inst, &w, 0, &values, false, &mut out);
+                continue;
+            }
+            let mut m = Mesh::new();
+            self.hidden_in(inst, &w, 0, &values, false, &mut m);
+            if !m.positions.is_empty() {
+                inside.push((i, m));
+            }
+        }
+        (inside, out)
+    }
+
+    /// What is hidden in instance `inst` (all of it, when `all` or when it is hidden itself), placed by `parent_xf` then each
+    /// copy its Dynamic Component attributes draw, into `out`.
+    fn hidden_in(&self, inst: &Instance, parent_xf: &Xform, depth: usize, parent: &HashMap<String, f64>, all: bool, out: &mut Mesh) {
+        // a definition cannot hold itself, but a damaged file could say so
+        let Some(d) = self.defs.get(inst.def) else { return };
+        if depth > 64 || self.layer_off(inst.layer) {
+            return;
+        }
+        let Some(view) = crate::model::dc_view(self, inst, parent) else { return };
+        let all = all || inst.hidden;
+        let own = if all {
+            let mut m = d.ctx.mesh.clone();
+            m.show_all();
+            m.without_hidden()
+        } else {
+            d.ctx.mesh.hidden_only()
+        };
+        for xf in &view.xfs {
+            let xf = parent_xf.after(xf);
+            out.append(&own.transformed(&xf));
+            for i in &d.ctx.instances {
+                self.hidden_in(i, &xf, depth + 1, &view.values, all, out);
+            }
+        }
     }
 
     /// Whether every point and every placement is a finite number. A file that held NaN or an infinity (some programs write
