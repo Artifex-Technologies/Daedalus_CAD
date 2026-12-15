@@ -56,6 +56,9 @@ pub struct Mesh {
     pub face_layers: Vec<u16>,
     /// The layer of each edge (face edges and loose lines, as vertex pairs) that is not on Layer0.
     pub edge_layers: Vec<([u32; 2], u16)>,
+    /// The colour of each edge (face edges and loose lines, as vertex pairs) that has one of its own, as a line read from a
+    /// drawing keeps its colour (DXF); the rest are drawn in the default edge colour. Only edges that are still there count.
+    pub edge_colors: Vec<([u32; 2], [u8; 3])>,
     /// The layers that are switched off, as the scene has them (`Scene::sync_layers` keeps this up to date): what is on one
     /// is hidden the way Hide hides it, but View > Hidden Geometry does not show it.
     pub layers_off: Vec<u16>,
@@ -191,6 +194,33 @@ impl Mesh {
         set_edge_layer_in(&mut self.edge_layers, a, b, layer);
     }
 
+    /// The colour of the edge between `a` and `b`, when it has one of its own.
+    pub fn edge_color(&self, a: u32, b: u32) -> Option<[u8; 3]> {
+        self.edge_colors.iter().find(|&&([x, y], _)| (x == a && y == b) || (x == b && y == a)).map(|&(_, c)| c)
+    }
+
+    /// Gives the edge between `a` and `b` (a face edge or a loose line) the colour `c` (None: the default edge colour).
+    pub fn set_edge_color(&mut self, a: u32, b: u32, c: Option<[u8; 3]>) {
+        self.edge_colors.retain(|&([x, y], _)| !((x == a && y == b) || (x == b && y == a)));
+        if let Some(c) = c {
+            self.edge_colors.push(([a.min(b), a.max(b)], c));
+        }
+    }
+
+    /// How many of its edges (face edges and loose lines) have a colour of their own: what a file that holds no such colour
+    /// leaves out.
+    pub fn colored_edge_count(&self) -> usize {
+        if self.edge_colors.is_empty() {
+            return 0;
+        }
+        let there = self.all_edges();
+        let mut colored: Vec<(u32, u32)> =
+            self.edge_colors.iter().map(|&([a, b], _)| (a.min(b), a.max(b))).filter(|e| there.binary_search(e).is_ok()).collect();
+        colored.sort_unstable();
+        colored.dedup();
+        colored.len()
+    }
+
     /// Puts each edge of the faces from `first` on that is not among `old` (the edges there were before a tool made those
     /// faces) on its face's layer: what a tool makes from a face on a layer goes there whole.
     pub fn layer_new_edges(&mut self, first: usize, old: &std::collections::HashSet<(u32, u32)>) {
@@ -259,6 +289,7 @@ impl Mesh {
         m.hidden_edges.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))));
         let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
         m.edge_layers.retain(|&([a, b], _)| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
+        m.edge_colors.retain(|&([a, b], _)| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
         m.compact();
         m
     }
@@ -516,6 +547,7 @@ impl Mesh {
         self.seams.extend(other.seams.iter().map(|l| l.map(|v| v + base)));
         self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| v + base)));
         self.edge_layers.extend(other.edge_layers.iter().map(|&(l, n)| (l.map(|v| v + base), n)));
+        self.edge_colors.extend(other.edge_colors.iter().map(|&(l, c)| (l.map(|v| v + base), c)));
         for (i, &l) in other.face_layers.iter().enumerate() {
             self.set_layer(faces_before + i, l);
         }
@@ -557,7 +589,7 @@ impl Mesh {
         let faces_before = self.faces.len();
         self.faces.extend(other.faces.iter().map(|f| f.iter().map(|&v| map[v as usize]).collect()));
         // a line welded onto an edge already here (a line, or a face's edge) or onto one point is left out, with its Hide
-        // flag and layer: the edge here keeps its own
+        // flag, layer and colour: the edge here keeps its own
         let pair = |[a, b]: [u32; 2]| (a.min(b), a.max(b));
         let mut there: std::collections::HashSet<(u32, u32)> =
             if other.lines.is_empty() { Default::default() } else { self.all_edges().into_iter().collect() };
@@ -574,6 +606,7 @@ impl Mesh {
         self.seams.extend(other.seams.iter().map(|l| l.map(|v| map[v as usize])));
         self.hidden_edges.extend(other.hidden_edges.iter().map(|l| l.map(|v| map[v as usize])).filter(kept));
         self.edge_layers.extend(other.edge_layers.iter().map(|&(l, n)| (l.map(|v| map[v as usize]), n)).filter(|(l, _)| kept(l)));
+        self.edge_colors.extend(other.edge_colors.iter().map(|&(l, c)| (l.map(|v| map[v as usize]), c)).filter(|(l, _)| kept(l)));
         for (i, &l) in other.face_layers.iter().enumerate() {
             self.set_layer(faces_before + i, l);
         }
@@ -703,6 +736,7 @@ impl Mesh {
             seams: self.seams.clone(),
             hidden_edges: self.hidden_edges.clone(),
             edge_layers: self.edge_layers.clone(),
+            edge_colors: self.edge_colors.clone(),
             layers_off: self.layers_off.clone(),
             ..Default::default()
         };
@@ -711,6 +745,7 @@ impl Mesh {
             seams: self.seams.clone(),
             hidden_edges: self.hidden_edges.clone(),
             edge_layers: self.edge_layers.clone(),
+            edge_colors: self.edge_colors.clone(),
             layers_off: self.layers_off.clone(),
             ..Default::default()
         };
@@ -730,12 +765,14 @@ impl Mesh {
             let lines: std::collections::HashSet<(u32, u32)> = m.lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
             m.hidden_edges.retain(|&[a, b]| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
             m.edge_layers.retain(|&([a, b], _)| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
+            m.edge_colors.retain(|&([a, b], _)| edges.contains(&(a.min(b), a.max(b))) || lines.contains(&(a.min(b), a.max(b))));
             m.compact();
         }
         (rest, part)
     }
 
-    /// Drops vertices no face, line or seam uses, renumbering the rest in order.
+    /// Drops vertices no face, line or seam uses, renumbering the rest in order. An edge's colour keeps no vertex: it goes
+    /// when its edge's ends do.
     pub fn compact(&mut self) {
         let mut used = vec![false; self.positions.len()];
         for v in self
@@ -750,6 +787,7 @@ impl Mesh {
         {
             used[*v as usize] = true;
         }
+        self.edge_colors.retain(|&([a, b], _)| used[a as usize] && used[b as usize]);
         let mut map = vec![u32::MAX; self.positions.len()];
         let mut kept = Vec::new();
         for (i, p) in self.positions.iter().enumerate() {
@@ -768,6 +806,9 @@ impl Mesh {
             *l = l.map(|v| map[v as usize]);
         }
         for (l, _) in &mut self.edge_layers {
+            *l = l.map(|v| map[v as usize]);
+        }
+        for (l, _) in &mut self.edge_colors {
             *l = l.map(|v| map[v as usize]);
         }
     }
@@ -898,6 +939,71 @@ mod tests {
         m.set_edge_layer(1, 2, 1);
         m.layers_off = vec![1];
         assert!(!m.edge_shown(2, 1, false) && !m.edge_shown(2, 1, true), "Hidden Geometry does not show a layer that is off");
+    }
+
+    /// DAE-90: an edge's colour stays with its edge: appended, welded (a line landing on one already there leaves that one's
+    /// colour), split off with its face, through a half-edge mesh and back; it goes when its edge does, and keeps no vertex.
+    #[test]
+    fn an_edge_s_colour_stays_with_its_edge() {
+        let (red, green, blue) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        // a square with its bottom edge blue, and two loose lines on from its corner, the first red
+        let mut m = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 3.0, 0.0], [5.0, 5.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2, 3]);
+        m.lines = vec![[3, 4], [4, 5]];
+        m.set_edge_color(4, 3, Some(red));
+        m.set_edge_color(0, 1, Some(blue));
+        assert_eq!((m.edge_color(3, 4), m.edge_color(1, 0), m.edge_color(4, 5)), (Some(red), Some(blue), None));
+        m.set_edge_color(1, 0, None);
+        assert_eq!(m.edge_color(0, 1), None);
+        m.set_edge_color(0, 1, Some(blue));
+        let colour = |m: &Mesh, p: [f64; 3], q: [f64; 3]| {
+            let at = |c: [f64; 3]| m.positions.iter().position(|&x| x == c).expect("a vertex there") as u32;
+            m.edge_color(at(p), at(q))
+        };
+        // appended and welded: a green line on the red one leaves it red, a new green line is green
+        let mut other = Mesh::new();
+        for p in [[0.0, 3.0, 0.0], [0.0, 1.0, 0.0], [9.0, 9.0, 0.0]] {
+            other.add_vertex(p);
+        }
+        other.lines = vec![[0, 1], [0, 2]];
+        other.set_edge_color(0, 1, Some(green));
+        other.set_edge_color(0, 2, Some(green));
+        let mut appended = m.clone();
+        appended.append(&other);
+        assert_eq!(appended.edge_color(6, 7), Some(green), "numbered on from the mesh's own vertices");
+        let mut welded = m.clone();
+        welded.append_welded(&other, 1e-9);
+        assert_eq!(colour(&welded, [0.0, 1.0, 0.0], [0.0, 3.0, 0.0]), Some(red));
+        assert_eq!(colour(&welded, [0.0, 3.0, 0.0], [9.0, 9.0, 0.0]), Some(green));
+        // split off with the square: its edge keeps its colour there, the lines theirs in what is left
+        let (rest, part) = m.extract(&[0]);
+        assert_eq!(colour(&part, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), Some(blue));
+        assert_eq!(part.edge_colors.len(), 1);
+        assert_eq!(colour(&rest, [0.0, 1.0, 0.0], [0.0, 3.0, 0.0]), Some(red));
+        assert_eq!(rest.edge_colors.len(), 1, "the square's edge went with it");
+        // through a half-edge mesh and back; a colour whose edge is gone is not kept, nor counted
+        let mut stale = m.clone();
+        stale.set_edge_color(1, 5, Some(green));
+        let mut twice = stale.clone();
+        twice.edge_colors.push(([4, 3], green));
+        assert_eq!(twice.colored_edge_count(), 2, "the red line (listed twice) and the blue edge");
+        let back = crate::HalfEdgeMesh::from_mesh(&stale).unwrap().to_mesh();
+        assert_eq!(back.edge_colors, m.edge_colors);
+        // a hidden line's colour goes with it, and a colour keeps no vertex its edge no longer uses
+        let mut hidden = m.clone();
+        hidden.set_edge_hidden(3, 4, true);
+        let shown = hidden.without_hidden();
+        assert_eq!(shown.edge_colors.len(), 1);
+        assert_eq!(colour(&shown, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), Some(blue));
+        let mut gone = m.clone();
+        gone.lines.remove(1);
+        gone.lines.remove(0);
+        gone.compact();
+        assert_eq!(gone.positions.len(), 4, "the lines' far ends go");
+        assert_eq!(gone.edge_colors, [([0, 1], blue)]);
     }
 
     #[test]

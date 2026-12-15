@@ -1285,7 +1285,7 @@ impl Model {
                 if let Some(&bad) = faces.iter().find(|&&f| f >= mesh.faces.len()) {
                     return Err(TopologyError::FaceOutOfRange(bad));
                 }
-                // the lines taken go with the faces, keeping their Hide flag and layer
+                // the lines taken go with the faces, keeping their Hide flag, layer and colour
                 let mut kept = mesh.clone();
                 kept.lines.retain(|l| !taken(l));
                 let (rest, mut part) = kept.extract(faces);
@@ -1294,6 +1294,7 @@ impl Model {
                 let mut loose = Mesh { positions: mesh.positions.clone(), lines: lines.clone(), ..Mesh::default() };
                 loose.hidden_edges = mesh.hidden_edges.iter().copied().filter(is_line).collect();
                 loose.edge_layers = mesh.edge_layers.iter().copied().filter(|(e, _)| is_line(e)).collect();
+                loose.edge_colors = mesh.edge_colors.iter().copied().filter(|(e, _)| is_line(e)).collect();
                 loose.compact();
                 part.append(&loose);
                 let flipped = part.transformed(&t);
@@ -3988,6 +3989,85 @@ mod tests {
         assert_eq!(mesh.positions[a as usize][0] + mesh.positions[b as usize][0], -3.0);
         assert!(mesh.edge_hide_flag(a, b));
         assert_eq!(mesh.edge_layer(a, b), l as u16);
+    }
+
+    /// DAE-90: a line's colour stays with it through the edits that keep it: a line drawn across it splits it into two of its
+    /// colour, Flip takes it along, undo brings back what was, and grouping a face at its end (the vertices numbered anew)
+    /// leaves it outside in its colour.
+    #[test]
+    fn a_line_keeps_its_colour_through_edits() {
+        let red = [200, 30, 30];
+        let mut mesh = Mesh::new();
+        mesh.add_vertex([0.0; 3]);
+        mesh.add_vertex([2.0, 0.0, 0.0]);
+        mesh.lines.push([0, 1]);
+        mesh.set_edge_color(0, 1, Some(red));
+        let mut m = Model::from_scene(Scene::from_mesh(mesh)).unwrap();
+        // the lines of each colour, by their ends
+        let coloured = |m: &Model, c: Option<[u8; 3]>| {
+            let mesh = m.mesh().to_mesh();
+            let mut out: Vec<[[f64; 3]; 2]> = mesh
+                .lines
+                .iter()
+                .filter(|l| mesh.edge_color(l[0], l[1]) == c)
+                .map(|&[a, b]| {
+                    let mut e = [a, b].map(|v| mesh.positions[v as usize].map(|x| x + 0.0));
+                    e.sort_by(|p, q| p.partial_cmp(q).unwrap());
+                    e
+                })
+                .collect();
+            out.sort_by(|p, q| p.partial_cmp(q).unwrap());
+            out
+        };
+        m.add_line([1.0, -1.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        assert_eq!(coloured(&m, Some(red)), [[[0.0; 3], [1.0, 0.0, 0.0]], [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]], "split in two");
+        assert_eq!(coloured(&m, None).len(), 2, "the line drawn across, split in two too, has none");
+        let mesh = m.mesh().to_mesh();
+        let right = *mesh.lines.iter().find(|l| l.iter().any(|&v| mesh.positions[v as usize] == [2.0, 0.0, 0.0])).unwrap();
+        m.mirror(&[], &[right], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(coloured(&m, Some(red)), [[[-2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], [[0.0; 3], [1.0, 0.0, 0.0]]], "flipped");
+        assert!(m.undo());
+        assert!(m.undo());
+        assert_eq!(coloured(&m, Some(red)), [[[0.0; 3], [2.0, 0.0, 0.0]]], "as it was");
+        // a square drawn on the line's end, grouped: the line stays outside it with its colour
+        let f = m.add_rectangle([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.make_group(&[f], &[], false).unwrap();
+        assert_eq!(coloured(&m, Some(red)), [[[0.0; 3], [2.0, 0.0, 0.0]]]);
+    }
+
+    /// DAE-90: an erased line takes its colour, layer and Hide flag with it: the model keeps none of them for an edge that is
+    /// gone, and a line drawn there again has none. A line lying on a face's edge leaves the edge its own.
+    #[test]
+    fn an_erased_line_takes_its_colour_layer_and_hide_flag_with_it() {
+        let mut mesh = Mesh::new();
+        mesh.add_vertex([0.0; 3]);
+        mesh.add_vertex([2.0, 0.0, 0.0]);
+        mesh.lines.push([0, 1]);
+        mesh.set_edge_color(0, 1, Some([200, 30, 30]));
+        let mut m = Model::from_scene(Scene::from_mesh(mesh)).unwrap();
+        let l = m.add_layer("A").unwrap();
+        m.assign_layer(&[], &[[0, 1]], &[], l).unwrap();
+        m.hide(&[], &[[0, 1]], &[]).unwrap();
+        m.erase_line(0).unwrap();
+        let kept = m.document().root.mesh;
+        assert!(kept.edge_colors.is_empty() && kept.edge_layers.is_empty() && kept.hidden_edges.is_empty(), "{kept:?}");
+        m.add_line([0.0; 3], [2.0, 0.0, 0.0]).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let [a, b] = mesh.lines[0];
+        assert_eq!((mesh.edge_color(a, b), mesh.edge_layer(a, b), mesh.edge_hide_flag(a, b)), (None, 0, false));
+        // a line lying on a square's edge
+        let mut square = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] {
+            square.add_vertex(p);
+        }
+        square.add_face(vec![0, 1, 2, 3]);
+        square.lines.push([1, 0]);
+        square.set_edge_color(0, 1, Some([0, 0, 255]));
+        let mut m = Model::from_scene(Scene::from_mesh(square)).unwrap();
+        m.erase_line(0).unwrap();
+        let mesh = m.mesh().to_mesh();
+        assert!(mesh.lines.is_empty());
+        assert_eq!(mesh.edge_color(0, 1), Some([0, 0, 255]), "the square's edge keeps its colour");
     }
 
     #[test]

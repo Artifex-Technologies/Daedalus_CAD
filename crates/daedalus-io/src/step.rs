@@ -1212,6 +1212,11 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
     if tally.lines_dropped > 0 {
         out.push(count(tally.lines_dropped, "loose line with no length", "loose lines with no length"));
     }
+    // a line or an edge is written with no colour of its own
+    let coloured: usize = plan.parts.iter().map(|p| p.mesh.colored_edge_count()).sum();
+    if coloured > 0 {
+        out.push(format!("the colours of {}", count(coloured, "line or edge", "lines and edges")));
+    }
     out
 }
 
@@ -4162,12 +4167,21 @@ mod tests {
         m.lines.push([0, v]);
         m.seams.push([0, 1]);
         m.set_color(0, Some(Paint { rgb: [10, 20, 30], texture: Some(0) }));
+        m.set_edge_color(0, v, Some([255, 0, 0]));
         let mut s = Scene::from_mesh(m);
         s.notes.guides.push(Guide::Point([1.0, 2.0, 3.0]));
         s.textures.push(Texture { name: "Brick".into(), path: "/brick.png".into(), size: [1.0, 1.0] });
         s.defs.push(def("Spare", true, cube(1.0), Vec::new()));
         let w = written(&s);
-        assert_eq!(w.left_out, vec!["1 guide", "1 texture (the faces keep their colours)", "1 group or component placed nowhere"]);
+        assert_eq!(
+            w.left_out,
+            vec![
+                "1 guide",
+                "1 texture (the faces keep their colours)",
+                "1 group or component placed nowhere",
+                "the colours of 1 line or edge"
+            ]
+        );
         assert_eq!(w.products, 1, "the spare component is not written");
         let back = read_back(&w).scene.root.mesh;
         assert_eq!(back.color_of(0).map(|c| c.rgb), Some([10, 20, 30]), "a textured face keeps its colour");

@@ -103,6 +103,7 @@ fn collapse_welded(m: &mut Mesh, weld: &HashMap<u32, u32>, track: &mut Option<us
     m.seams = m.seams.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
     m.hidden_edges = m.hidden_edges.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
     m.edge_layers = m.edge_layers.iter().map(|&(l, n)| (l.map(map), n)).filter(|(l, _)| l[0] != l[1]).collect();
+    m.edge_colors = m.edge_colors.iter().map(|&(l, c)| (l.map(map), c)).filter(|(l, _)| l[0] != l[1]).collect();
     for hs in m.holes.iter_mut() {
         hs.retain(|h| h.len() >= 3);
     }
@@ -617,7 +618,7 @@ fn retrace(m: &mut Mesh, landed: &HashSet<u32>) {
     }
 }
 
-/// Drops the vertices no face, hole or line uses, numbering the rest in their old order.
+/// Drops the vertices no face, hole or line uses, numbering the rest in their old order; an edge's colour goes with its ends.
 pub(crate) fn compact(m: &mut Mesh) {
     let mut used = vec![false; m.positions.len()];
     for &v in m
@@ -632,6 +633,7 @@ pub(crate) fn compact(m: &mut Mesh) {
     {
         used[v as usize] = true;
     }
+    m.edge_colors.retain(|&([a, b], _)| used[a as usize] && used[b as usize]);
     let mut renumber = vec![u32::MAX; m.positions.len()];
     let mut kept = Vec::new();
     for (i, &u) in used.iter().enumerate() {
@@ -648,6 +650,9 @@ pub(crate) fn compact(m: &mut Mesh) {
         *l = l.map(|v| renumber[v as usize]);
     }
     for (l, _) in &mut m.edge_layers {
+        *l = l.map(|v| renumber[v as usize]);
+    }
+    for (l, _) in &mut m.edge_colors {
         *l = l.map(|v| renumber[v as usize]);
     }
 }

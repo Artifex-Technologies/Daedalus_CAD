@@ -972,8 +972,9 @@ impl State {
         // 3D Print: the overhangs and thin walls painted on a copy of what is drawn (Colour by Layer steps aside while
         // they are shown, or it would hide them)
         let painted = if self.print_open { self.print.painted(&self.display, (self.doc, self.model.state())) } else { None };
-        let by_layer =
-            if self.color_by_layer && painted.is_none() { pieces::layer_colours(&shown, self.model.layers()) } else { Vec::new() };
+        // each face's layer colour with Colour by Layer (and no print check painted), None without it (a drawing of
+        // lines alone has an empty list)
+        let by_layer = (self.color_by_layer && painted.is_none()).then(|| pieces::layer_colours(&shown, self.model.layers()));
         self.gpu.set_scene(
             painted.as_ref().unwrap_or(&self.display),
             &self.tris,
@@ -983,7 +984,7 @@ impl State {
             &self.flagged,
             (self.faded_from, self.faded_vertex),
             &tiles,
-            &by_layer,
+            by_layer.as_deref(),
         );
         self.shown_highlight = highlight;
         self.window.request_redraw();

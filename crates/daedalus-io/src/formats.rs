@@ -173,6 +173,22 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
         out.push(count(flat.lines.len(), "loose line", "loose lines"));
     }
     let edges: std::collections::HashSet<(u32, u32)> = flat.edges().into_iter().collect();
+    // none of these holds a line's or an edge's own colour: glTF writes its lines in one, the others leave the lines out
+    // (named above), so only their face edges' colours are lost besides
+    let coloured = if format == Format::Gltf {
+        flat.colored_edge_count()
+    } else {
+        flat.edge_colors
+            .iter()
+            .map(|&([a, b], _)| (a.min(b), a.max(b)))
+            .filter(|e| edges.contains(e))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
+    if coloured > 0 {
+        let (one, many) = if format == Format::Gltf { ("line or edge", "lines and edges") } else { ("face edge", "face edges") };
+        out.push(format!("the colours of {}", count(coloured, one, many)));
+    }
     let soft: std::collections::HashSet<(u32, u32)> =
         flat.seams.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|e| edges.contains(e)).collect();
     // glTF shades along soft edges; 3MF has no edges, only triangles
@@ -404,6 +420,26 @@ mod tests {
         s.notes.stress = Some("stress 1".into());
         let study = "the Stress Test study and its results".to_string();
         assert!(left_out(Format::Stl, &s).contains(&study) && left_out(Format::Step, &s).contains(&study));
+        assert!(left_out(Format::Native, &s).is_empty());
+        s.notes.stress = None;
+        // a line's colour (DAE-90) is kept by .ddls and DXF only; OBJ, STL and DAE leave the line out, named once
+        s.defs[0].ctx.mesh.set_edge_color(1, v, Some([0, 0, 255]));
+        let colours = |f: Format, s: &Scene| left_out(f, s).into_iter().filter(|l| l.contains("colours of")).collect::<Vec<_>>();
+        for f in [Format::Obj, Format::Stl, Format::Dae, Format::Native, Format::Dxf] {
+            assert!(colours(f, &s).is_empty(), "{f:?}");
+        }
+        for f in [Format::Gltf, Format::Step] {
+            assert_eq!(colours(f, &s), ["the colours of 1 line or edge"], "{f:?}");
+        }
+        // and a face edge's colour by .ddls alone
+        s.defs[0].ctx.mesh.set_edge_color(0, 1, Some([0, 255, 0]));
+        for f in [Format::Obj, Format::Stl, Format::Dae] {
+            assert_eq!(colours(f, &s), ["the colours of 1 face edge"], "{f:?}");
+        }
+        for f in [Format::Gltf, Format::Step] {
+            assert_eq!(colours(f, &s), ["the colours of 2 lines and edges"], "{f:?}");
+        }
+        assert_eq!(colours(Format::Dxf, &s), ["the colours of 1 face edge (only a loose line is written with its colour)"]);
         assert!(left_out(Format::Native, &s).is_empty());
     }
 
