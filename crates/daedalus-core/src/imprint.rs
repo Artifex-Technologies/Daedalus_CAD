@@ -306,8 +306,8 @@ pub fn add_segment(m: &mut Mesh, a: V, b: V, tol: f64) -> (Vec<usize>, bool) {
 }
 
 /// A closed outline `inner` drawn wholly inside face `outer`: `outer` gets a hole there and the outline becomes a face of its
-/// own filling it (as a rectangle drawn on a wall makes a window). Holes of `outer` inside the outline go to the new face.
-/// `inner` must wind the same way as `outer`. Returns the new inner face's index.
+/// own filling it (as a rectangle drawn on a wall makes a window), painted, on the layer and hidden as `outer` is. Holes of
+/// `outer` inside the outline go to the new face. `inner` must wind the same way as `outer`. Returns the new inner face's index.
 pub fn cut_hole(m: &mut Mesh, outer: usize, inner: &[u32]) -> Option<usize> {
     if inner.len() < 3 || outer >= m.faces.len() || inner.iter().any(|v| m.faces[outer].contains(v)) {
         return None;
@@ -322,8 +322,10 @@ pub fn cut_hole(m: &mut Mesh, outer: usize, inner: &[u32]) -> Option<usize> {
     let inner = &inner[..];
     m.faces.push(inner.to_vec());
     let new = m.faces.len() - 1;
-    let c = m.color_of(outer);
+    let (c, layer, hidden) = (m.color_of(outer), m.layer_of(outer), m.hide_flag(outer));
     m.set_color(new, c);
+    m.set_layer(new, layer);
+    m.set_hidden(new, hidden);
     rehome_holes(m, outer, new, 0.0);
     let mut holes = m.holes_of(outer).to_vec();
     holes.push(inner.iter().rev().copied().collect());
@@ -461,10 +463,13 @@ pub fn cut_hole_avoiding(m: &mut Mesh, outer: usize, inner: &[u32], avoid: &[Vec
                 m.faces[outer] = a;
                 m.faces.push(b);
                 m.faces.push(inner.to_vec());
-                // the ring and the new face inside it keep the face's colour
-                let c = m.color_of(outer);
-                m.set_color(m.faces.len() - 2, c);
-                m.set_color(m.faces.len() - 1, c);
+                // the ring and the new face inside it keep the face's colour, layer and Hide flag
+                let (c, layer, hidden) = (m.color_of(outer), m.layer_of(outer), m.hide_flag(outer));
+                for f in [m.faces.len() - 2, m.faces.len() - 1] {
+                    m.set_color(f, c);
+                    m.set_layer(f, layer);
+                    m.set_hidden(f, hidden);
+                }
                 m.seams.push([ring[p1], inner[q1]]);
                 m.seams.push([ring[p2], inner[q2]]);
                 return Some(m.faces.len() - 1);
@@ -563,10 +568,13 @@ mod tests {
             m.add_vertex(p);
         }
         m.add_face(vec![0, 1, 2, 3]);
+        m.set_layer(0, 2);
         for inner in [vec![4u32, 5, 6, 7], vec![7u32, 6, 5, 4]] {
             let mut t = m.clone();
             let f = cut_hole(&mut t, 0, &inner);
             assert!(f.is_some(), "{inner:?}");
+            // DAE-46: the face filling the hole is on the layer of the face it was cut from
+            assert_eq!(t.layer_of(f.unwrap()), 2);
             // one face with a hole (81 - 25) and the new face filling it (25), wound the same way; no seams
             let area = |r: &Vec<u32>| {
                 let p: Vec<[f64; 2]> = r.iter().map(|&v| [t.positions[v as usize][0], t.positions[v as usize][1]]).collect();

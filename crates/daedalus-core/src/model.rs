@@ -44,7 +44,7 @@ fn uncut_openings(m: &mut HalfEdgeMesh, s: &Scene, open: &[usize], ids: &[usize]
     Ok(())
 }
 
-/// The Solid Tools (see [`Model::solid_tool`]).
+/// The Solid Tools (see [`Model::solid_tool`] for two solids, [`Model::solid_tool_all`] for a selection of several).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SolidTool {
     OuterShell,
@@ -53,6 +53,24 @@ pub enum SolidTool {
     Subtract,
     Trim,
     Split,
+}
+
+impl SolidTool {
+    /// Whether the tool works on a selection of several solids at once, as SketchUp's do: Outer Shell, Union and Intersect
+    /// do; Subtract, Trim and Split take two, one after the other.
+    pub fn takes_many(self) -> bool {
+        matches!(self, SolidTool::OuterShell | SolidTool::Union | SolidTool::Intersect)
+    }
+
+    /// Why the tool's result is empty, for its error: for Intersect the solids share nothing (`all`: over more than two,
+    /// nothing all of them share); for the others nothing is left.
+    fn empty_result(self, all: bool) -> &'static str {
+        match (self, all) {
+            (SolidTool::Intersect, false) => "they do not overlap: there is nothing they share",
+            (SolidTool::Intersect, true) => "they do not all overlap: there is nothing all of them share",
+            _ => "nothing is left",
+        }
+    }
 }
 
 /// Definition `def`'s size along its own axes (its geometry and what is placed in it), and its lowest corner.
@@ -101,16 +119,30 @@ fn dynamic_xf(
     let m = &inst.xf.0;
     let col = |c: usize| [m[0][c], m[1][c], m[2][c]];
     let len = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    // its axes: turned to RotZ when that is set, else as they are
-    let axes: [[f64; 3]; 3] = if sets("rotz") {
-        let t = num("rotz").to_radians();
-        [[t.cos(), t.sin(), 0.0], [-t.sin(), t.cos(), 0.0], [0.0, 0.0, 1.0]]
+    // its axes as they are, turned about the blue axis until the red one points to RotZ when that is set: a flip (a mirrored
+    // copy) or a tilt stays as it was
+    let own: [[f64; 3]; 3] = std::array::from_fn(|c| {
+        let a = col(c);
+        let l = len(a).max(1e-12);
+        a.map(|x| x / l)
+    });
+    // which way it faces now: its red axis's heading, or when red points straight up or down, its green axis's a quarter
+    // turn back (forward for a flip). A turn about blue keeps which of the two it is, so a recompute turns it no further.
+    let flat = |a: [f64; 3]| a[0].hypot(a[1]);
+    let heading = if flat(own[0]) > 1e-6 {
+        Some(own[0][1].atan2(own[0][0]))
+    } else if flat(own[1]) > 1e-6 {
+        let quarter = if inst.xf.det() < 0.0 { -std::f64::consts::FRAC_PI_2 } else { std::f64::consts::FRAC_PI_2 };
+        Some(own[1][1].atan2(own[1][0]) - quarter)
     } else {
-        std::array::from_fn(|c| {
-            let a = col(c);
-            let l = len(a).max(1e-12);
-            a.map(|x| x / l)
-        })
+        None
+    };
+    let axes = match heading {
+        Some(now) if sets("rotz") => {
+            let (s, c) = (num("rotz").to_radians() - now).sin_cos();
+            own.map(|a| [a[0] * c - a[1] * s, a[0] * s + a[1] * c, a[2]])
+        }
+        _ => own,
     };
     // its scale along each axis: from LenX/LenY/LenZ when set (a size of nothing stays at 1), else as it is
     let scale: [f64; 3] = std::array::from_fn(|c| {
@@ -253,8 +285,10 @@ pub struct Model {
     scene: Scene,
     /// The instances opened, from the top (see `Scene::ctx`).
     open: Vec<usize>,
-    undo: Vec<(Snapshot, u64)>,
-    redo: Vec<(Snapshot, u64)>,
+    /// The steps to undo and to redo: the model at the step's far end (before it to undo, after it to redo), that end's
+    /// state, and whether the step only switched layers on or off.
+    undo: Vec<(Snapshot, u64, bool)>,
+    redo: Vec<(Snapshot, u64, bool)>,
     /// The latest snapshot taken: the next one shares what has not changed since with it (see [`Snapshot`]).
     base: Option<Snapshot>,
     /// Which state the mesh is in: a new number for every edit, carried along by undo and redo, so "unchanged since saving"
@@ -267,6 +301,9 @@ pub struct Model {
     scene_revision: u64,
     /// The layer new geometry, groups and components are put on (see [`Model::current_layer`]).
     current_layer: u16,
+    /// The layer whose colour the last step changed, and the state it left: a colour picked again before anything else
+    /// is done joins that step (see [`Model::set_layer_color`]).
+    color_run: Option<(usize, u64)>,
 }
 
 /// Stamps for [`Model::revision`]: one count for all models, so no stamp is ever given out twice.
@@ -294,6 +331,36 @@ struct Snapshot {
     open: Vec<usize>,
     /// How many instances the open context held.
     open_instances: usize,
+}
+
+/// Drops from `steps` (the undo or the redo list, its last next to the model as it is, which has `layers` and is open at
+/// `open`) each step that only switched layers and now leaves them as the step nearer the model has them (as after
+/// `show_page` gave the history its layers): undoing or redoing it would change nothing.
+fn drop_empty_switches(steps: &mut Vec<(Snapshot, u64, bool)>, layers: &[Layer], open: &[usize]) {
+    let mut keep = vec![true; steps.len()];
+    let mut nearer = (layers, open);
+    for k in (0..steps.len()).rev() {
+        let (snap, _, switch) = &steps[k];
+        if *switch && snap.layers[..] == *nearer.0 && snap.open == nearer.1 {
+            keep[k] = false;
+        } else {
+            nearer = (&snap.layers, &snap.open);
+        }
+    }
+    let mut keep = keep.into_iter();
+    steps.retain(|_| keep.next().unwrap_or(true));
+}
+
+/// Layer `i` of `from` among `to`, the layers one step of the history away: at the same place when both have as many (a
+/// step that renames, switches or colours a layer leaves every layer in its place), else the one of the same name (a step
+/// that adds or deletes a layer leaves the names; no two layers share one).
+fn layer_across(from: &[Layer], to: &[Layer], i: usize) -> Option<usize> {
+    if from.len() == to.len() {
+        (i < to.len()).then_some(i)
+    } else {
+        let name = &from.get(i)?.name;
+        to.iter().position(|l| l.name == *name)
+    }
 }
 
 /// `now` as an `Arc`: the one `old` holds when it is equal (nothing to copy), else a copy.
@@ -381,18 +448,19 @@ impl Model {
         self.document().parts(&self.open)
     }
 
-    /// The identities of the faces of instance `i` of the open context, in the order [`Model::parts`] has them (see
-    /// [`Scene::part_face_ids`]): a face can be found again after an edit by its identity.
-    pub fn part_face_ids(&self, i: usize) -> Vec<crate::FaceId> {
-        let doc = self.document();
-        let (inside, _) = doc.part_pieces(&self.open);
-        inside.iter().find(|(k, _)| *k == i).map(|(_, pieces)| Scene::part_face_ids(pieces)).unwrap_or_default()
+    /// [`Model::parts`] piece by piece ([`Scene::part_pieces`] of the [`Model::document`]), handed to `f`, without copying
+    /// the scene.
+    pub fn with_part_pieces<R>(&mut self, f: impl for<'s> FnOnce(Vec<(usize, Vec<Piece<'s>>)>, Vec<Piece<'s>>) -> R) -> R {
+        self.with_live_scene(|s, open| {
+            let (inside, outside) = s.part_pieces(open);
+            f(inside, outside)
+        })
     }
 
-    /// [`Model::parts`] piece by piece ([`Scene::part_pieces`] of the [`Model::document`]), handed to `f`, without copying
-    /// the scene: while `f` runs, the open context's geometry stands in its definition as a save would write it.
-    pub fn with_part_pieces<R>(&mut self, f: impl for<'s> FnOnce(Vec<(usize, Vec<Piece<'s>>)>, Vec<Piece<'s>>) -> R) -> R {
-        // at the top level no part is made of the loose geometry being edited
+    /// Runs `f` on the scene and the open path without copying the scene: while `f` runs, the open context's geometry stands
+    /// in its definition as a save would write it (copies of an open component elsewhere show what is being edited).
+    fn with_live_scene<R>(&mut self, f: impl FnOnce(&Scene, &[usize]) -> R) -> R {
+        // at the top level nothing `f` reads is made of the loose geometry being edited
         let live = if self.open.is_empty() {
             None
         } else {
@@ -400,8 +468,7 @@ impl Model {
             let local = self.mesh.to_mesh().transformed(&back);
             self.scene.ctx_mut(&self.open).map(|c| std::mem::replace(&mut c.mesh, local))
         };
-        let (inside, outside) = self.scene.part_pieces(&self.open);
-        let r = f(inside, outside);
+        let r = f(&self.scene, &self.open);
         if let (Some(stale), Some(c)) = (live, self.scene.ctx_mut(&self.open)) {
             c.mesh = stale;
         }
@@ -499,8 +566,9 @@ impl Model {
 
     /// Puts the model back as `s` has it; only what differs is copied.
     fn restore(&mut self, s: &Snapshot) {
-        // the current layer is not part of the history: it stays the layer it is (by its name), wherever undo puts it
-        let current = self.scene.layers.get(self.current_layer as usize).map(|l| l.name.clone());
+        // the current layer is not part of the history: it stays the layer it is, wherever undo puts it (a snapshot restored
+        // is one step away)
+        let layers = self.scene.layers.clone();
         put(&mut self.mesh, &s.mesh);
         let sc = &mut self.scene;
         put(&mut sc.root.mesh, &s.root_mesh);
@@ -516,10 +584,20 @@ impl Model {
         put(&mut sc.textures, &s.textures);
         put(&mut sc.layers, &s.layers);
         put(&mut sc.pages, &s.pages);
-        self.current_layer = current.and_then(|n| sc.layers.iter().position(|l| l.name == n)).map_or(0, |i| i as u16);
+        self.current_layer = layer_across(&layers, &sc.layers, self.current_layer as usize).map_or(0, |i| i as u16);
         self.open = s.open.clone();
+        // a step's layers may have been switched since by going to a scene (see `show_page`): every mesh is told again
+        sc.sync_layers();
+        self.mesh.layers_off = sc.layers_off();
+        self.leave_off();
         self.revision = fresh_revision();
         self.scene_revision = self.revision;
+    }
+
+    /// Closes the open groups and components while one of them is on a layer that is off: what is inside it is not shown,
+    /// so it is not edited either (see [`Model::open`]).
+    fn leave_off(&mut self) {
+        while self.scene.path_off(&self.open) && self.close() {}
     }
 
     fn edit<R>(&mut self, f: impl FnOnce(&mut HalfEdgeMesh) -> Result<R, TopologyError>) -> Result<R, TopologyError> {
@@ -551,7 +629,8 @@ impl Model {
         match done {
             Ok(r) => {
                 self.settle_layers(&before);
-                self.undo.push((before, self.state));
+                self.leave_off();
+                self.undo.push((before, self.state, false));
                 self.redo.clear();
                 self.next_state += 1;
                 self.state = self.next_state;
@@ -560,7 +639,7 @@ impl Model {
             Err(e) => {
                 self.restore(&before);
                 // nothing was kept of the failed step: the latest snapshot is the one on top again
-                self.base = self.undo.last().map(|(s, _)| s.clone());
+                self.base = self.undo.last().map(|(s, ..)| s.clone());
                 if !scene {
                     // `f` never saw the scene, and what was put back is a copy of it
                     self.scene_revision = scene_before;
@@ -761,7 +840,9 @@ impl Model {
     }
 
     /// The closed solids that instances `members` of the open context make, in the world frame; every member that is no
-    /// solid is named in the error (none is dropped silently).
+    /// solid is named in the error (none is dropped silently). A face hidden inside a member, or on a layer that is off, is
+    /// still part of its solid, as in SketchUp, and keeps its Hide flag and layer through the Solid Tools
+    /// ([`Scene::flatten_instance_whole`]).
     fn solid_meshes(&self, members: &[usize]) -> Result<Vec<Mesh>, String> {
         let w = self.scene.world(&self.open);
         let mut meshes = Vec::new();
@@ -773,7 +854,7 @@ impl Model {
                 return Err(format!("{name} is hidden (unhide it first)"));
             }
             let mut m = Mesh::new();
-            self.scene.flatten_instance(&inst, &w, &mut m);
+            self.scene.flatten_instance_whole(&inst, &w, &mut m);
             let closed = HalfEdgeMesh::from_mesh(&m).map(|h| h.is_closed()).unwrap_or(false);
             if !closed || m.faces.is_empty() {
                 bad.push(name);
@@ -791,8 +872,9 @@ impl Model {
     /// Solid Tools on instances `first` and `second` of the open context (both must be closed solids), as SketchUp's: Union
     /// and Outer Shell join them; Intersect keeps what they share; Subtract takes `first` away from `second` (and `first`
     /// goes); Trim does the same but keeps `first`; Split leaves the three parts (each alone, and the shared part). The
-    /// results are new groups, all as one undo step. Returns their instance numbers. (Outer Shell over more than two:
-    /// [`Model::outer_shell`].)
+    /// results are new groups, all as one undo step, each on the layer of the solid it is made from, as in SketchUp: `first`'s,
+    /// but `second`'s for what is left of it after Subtract and Trim and for its own part after Split. Returns their
+    /// instance numbers. (Outer Shell, Union and Intersect over more than two: [`Model::solid_tool_all`].)
     pub fn solid_tool(&mut self, first: usize, second: usize, tool: SolidTool) -> Result<Vec<usize>, String> {
         use crate::csg::{boolean, Op};
         if first == second {
@@ -800,45 +882,63 @@ impl Model {
         }
         let mut both = self.solid_meshes(&[first, second])?.into_iter();
         let (a, b) = (both.next().ok_or("nothing to join")?, both.next().ok_or("nothing to join")?);
-        let results: Vec<Mesh> = match tool {
-            SolidTool::Union | SolidTool::OuterShell => vec![boolean(&a, &b, Op::Union)],
-            SolidTool::Intersect => vec![boolean(&a, &b, Op::Intersect)],
-            SolidTool::Subtract | SolidTool::Trim => vec![boolean(&b, &a, Op::Subtract)],
-            SolidTool::Split => vec![boolean(&a, &b, Op::Subtract), boolean(&b, &a, Op::Subtract), boolean(&a, &b, Op::Intersect)],
+        let layer = |i: usize| self.instances().get(i).map_or(0, |inst| inst.layer);
+        let (la, lb) = (layer(first), layer(second));
+        let results: Vec<(Mesh, u16)> = match tool {
+            SolidTool::Union | SolidTool::OuterShell => vec![(boolean(&a, &b, Op::Union), la)],
+            SolidTool::Intersect => vec![(boolean(&a, &b, Op::Intersect), la)],
+            SolidTool::Subtract | SolidTool::Trim => vec![(boolean(&b, &a, Op::Subtract), lb)],
+            SolidTool::Split => {
+                vec![(boolean(&a, &b, Op::Subtract), la), (boolean(&b, &a, Op::Subtract), lb), (boolean(&a, &b, Op::Intersect), la)]
+            }
         };
-        let results: Vec<Mesh> = results.into_iter().filter(|m| !m.faces.is_empty()).collect();
+        let results: Vec<(Mesh, u16)> = results.into_iter().filter(|(m, _)| !m.faces.is_empty()).collect();
         if results.is_empty() {
-            return Err(match tool {
-                SolidTool::Intersect => "they do not overlap: there is nothing they share".into(),
-                _ => "nothing is left".into(),
-            });
+            return Err(tool.empty_result(false).into());
         }
         let mut gone = if tool == SolidTool::Trim { vec![second] } else { vec![first, second] };
         self.replace_with_solids(&mut gone, &results)
     }
 
-    /// Outer Shell over `members`, two or more instances of the open context (all must be closed solids): the union of
-    /// them all, as one new group and one undo step; the members go. Members that touch or overlap fuse; ones that do not
-    /// stay separate pieces of the same group, as in SketchUp. Returns the new instance's number.
-    pub fn outer_shell(&mut self, members: &[usize]) -> Result<usize, String> {
+    /// Outer Shell, Union or Intersect over `members`, two or more instances of the open context (all must be closed
+    /// solids), as SketchUp does with a selection of several: Outer Shell and Union join them all (members that touch or
+    /// overlap fuse; ones that do not stay separate pieces of the same group), Intersect keeps what all of them share. The
+    /// tool goes through them in the order given; the result is one new group, on the first member's layer, and one undo step, and the members go.
+    /// Subtract, Trim and Split take two solids ([`Model::solid_tool`]). Returns the new instance's number.
+    pub fn solid_tool_all(&mut self, members: &[usize], tool: SolidTool) -> Result<usize, String> {
         use crate::csg::{boolean, Op};
-        let mut gone = members.to_vec();
-        gone.sort_unstable();
-        gone.dedup();
-        if gone.len() < 2 {
+        if !tool.takes_many() {
+            return Err("pick two solids: it works on two at a time, one after the other".into());
+        }
+        let op = if tool == SolidTool::Intersect { Op::Intersect } else { Op::Union };
+        let mut order: Vec<usize> = Vec::new();
+        for &i in members {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+        if order.len() < 2 {
             return Err("pick two solids at least".into());
         }
-        let mut meshes = self.solid_meshes(&gone)?.into_iter();
+        let mut meshes = self.solid_meshes(&order)?.into_iter();
         let first = meshes.next().ok_or("nothing to join")?;
-        let shell = meshes.fold(first, |acc, m| boolean(&acc, &m, Op::Union));
-        let made = self.replace_with_solids(&mut gone, &[shell])?;
+        let result = meshes.try_fold(first, |acc, m| {
+            let r = boolean(&acc, &m, op);
+            if r.faces.is_empty() {
+                Err(tool.empty_result(order.len() > 2))
+            } else {
+                Ok(r)
+            }
+        })?;
+        let layer = order.first().and_then(|&i| self.instances().get(i)).map_or(0, |inst| inst.layer);
+        let made = self.replace_with_solids(&mut order, &[(result, layer)])?;
         made.first().copied().ok_or_else(|| "nothing is left".to_string())
     }
 
-    /// Instances `gone` of the open context become one new group for each of `results` (world frame), as one undo step.
-    /// Returns the new instances' numbers.
-    fn replace_with_solids(&mut self, gone: &mut [usize], results: &[Mesh]) -> Result<Vec<usize>, String> {
-        for r in results {
+    /// Instances `gone` of the open context become one new group for each of `results` (world frame), on the layer given
+    /// with it, as one undo step. Returns the new instances' numbers.
+    fn replace_with_solids(&mut self, gone: &mut [usize], results: &[(Mesh, u16)]) -> Result<Vec<usize>, String> {
+        for (r, _) in results {
             HalfEdgeMesh::from_mesh(r).map_err(|e| format!("the result is not a clean surface ({e}); nothing was changed"))?;
         }
         gone.sort_unstable_by(|x, y| y.cmp(x));
@@ -850,7 +950,7 @@ impl Model {
                 ctx.instances.remove(i);
             }
             let mut made = Vec::new();
-            for r in results {
+            for (r, layer) in results {
                 let (lo, _) = r.bounds().ok_or_else(nothing)?;
                 let xf = Xform::translation(back.apply(lo));
                 let to_def = w.after(&xf).inverse().ok_or(TopologyError::DegenerateNormal)?;
@@ -866,7 +966,7 @@ impl Model {
                 });
                 let def = s.defs.len() - 1;
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
-                ctx.instances.push(Instance { def, xf, hidden: false, layer: 0 });
+                ctx.instances.push(Instance { def, xf, hidden: false, layer: *layer });
                 made.push(ctx.instances.len() - 1);
             }
             s.purge();
@@ -1127,13 +1227,15 @@ impl Model {
         })
     }
 
-    /// The middle of the box round `faces` and `instances` of the open context, in the model (where Flip Along puts its plane).
-    pub fn selection_centre(&self, faces: &[usize], instances: &[usize]) -> Option<[f64; 3]> {
+    /// The middle of the box round `faces`, `edges` (vertex pairs) and `instances` of the open context, in the model (where
+    /// Flip Along puts its plane).
+    pub fn selection_centre(&self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Option<[f64; 3]> {
         let mut pts: Vec<[f64; 3]> = faces
             .iter()
             .filter(|&&f| f < self.mesh.face_count())
             .flat_map(|&f| self.mesh.face_vertices(f))
-            .map(|v| self.mesh.positions[v as usize])
+            .chain(edges.iter().flatten().copied())
+            .filter_map(|v| self.mesh.positions.get(v as usize).copied())
             .collect();
         let w = self.scene.world(&self.open);
         for &i in instances {
@@ -1148,31 +1250,52 @@ impl Model {
         Some(std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0))
     }
 
-    /// Mirror: the faces of the open context (`faces`) and its groups and components (`instances`) flipped across the plane
-    /// through `point` with the given `normal`, as one undo step. The faces' winding is reversed with the flip, so a mirrored
-    /// solid is still a closed solid facing outward. A group or component is flipped by its transform (it stays one piece, and
-    /// a component's copies elsewhere do not change). With `copy` the originals stay and the flipped ones are added (a group's
-    /// copy gets its own definition; a component's shares it), as Move's Ctrl copy does; what of the copy touches the originals is welded to them
-    /// when that stays a valid surface. Returns the number of things flipped.
+    /// Mirror: the faces of the open context (`faces`), the loose lines among `edges` (vertex pairs; a face's edge goes with
+    /// its face, and alone is not flipped) and its groups and components (`instances`) flipped across the plane through
+    /// `point` with the given `normal`, as one undo step. The faces' winding is reversed with the flip, so a mirrored solid is
+    /// still a closed solid facing outward. A group or component is flipped by its transform (it stays one piece, and a
+    /// component's copies elsewhere do not change). With `copy` the originals stay and the flipped ones are added (a group's
+    /// copy gets its own definition; a component's shares it), as Move's Ctrl copy does; what of the copy touches the
+    /// originals is welded to them when that stays a valid surface. Returns the number of things flipped; with nothing that
+    /// can be flipped, or an edge that is not there, nothing changes.
     pub fn mirror(
         &mut self,
         faces: &[usize],
+        edges: &[[u32; 2]],
         instances: &[usize],
         point: [f64; 3],
         normal: [f64; 3],
         copy: bool,
     ) -> Result<usize, TopologyError> {
         let t = Xform::reflection(point, normal).ok_or(TopologyError::DegenerateNormal)?;
-        if faces.is_empty() && instances.is_empty() {
+        // only instances: the geometry being edited is not needed
+        let mesh = if faces.is_empty() && edges.is_empty() { Mesh::new() } else { self.mesh.to_mesh() };
+        let there: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
+        if let Some(&[a, b]) = edges.iter().find(|&&[a, b]| !there.contains(&(a.min(b), a.max(b)))) {
+            return Err(TopologyError::NonManifoldEdge { from: a, to: b });
+        }
+        let picked: std::collections::HashSet<(u32, u32)> = edges.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
+        let taken = |&[a, b]: &[u32; 2]| picked.contains(&(a.min(b), a.max(b)));
+        let lines: Vec<[u32; 2]> = mesh.lines.iter().copied().filter(taken).collect();
+        if faces.is_empty() && lines.is_empty() && instances.is_empty() {
             return Err(nothing());
         }
         self.edit_scene(|m, s, open| {
-            if !faces.is_empty() {
-                let mesh = m.to_mesh();
+            if !faces.is_empty() || !lines.is_empty() {
                 if let Some(&bad) = faces.iter().find(|&&f| f >= mesh.faces.len()) {
                     return Err(TopologyError::FaceOutOfRange(bad));
                 }
-                let (rest, part) = mesh.extract(faces);
+                // the lines taken go with the faces, keeping their Hide flag and layer
+                let mut kept = mesh.clone();
+                kept.lines.retain(|l| !taken(l));
+                let (rest, mut part) = kept.extract(faces);
+                let on_line: std::collections::HashSet<(u32, u32)> = lines.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
+                let is_line = |&[a, b]: &[u32; 2]| on_line.contains(&(a.min(b), a.max(b)));
+                let mut loose = Mesh { positions: mesh.positions.clone(), lines: lines.clone(), ..Mesh::default() };
+                loose.hidden_edges = mesh.hidden_edges.iter().copied().filter(is_line).collect();
+                loose.edge_layers = mesh.edge_layers.iter().copied().filter(|(e, _)| is_line(e)).collect();
+                loose.compact();
+                part.append(&loose);
                 let flipped = part.transformed(&t);
                 let base = if copy { mesh.clone() } else { rest };
                 let mut joined = base.clone();
@@ -1210,7 +1333,7 @@ impl Model {
                 let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
                 ctx.instances.push(Instance { def, xf: local.after(&inst.xf), hidden: inst.hidden, layer: inst.layer });
             }
-            Ok(faces.len() + instances.len())
+            Ok(faces.len() + lines.len() + instances.len())
         })
     }
 
@@ -1397,8 +1520,9 @@ impl Model {
     }
 
     /// Hide on a selection of the open context: `faces`, `edges` (vertex pairs) and `instances` (groups and components) are
-    /// hidden, as one undo step. Hidden things are not drawn, picked, snapped to, exported or counted by the solid tools; they
-    /// are saved. Returns how many things were hidden.
+    /// hidden, as one undo step. Hidden things are not drawn, picked, snapped to or exported; they are saved, and the Solid
+    /// Tools still count a hidden face or edge as part of the solid it is in, as SketchUp's do (the Stress Test works on what
+    /// is shown). Returns how many things were hidden.
     pub fn hide(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Result<usize, TopologyError> {
         self.set_hidden(faces, edges, instances, true)
     }
@@ -1427,6 +1551,12 @@ impl Model {
     /// Whether layer `i` is switched off.
     pub fn layer_off(&self, i: u16) -> bool {
         self.scene.layer_off(i)
+    }
+
+    /// The layer the geometry being edited shows with View > Colour by Layer where it is on Layer0: that of the nearest
+    /// open group or component on another (see `Scene::layer_around`).
+    pub fn open_layer(&self) -> u16 {
+        self.scene.layer_around(&self.open)
     }
 
     /// The layer what is drawn next goes on: new faces and lines, and groups and components made (Layer0 until another is
@@ -1466,7 +1596,8 @@ impl Model {
             return Err("too many layers".into());
         }
         self.edit_scene(|_, s, _| {
-            s.layers.push(Layer { name, visible: true });
+            let color = s.new_layer_color();
+            s.layers.push(Layer { name, visible: true, color });
             Ok(s.layers.len() - 1)
         })
         .map_err(|e| e.to_string())
@@ -1512,7 +1643,7 @@ impl Model {
     }
 
     /// Switches layer `i` on or off, as one undo step: what is on a layer that is off is hidden the way Hide hides it (not
-    /// drawn, picked, snapped to, exported or counted by the solid tools; saved).
+    /// drawn, picked, snapped to or exported; saved; still part of a solid for the Solid Tools).
     pub fn set_layer_visible(&mut self, i: usize, visible: bool) -> Result<(), String> {
         if i >= self.scene.layers.len() {
             return Err("there is no such layer".into());
@@ -1521,7 +1652,37 @@ impl Model {
             s.layers[i].visible = visible;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        // a step `show_page` may leave with nothing to do
+        if let Some(step) = self.undo.last_mut() {
+            step.2 = true;
+        }
+        Ok(())
+    }
+
+    /// Gives layer `i` the colour View > Colour by Layer draws what is on it in, as one undo step; colours picked for the
+    /// same layer one after another with nothing done between (dragging in a colour picker) are one step together.
+    pub fn set_layer_color(&mut self, i: usize, color: [u8; 3]) -> Result<(), String> {
+        let layer = self.scene.layers.get_mut(i).ok_or("there is no such layer")?;
+        if layer.color == color {
+            return Ok(());
+        }
+        // the step on top is still that run's (an undo since would have left a step to redo)
+        if self.color_run == Some((i, self.state)) && self.redo.is_empty() {
+            layer.color = color;
+            self.next_state += 1;
+            self.state = self.next_state;
+            self.revision = fresh_revision();
+            self.scene_revision = self.revision;
+        } else {
+            self.edit_scene(|_, s, _| {
+                s.layers[i].color = color;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        self.color_run = Some((i, self.state));
+        Ok(())
     }
 
     /// Puts a selection of the open context on `layer`, as one undo step: `faces` (with their edges that no unselected face
@@ -1636,25 +1797,55 @@ impl Model {
         .map_err(|e| e.to_string())
     }
 
-    /// Goes to scene `i`: the layers it saved are switched on and off (one undo step; nothing is recorded when they already
-    /// are so), and the scene is returned for its caller to set the camera and style.
+    /// Goes to scene `i`, as SketchUp does: the layers it saved are switched on and off, and the scene is returned for its
+    /// caller to set the camera and style. Not an undo step, as the camera's moves are not: undo and redo keep the layers
+    /// as the scene left them, so going to a scene and undoing an edit does not bring the scene before back, and a step
+    /// that only switched layers, which would now change nothing, is dropped. A change to the layers is a change to save.
     pub fn show_page(&mut self, i: usize) -> Option<Page> {
         let page = self.scene.pages.get(i)?.clone();
         let want: Vec<bool> = (0..self.scene.layers.len()).map(|l| !page.layers_off.contains(&(l as u16))).collect();
         if self.scene.layers.iter().map(|l| l.visible).eq(want.iter().copied()) {
             return Some(page);
         }
-        let _ = self.edit_scene(|_, s, _| {
-            for (l, v) in s.layers.iter_mut().zip(&want) {
-                l.visible = *v;
+        for (l, v) in self.scene.layers.iter_mut().zip(&want) {
+            l.visible = *v;
+        }
+        // every step of the history is given the layers as they are now, carried from the model a step at a time (see
+        // `layer_across`); a layer a step has that is gone by the next keeps what it had, and a step changed so is a state
+        // of its own
+        let live = Arc::new(self.scene.layers.clone());
+        for steps in [&mut self.undo, &mut self.redo] {
+            let mut nearer = live.clone();
+            let mut known: Vec<Option<bool>> = live.iter().map(|l| Some(l.visible)).collect();
+            for (snap, state, _) in steps.iter_mut().rev() {
+                let shown: Vec<Option<bool>> =
+                    (0..snap.layers.len()).map(|j| layer_across(&snap.layers, &nearer, j).and_then(|n| known[n])).collect();
+                if snap.layers.iter().zip(&shown).any(|(l, v)| v.is_some_and(|v| v != l.visible)) {
+                    for (l, v) in Arc::make_mut(&mut snap.layers).iter_mut().zip(&shown) {
+                        l.visible = v.unwrap_or(l.visible);
+                    }
+                    self.next_state += 1;
+                    *state = self.next_state;
+                }
+                nearer = snap.layers.clone();
+                known = shown;
             }
-            Ok(())
-        });
+        }
+        self.scene.sync_layers();
+        self.mesh.layers_off = self.scene.layers_off();
+        self.leave_off();
+        self.next_state += 1;
+        self.state = self.next_state;
+        self.revision = fresh_revision();
+        self.scene_revision = self.revision;
+        drop_empty_switches(&mut self.undo, &self.scene.layers, &self.open);
+        drop_empty_switches(&mut self.redo, &self.scene.layers, &self.open);
         Some(page)
     }
 
     /// Edit > Unhide > All: everything hidden in the open context (its faces, edges, groups and components) is shown again, as
-    /// one undo step. What is hidden inside its groups stays hidden (open the group). Returns whether anything was hidden;
+    /// one undo step. As SketchUp's, it works in the context being edited: what is hidden inside a closed group stays hidden
+    /// (View > Hidden Geometry shows it faded; open the group and Unhide All there). Returns whether anything was hidden;
     /// nothing is recorded when nothing was.
     pub fn unhide_all(&mut self) -> bool {
         if !self.has_hidden() {
@@ -1677,21 +1868,12 @@ impl Model {
             || self.scene.ctx(&self.open).is_some_and(|c| c.instances.iter().any(|i| i.hidden))
     }
 
-    /// The hidden groups and components of the open context, placed in the model as one mesh (View > Hidden Geometry draws
-    /// them faded).
-    pub fn hidden_parts(&self) -> Mesh {
-        let w = self.scene.world(&self.open);
-        let mut out = Mesh::new();
-        for i in self.hidden_instances() {
-            let shown = Instance { hidden: false, ..self.instances()[i] };
-            self.scene.flatten_instance(&shown, &w, &mut out);
-        }
-        out
-    }
-
-    /// The hidden groups and components of the open context (their numbers), for showing them with View > Hidden Geometry.
-    pub fn hidden_instances(&self) -> Vec<usize> {
-        self.scene.ctx(&self.open).map(|c| (0..c.instances.len()).filter(|&i| c.instances[i].hidden).collect()).unwrap_or_default()
+    /// What is hidden outside the geometry being edited, placed in the model with nothing hidden in it, for View > Hidden
+    /// Geometry to draw faded: what is hidden inside each shown group or component of the open context (closed ones too), by
+    /// its number, and the rest (the hidden groups and components whole, and the levels around the open one), as
+    /// [`Scene::hidden_geometry`] has them.
+    pub fn hidden_parts(&mut self) -> (Vec<(usize, Mesh)>, Mesh) {
+        self.with_live_scene(|s, open| s.hidden_geometry(open))
     }
 
     /// Replaces the open context's geometry (Repair Solid), as one undo step.
@@ -1735,9 +1917,13 @@ impl Model {
     }
 
     /// Edit Group / Edit Component: opens instance `i` of the open context, so the tools work on its inside. Not an undo
-    /// step (an edit made inside it is).
+    /// step (an edit made inside it is). One on a layer that is off is not opened: nothing in it is shown, so nothing in it
+    /// may be picked, and switching its layer off while it is open closes it.
     pub fn open(&mut self, i: usize) -> Result<(), TopologyError> {
         let inst = *self.instances().get(i).ok_or_else(nothing)?;
+        if self.scene.layer_off(inst.layer) {
+            return Err(TopologyError::LayerOff);
+        }
         let w = self.scene.world(&self.open);
         let back = w.inverse().ok_or(TopologyError::DegenerateNormal)?;
         let inside = self.scene.defs[inst.def].ctx.mesh.transformed(&w.after(&inst.xf));
@@ -1885,7 +2071,8 @@ impl Model {
     }
 
     /// Offset outward: a ring face round face `face`, its outline `outline` (the face's outline moved outward, same way
-    /// round) and its hole the face's own outline, so the two share those edges. One undo step; returns the ring's index.
+    /// round) and its hole the face's own outline, so the two share those edges; painted and on the layer as the face is.
+    /// One undo step; returns the ring's index.
     /// Fails when the face's edges already border other faces (the ring would make them shared three ways).
     pub fn offset_outward(&mut self, face: usize, outline: &[[f64; 3]]) -> Result<usize, TopologyError> {
         if face >= self.mesh.face_count() {
@@ -1893,13 +2080,16 @@ impl Model {
         }
         self.edit(|m| {
             let mut mesh = m.to_mesh();
+            let old: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
             let inner: Vec<u32> = mesh.faces[face].iter().rev().copied().collect();
             let ring: Vec<u32> = outline.iter().map(|&p| mesh.add_vertex(p)).collect();
             mesh.faces.push(ring);
             let f = mesh.faces.len() - 1;
             mesh.set_holes(f, vec![inner]);
-            let c = mesh.color_of(face);
+            let (c, layer) = (mesh.color_of(face), mesh.layer_of(face));
             mesh.set_color(f, c);
+            mesh.set_layer(f, layer);
+            mesh.layer_new_edges(f, &old);
             *m = HalfEdgeMesh::from_mesh(&mesh)?;
             Ok(f)
         })
@@ -1951,7 +2141,8 @@ impl Model {
     /// Follow Me: sweeps face `profile` along `path` (points in order; `closed` when it runs round back to its start). The
     /// profile is taken to stand at the path's first point; at every bend the cross-section is mitred (projected onto the
     /// plane halfway between the two directions). An open path gets end caps (the profile's place and the far end); a
-    /// closed one makes a ring with no caps. One undo step; returns the end cap's face (or the last face made).
+    /// closed one makes a ring with no caps. What it makes is on the profile's layer, and the caps keep its paint. One undo
+    /// step; returns the end cap's face (or the last face made).
     pub fn follow_me(&mut self, profile: usize, path: &[[f64; 3]], closed: bool) -> Result<usize, TopologyError> {
         self.edit(|m| {
             let mut mesh = m.to_mesh();
@@ -1978,7 +2169,9 @@ impl Model {
             if dirs.iter().any(|d| dot(*d, *d) < 0.5) {
                 return Err(TopologyError::DegenerateFace(profile));
             }
-            let color = mesh.color_of(profile);
+            let (color, layer) = (mesh.color_of(profile), mesh.layer_of(profile));
+            let made = mesh.faces.len() - 1;
+            let old: std::collections::HashSet<(u32, u32)> = mesh.all_edges().into_iter().collect();
             let (outline, holes) = mesh.remove_face_loops(profile);
             // the profile wound counter-clockwise about the way the path sets off (its holes the other way)
             let pts: Vec<[f64; 3]> = outline.iter().map(|&v| mesh.positions[v as usize]).collect();
@@ -2064,6 +2257,10 @@ impl Model {
                     mesh.set_holes(f, cap);
                 }
             }
+            for f in made..mesh.faces.len() {
+                mesh.set_layer(f, layer);
+            }
+            mesh.layer_new_edges(made, &old);
             *m = HalfEdgeMesh::from_mesh(&mesh)?;
             Ok(m.face_count() - 1)
         })
@@ -2151,10 +2348,10 @@ impl Model {
 
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
-            Some((prev, state)) => {
+            Some((prev, state, switch)) => {
                 let now = self.snapshot();
                 self.restore(&prev);
-                self.redo.push((now, self.state));
+                self.redo.push((now, self.state, switch));
                 self.state = state;
                 true
             }
@@ -2164,10 +2361,10 @@ impl Model {
 
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
-            Some((next, state)) => {
+            Some((next, state, switch)) => {
                 let now = self.snapshot();
                 self.restore(&next);
-                self.undo.push((now, self.state));
+                self.undo.push((now, self.state, switch));
                 self.state = state;
                 true
             }
@@ -2552,17 +2749,80 @@ mod tests {
         (m, ids)
     }
 
-    fn group_volume(m: &Model, i: usize) -> f64 {
+    fn group_solid(m: &Model, i: usize) -> HalfEdgeMesh {
         let mut mesh = Mesh::new();
         m.scene.flatten_instance(&m.instances()[i], &Xform::IDENTITY, &mut mesh);
-        HalfEdgeMesh::from_mesh(&mesh).unwrap().signed_volume()
+        HalfEdgeMesh::from_mesh(&mesh).unwrap()
+    }
+
+    fn group_volume(m: &Model, i: usize) -> f64 {
+        group_solid(m, i).signed_volume()
+    }
+
+    #[test]
+    fn union_and_intersect_over_three_overlapping_boxes() {
+        // A: a 2 m cube at the origin; B: the same, 1 m along x and y; C: 2 x 2 x 1 at (1.5, 0.5). By hand, A and B share
+        // 1 x 1 x 2 = 2 m³, A and C 0.5 x 1.5 x 1 = 0.75, B and C 1.5 x 1.5 x 1 = 2.25, all three 0.5 x 1 x 1 = 0.5; so the
+        // union is 8 + 8 + 4 - 2 - 0.75 - 2.25 + 0.5 = 15.5 m³ and the intersection 0.5
+        let boxes = [([0.0; 3], [2.0; 3]), ([1.0, 1.0, 0.0], [2.0; 3]), ([1.5, 0.5, 0.0], [2.0, 2.0, 1.0])];
+        for (tool, want) in [(SolidTool::Union, 15.5), (SolidTool::Intersect, 0.5)] {
+            let (mut m, ids) = box_groups(&boxes);
+            let made = m.solid_tool_all(&ids, tool).unwrap();
+            assert_eq!(m.instances().len(), 1, "{tool:?}: the three went");
+            let v = group_volume(&m, made);
+            assert!((v - want).abs() < 1e-9, "{tool:?}: {v}");
+            assert_eq!(group_solid(&m, made).euler_characteristic(), 2, "{tool:?}: one piece, no hole through it");
+            assert!(m.undo());
+            assert_eq!(m.instances().len(), 3, "{tool:?}: one undo step");
+        }
+    }
+
+    #[test]
+    fn intersect_over_several_needs_a_part_all_of_them_share() {
+        // A and B overlap, B and C overlap, A and C are 0.5 m apart: nothing is in all three
+        let (mut m, ids) = box_groups(&[([0.0; 3], [2.0; 3]), ([1.0, 0.0, 0.0], [2.0; 3]), ([2.5, 0.0, 0.0], [2.0; 3])]);
+        let state = m.state();
+        let err = m.solid_tool_all(&ids, SolidTool::Intersect).unwrap_err();
+        assert!(err.contains("all of them share"), "{err}");
+        assert_eq!((m.instances().len(), m.state()), (3, state), "nothing changed");
+        // two of them that overlap are fine
+        let made = m.solid_tool_all(&ids[..2], SolidTool::Intersect).unwrap();
+        assert!((group_volume(&m, made) - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subtract_trim_and_split_take_two_solids_one_after_the_other() {
+        let (mut m, ids) = box_groups(&[([0.0; 3], [2.0; 3]), ([1.0, 0.0, 0.0], [2.0; 3]), ([1.5, 0.0, 0.0], [2.0; 3])]);
+        let state = m.state();
+        for tool in [SolidTool::Subtract, SolidTool::Trim, SolidTool::Split] {
+            assert!(!tool.takes_many());
+            for members in [&ids[..], &ids[..2]] {
+                let err = m.solid_tool_all(members, tool).unwrap_err();
+                assert!(err.starts_with("pick two solids"), "{tool:?}: {err}");
+            }
+        }
+        assert_eq!((m.instances().len(), m.state()), (3, state), "nothing changed");
+        assert!([SolidTool::OuterShell, SolidTool::Union, SolidTool::Intersect].iter().all(|t| t.takes_many()));
+    }
+
+    #[test]
+    fn only_intersect_explains_an_empty_result_by_what_the_solids_share() {
+        // solids that do not overlap still join, so an empty join or shell is no matter of sharing (the operation failed)
+        for all in [false, true] {
+            let why = SolidTool::Intersect.empty_result(all);
+            assert!(why.contains("share"), "{why}");
+            assert_eq!(why.contains("all of them"), all, "{why}");
+            for tool in [SolidTool::OuterShell, SolidTool::Union, SolidTool::Subtract, SolidTool::Trim, SolidTool::Split] {
+                assert_eq!(tool.empty_result(all), "nothing is left", "{tool:?}");
+            }
+        }
     }
 
     #[test]
     fn outer_shell_over_three_overlapping_boxes() {
         // 2 m cubes at x = 0, 1 and 2: each overlaps the next by 1 m, the first and last only touch along a face
         let (mut m, ids) = box_groups(&[([0.0; 3], [2.0; 3]), ([1.0, 0.0, 0.0], [2.0; 3]), ([2.0, 0.0, 0.0], [2.0; 3])]);
-        let made = m.outer_shell(&ids).unwrap();
+        let made = m.solid_tool_all(&ids, SolidTool::OuterShell).unwrap();
         assert_eq!(m.instances().len(), 1);
         // one 4 x 2 x 2 bar
         assert!((group_volume(&m, made) - 16.0).abs() < 1e-9);
@@ -2577,7 +2837,7 @@ mod tests {
         // A (x 0..2) and B (1..3) overlap, B and C (2.5..4.5) overlap, A and C are 0.5 m apart: one 4.5 x 2 x 2 bar;
         // the order of picking does not matter
         let (mut m, ids) = box_groups(&[([0.0; 3], [2.0; 3]), ([1.0, 0.0, 0.0], [2.0; 3]), ([2.5, 0.0, 0.0], [2.0; 3])]);
-        let made = m.outer_shell(&[ids[2], ids[0], ids[1]]).unwrap();
+        let made = m.solid_tool_all(&[ids[2], ids[0], ids[1]], SolidTool::OuterShell).unwrap();
         assert_eq!(m.instances().len(), 1);
         assert!((group_volume(&m, made) - 18.0).abs() < 1e-9);
     }
@@ -2586,26 +2846,30 @@ mod tests {
     fn outer_shell_keeps_disjoint_solids_as_pieces_of_one_group() {
         // two cubes far apart: SketchUp keeps them as separate pieces of one shell
         let (mut m, ids) = box_groups(&[([0.0; 3], [1.0; 3]), ([5.0, 0.0, 0.0], [2.0; 3]), ([0.0, 5.0, 0.0], [1.0; 3])]);
-        let made = m.outer_shell(&ids).unwrap();
+        let made = m.solid_tool_all(&ids, SolidTool::OuterShell).unwrap();
         assert_eq!(m.instances().len(), 1);
         assert!((group_volume(&m, made) - 10.0).abs() < 1e-9);
     }
 
     #[test]
-    fn outer_shell_needs_two_solids_and_names_non_solids() {
-        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0; 3]), ([5.0, 0.0, 0.0], [1.0; 3])]);
-        assert!(m.outer_shell(&[ids[0]]).is_err());
-        assert!(m.outer_shell(&[ids[0], ids[0]]).is_err(), "the same group twice is one");
-        assert!(m.outer_shell(&[]).is_err());
-        // two is still fine
-        assert!(m.outer_shell(&ids).is_ok());
-        // an open surface (a lone face, grouped) is no solid: it is named, and nothing changes
-        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0; 3]), ([5.0, 0.0, 0.0], [1.0; 3])]);
-        let f = m.add_rectangle([9.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        let g = m.make_group(&[f], &[], false).unwrap();
-        let err = m.outer_shell(&[ids[0], ids[1], g]).unwrap_err();
-        assert!(err.contains("not a solid"), "{err}");
-        assert_eq!(m.instances().len(), 3, "nothing changed");
+    fn a_selection_of_several_needs_two_solids_and_names_non_solids() {
+        for tool in [SolidTool::OuterShell, SolidTool::Union, SolidTool::Intersect] {
+            let (mut m, ids) = box_groups(&[([0.0; 3], [1.0; 3]), ([0.5, 0.0, 0.0], [1.0; 3])]);
+            assert!(m.solid_tool_all(&[ids[0]], tool).is_err(), "{tool:?}");
+            assert!(m.solid_tool_all(&[ids[0], ids[0]], tool).is_err(), "{tool:?}: the same group twice is one");
+            assert!(m.solid_tool_all(&[], tool).is_err(), "{tool:?}");
+            // two is still fine
+            assert!(m.solid_tool_all(&ids, tool).is_ok(), "{tool:?}");
+            // an open surface (a lone face, grouped) is no solid: it is named, and nothing changes
+            let (mut m, ids) = box_groups(&[([0.0; 3], [1.0; 3]), ([0.5, 0.0, 0.0], [1.0; 3])]);
+            let f = m.add_rectangle([9.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+            let g = m.make_group(&[f], &[], false).unwrap();
+            let name = m.definition(m.instances()[g].def).unwrap().name.clone();
+            let state = m.state();
+            let err = m.solid_tool_all(&[ids[0], ids[1], g], tool).unwrap_err();
+            assert!(err.contains(&format!("{name} is not a solid")), "{tool:?}: {err}");
+            assert_eq!((m.instances().len(), m.state()), (3, state), "{tool:?}: nothing changed");
+        }
     }
 
     #[test]
@@ -3310,24 +3574,56 @@ mod tests {
         assert_eq!(m.document().root.instances.len(), 2, "a save keeps it");
         let err = m.solid_tool(ids[0], ids[1], SolidTool::Union).unwrap_err();
         assert!(err.contains("hidden"), "{err}");
-        assert!(m.outer_shell(&[ids[0], ids[1]]).is_err());
+        assert!(m.solid_tool_all(&[ids[0], ids[1]], SolidTool::OuterShell).is_err());
         assert_eq!(m.instances().len(), 2, "nothing changed");
-        assert_eq!(m.hidden_instances(), vec![ids[1]]);
+        let (inside, rest) = m.hidden_parts();
+        assert!(inside.is_empty() && rest.faces.len() == 6, "shown faded with Hidden Geometry, not as a group a click picks");
         // shown again, the tools take it
         assert!(m.unhide_all());
         assert!(m.solid_tool(ids[0], ids[1], SolidTool::Union).is_ok());
     }
 
     #[test]
-    fn hidden_faces_inside_a_group_are_left_out_and_break_the_solid() {
-        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0, 1.0, 1.0]), ([3.0, 0.0, 0.0], [1.0, 1.0, 1.0])]);
+    fn a_hidden_face_inside_a_group_is_still_part_of_its_solid_and_stays_hidden_through_the_solid_tools() {
+        // two 2 m cubes overlapping by 1 m along x, the first with its side at x = 0 hidden (and an upright edge of it), the
+        // second with its side at x = 3 on a layer that is off: hiding changes what is drawn, not what the solid is (as in
+        // SketchUp)
+        let (mut m, ids) = box_groups(&[([0.0; 3], [2.0, 2.0, 2.0]), ([1.0, 0.0, 0.0], [2.0, 2.0, 2.0])]);
         m.open(ids[0]).unwrap();
-        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
-        m.hide(&[top], &[], &[]).unwrap();
+        let side = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[0] < -0.9).unwrap();
+        let ring = m.mesh().face_vertices(side);
+        let at = |v: u32| m.mesh().positions[v as usize];
+        let upright = (0..ring.len()).map(|k| [ring[k], ring[(k + 1) % ring.len()]]).find(|&[a, b]| at(a)[2] != at(b)[2]).unwrap();
+        m.hide(&[side], &[upright], &[]).unwrap();
         m.close_all();
-        assert_eq!(m.flatten().faces.len(), 11, "five and six faces");
-        let err = m.solid_tool(ids[0], ids[1], SolidTool::Union).unwrap_err();
-        assert!(err.contains("not a solid"), "an open box is no solid: {err}");
+        let off = m.add_layer("Off").unwrap();
+        m.open(ids[1]).unwrap();
+        let side = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[0] > 0.9).unwrap();
+        m.assign_layer(&[side], &[], &[], off).unwrap();
+        m.close_all();
+        m.set_layer_visible(off, false).unwrap();
+        assert_eq!(m.flatten().faces.len(), 10, "five and five faces exported");
+        // the result: one closed 3 x 2 x 2 solid with what is hidden in it, still hidden the way it was
+        let check = |m: &Model, g: usize| {
+            let mut whole = Mesh::new();
+            m.scene.flatten_instance_whole(&m.instances()[g], &Xform::IDENTITY, &mut whole);
+            assert_solid(&whole, 12.0);
+            let on = |f: usize, x: f64| whole.faces[f].iter().all(|&v| (whole.positions[v as usize][0] - x).abs() < 1e-9);
+            let hidden: Vec<usize> = (0..whole.faces.len()).filter(|&f| whole.hide_flag(f)).collect();
+            assert!(hidden.len() == 1 && on(hidden[0], 0.0), "the side at x = 0 is still hidden");
+            let layered: Vec<usize> = (0..whole.faces.len()).filter(|&f| whole.layer_of(f) == off as u16).collect();
+            assert!(layered.len() == 1 && on(layered[0], 3.0), "the side at x = 3 is still on its layer");
+            let [a, b] = whole.hidden_edges[0];
+            assert!(whole.hidden_edges.len() == 1 && whole.positions[a as usize][0] == 0.0 && whole.positions[b as usize][0] == 0.0);
+            assert_eq!(m.flatten().faces.len(), 4, "neither side is drawn or exported");
+        };
+        let made = m.solid_tool(ids[0], ids[1], SolidTool::Union).unwrap();
+        assert_eq!(made.len(), 1);
+        check(&m, made[0]);
+        // Outer Shell too
+        assert!(m.undo());
+        let shell = m.solid_tool_all(&[ids[0], ids[1]], SolidTool::OuterShell).unwrap();
+        check(&m, shell);
     }
 
     #[test]
@@ -3352,6 +3648,80 @@ mod tests {
         assert!(m.mesh().to_mesh().edge_hidden(a, b));
     }
 
+    /// The faces of `m` that are hidden, with what is hidden inside each group (the groups' own geometry, by instance).
+    fn hidden_counts(m: &Model) -> (usize, Vec<usize>) {
+        let doc = m.document();
+        let own = |c: &Context| (0..c.mesh.faces.len()).filter(|&f| c.mesh.hide_flag(f)).count();
+        (own(&doc.root), doc.root.instances.iter().map(|i| own(&doc.defs[i.def].ctx)).collect())
+    }
+
+    #[test]
+    fn unhide_all_shows_what_is_hidden_in_the_open_group_or_model_and_not_inside_closed_groups() {
+        // as SketchUp's Edit > Unhide > All: it works in the context being edited; what is hidden inside a group is shown again
+        // by opening the group and unhiding there
+        let (mut m, ids) = box_groups(&[([0.0; 3], [1.0, 1.0, 1.0]), ([3.0, 0.0, 0.0], [1.0, 1.0, 1.0])]);
+        m.open(ids[0]).unwrap();
+        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        m.hide(&[top], &[], &[]).unwrap();
+        m.close_all();
+        // a hidden face at the top level, a group with a hidden face inside it, and a hidden group
+        let f = m.add_rectangle([0.0, 3.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.hide(&[f], &[], &[]).unwrap();
+        m.hide(&[], &[], &[ids[1]]).unwrap();
+        assert_eq!(hidden_counts(&m), (1, vec![1, 0]));
+        let steps = m.undo.len();
+        assert!(m.unhide_all());
+        assert_eq!(m.undo.len(), steps + 1, "one undo step");
+        assert_eq!(hidden_counts(&m), (0, vec![1, 0]), "the face inside the closed group stays hidden");
+        assert!(!m.instances()[ids[1]].hidden);
+        assert!(!m.has_hidden(), "nothing more to unhide here");
+        // opened, the group's own Unhide All shows it
+        m.open(ids[0]).unwrap();
+        assert!(m.has_hidden());
+        assert!(m.unhide_all());
+        m.close_all();
+        assert_eq!(hidden_counts(&m), (0, vec![0, 0]));
+        assert!(m.undo() && m.undo());
+        assert_eq!(hidden_counts(&m), (1, vec![1, 0]), "each was one step");
+        assert!(m.document().root.instances[ids[1]].hidden);
+    }
+
+    #[test]
+    fn hidden_geometry_shows_what_is_hidden_inside_a_closed_group_where_it_is() {
+        // a 2 x 1 x 1 box group moved to x = 10, its top hidden inside it
+        let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 1.0, 1.0])]);
+        m.open(ids[0]).unwrap();
+        let top = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let (a, b) =
+            mesh.visible_edges().into_iter().find(|&(a, b)| mesh.positions[a as usize][2] != mesh.positions[b as usize][2]).unwrap();
+        m.hide(&[top], &[[a, b]], &[]).unwrap();
+        m.close_all();
+        let (inside, rest) = m.hidden_parts();
+        assert!(rest.positions.is_empty());
+        assert_eq!(inside.len(), 1);
+        let (g, shown) = &inside[0];
+        assert_eq!(*g, ids[0], "a click on it is a click on the group");
+        assert_eq!(shown.faces.len(), 1, "the hidden top");
+        assert!(shown.faces[0].iter().all(|&v| shown.positions[v as usize][2] == 1.0));
+        let (lo, hi) = shown.bounds().unwrap();
+        assert!(lo[0] >= 10.0 && hi[0] <= 12.0, "where the group is: {lo:?} {hi:?}");
+        assert_eq!(shown.face_triangles()[0].len(), 2, "drawn");
+        // the top's edges are drawn by the group's sides; the hidden upright edge is drawn here, faded
+        let drawn = shown.visible_edges();
+        assert_eq!(drawn.len(), 1);
+        let (p, q) = (shown.positions[drawn[0].0 as usize], shown.positions[drawn[0].1 as usize]);
+        assert!(p[2] != q[2], "the upright edge");
+        // a hidden group is shown whole, with what is hidden inside it
+        m.hide(&[], &[], &[ids[0]]).unwrap();
+        let (inside, rest) = m.hidden_parts();
+        assert!(inside.is_empty() && rest.faces.len() == 6);
+        // nothing hidden, nothing shown
+        let (mut m, _) = box_groups(&[([0.0; 3], [1.0, 1.0, 1.0])]);
+        let (inside, rest) = m.hidden_parts();
+        assert!(inside.is_empty() && rest.positions.is_empty());
+    }
+
     /// `mesh` is one valid, closed solid facing outward, of volume `v`.
     fn assert_solid(mesh: &Mesh, v: f64) {
         let report = crate::inspect::inspect(mesh, mesh.tolerance());
@@ -3374,20 +3744,20 @@ mod tests {
         let faces = box_at(&mut m, 0.0); // 2 x 1 x 1, volume 2
         let steps = m.undo.len();
         // across the plane x = 0: the box lands at x from -2 to 0
-        assert_eq!(m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap(), 6);
+        assert_eq!(m.mirror(&faces, &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap(), 6);
         assert_eq!(m.undo.len(), steps + 1, "one undo step");
         assert_eq!(m.mesh().face_count(), 6);
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]));
         assert_solid(&m.flatten(), 2.0);
         // across a slanted plane (x = y, any length of normal): 2 x 1 becomes 1 x 2
         let faces: Vec<usize> = (0..6).collect();
-        m.mirror(&faces, &[], [0.0; 3], [3.0, -3.0, 0.0], false).unwrap();
+        m.mirror(&faces, &[], &[], [0.0; 3], [3.0, -3.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&m), ([0.0, -2.0, 0.0], [1.0, 0.0, 1.0]));
         assert_solid(&m.flatten(), 2.0);
         // a mirror image of a mirror image is the original
         let faces: Vec<usize> = (0..6).collect();
-        m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
-        m.mirror(&(0..6).collect::<Vec<_>>(), &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&faces, &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&(0..6).collect::<Vec<_>>(), &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&m), ([0.0, -2.0, 0.0], [1.0, 0.0, 1.0]));
         assert!(m.undo() && m.undo() && m.undo());
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]), "undone to the first mirror");
@@ -3402,11 +3772,11 @@ mod tests {
         model.push_pull(0, 1.0).unwrap();
         assert_solid(&model.flatten(), 3.0);
         let n = model.mesh().face_count();
-        model.mirror(&(0..n).collect::<Vec<_>>(), &[], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], false).unwrap();
+        model.mirror(&(0..n).collect::<Vec<_>>(), &[], &[], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], false).unwrap();
         // across z = 0.5 it is still where it was (1 m thick), now mirrored in itself; across x = 3 it goes right of the origin
         assert_solid(&model.flatten(), 3.0);
         let n = model.mesh().face_count();
-        model.mirror(&(0..n).collect::<Vec<_>>(), &[], [3.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        model.mirror(&(0..n).collect::<Vec<_>>(), &[], &[], [3.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&model), ([4.0, 0.0, 0.0], [6.0, 2.0, 1.0]));
         assert_solid(&model.flatten(), 3.0);
         // the L's long arm was along y at x from 0 to 1, now at x from 5 to 6
@@ -3419,7 +3789,7 @@ mod tests {
         let mut m = Model::new();
         let faces = box_at(&mut m, 0.0);
         // across x = -1 the copy lands at x from -4 to -2, apart from the box
-        m.mirror(&faces, &[], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
+        m.mirror(&faces, &[], &[], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
         assert_eq!(m.mesh().face_count(), 12);
         assert_eq!(bounds_of(&m), ([-4.0, 0.0, 0.0], [2.0, 1.0, 1.0]));
         let flat = m.flatten();
@@ -3428,7 +3798,7 @@ mod tests {
         // across the box's own face the copy shares that whole face: kept beside it, both still closed solids
         let mut m = Model::new();
         let faces = box_at(&mut m, 0.0);
-        m.mirror(&faces, &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
+        m.mirror(&faces, &[], &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
         assert_eq!(m.mesh().face_count(), 12);
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [2.0, 1.0, 1.0]));
         assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
@@ -3439,12 +3809,12 @@ mod tests {
     fn mirroring_a_group_or_component_flips_its_transform_and_not_its_faces() {
         let (mut m, ids) = box_groups(&[([0.0; 3], [2.0, 1.0, 1.0])]);
         let g = ids[0];
-        m.mirror(&[], &[g], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&[], &[], &[g], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
         assert!(m.instances()[g].xf.det() < 0.0, "a flip");
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [0.0, 1.0, 1.0]));
         assert_solid(&m.flatten(), 2.0);
         // a group copy has a definition of its own, and is flipped on its own
-        m.mirror(&[], &[g], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
+        m.mirror(&[], &[], &[g], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], true).unwrap();
         assert_eq!((m.instances().len(), m.scene.defs.len()), (2, 2));
         assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [4.0, 1.0, 1.0]));
         assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
@@ -3452,7 +3822,7 @@ mod tests {
         let (mut m, _) = box_groups(&[([0.0; 3], [2.0, 1.0, 1.0])]);
         let c = m.make_group(&[], &[0], true).unwrap();
         let defs = m.scene.defs.len();
-        m.mirror(&[], &[c], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true).unwrap();
+        m.mirror(&[], &[], &[c], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], true).unwrap();
         assert_eq!((m.instances().len(), m.scene.defs.len()), (2, defs));
         assert_eq!(bounds_of(&m), ([0.0, -1.0, 0.0], [2.0, 1.0, 1.0]));
         assert!((crate::inspect::signed_volume(&m.flatten()) - 4.0).abs() < 1e-9);
@@ -3462,14 +3832,74 @@ mod tests {
     }
 
     #[test]
+    fn a_flipped_dynamic_component_keeps_its_flip_when_its_attributes_recompute() {
+        use crate::dynamic::Attribute;
+        let a = |n: &str, f: &str| Attribute { name: n.into(), formula: f.into(), label: None };
+        let (mut m, i, def) = cube_component();
+        let col = |m: &Model, i: usize, c: usize| {
+            let x = m.instances()[i].xf.0;
+            [x[0][c], x[1][c], x[2][c]].map(|v| (v * 1e9).round() / 1e9 + 0.0)
+        };
+        // flipped across x = 0: its red axis points the other way
+        m.mirror(&[], &[], &[i], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(col(&m, i, 0), [-1.0, 0.0, 0.0]);
+        // turned to RotZ = 90 and 2 m long: its red axis along green, still a mirror image
+        m.set_attributes(def, vec![a("RotZ", "90"), a("LenX", "2")]).unwrap();
+        assert!(m.instances()[i].xf.det() < 0.0, "still flipped");
+        assert_eq!(col(&m, i, 0), [0.0, 2.0, 0.0]);
+        assert_eq!(col(&m, i, 1), [1.0, 0.0, 0.0]);
+        assert_eq!(col(&m, i, 2), [0.0, 0.0, 1.0]);
+        // and its Copies come out flipped too, facing outward (LenX left alone: each stays 2 m long)
+        m.set_attributes(def, vec![a("RotZ", "90"), a("Copies", "1"), a("X", "=COPY*3")]).unwrap();
+        let mut mesh = Mesh::new();
+        m.scene.flatten_instance(&m.instances()[i], &Xform::IDENTITY, &mut mesh);
+        assert!((crate::inspect::signed_volume(&mesh) - 4.0).abs() < 1e-9, "two boxes of 2 m3 facing outward");
+        let mut copy = mesh.clone();
+        copy.faces.drain(..6);
+        assert!(crate::inspect::signed_volume(&copy) > 0.0);
+        // a component that is not flipped turns as before
+        let (mut m, i, def) = cube_component();
+        m.set_attributes(def, vec![a("RotZ", "90")]).unwrap();
+        assert!(m.instances()[i].xf.det() > 0.0);
+        assert_eq!(col(&m, i, 0), [0.0, 1.0, 0.0]);
+        assert_eq!(col(&m, i, 1), [-1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_component_standing_on_end_turns_to_rotz_once_however_often_it_recomputes() {
+        use crate::dynamic::Attribute;
+        let rotz = vec![Attribute { name: "RotZ".into(), formula: "90".into(), label: None }];
+        let col = |m: &Model, i: usize, c: usize| {
+            let x = m.instances()[i].xf.0;
+            [x[0][c], x[1][c], x[2][c]].map(|v| (v * 1e9).round() / 1e9 + 0.0)
+        };
+        // a quarter turn about green: its red axis points straight down, so it has no heading of its own; then the same
+        // flipped across y = 0. Green is turned instead, to where it lies when red points to RotZ.
+        let quarter = Xform([[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]]);
+        for (flip, green) in [(false, [-1.0, 0.0, 0.0]), (true, [1.0, 0.0, 0.0])] {
+            let (mut m, i, def) = cube_component();
+            m.transform_instances(&[i], &quarter).unwrap();
+            if flip {
+                m.mirror(&[], &[], &[i], [0.0; 3], [0.0, 1.0, 0.0], false).unwrap();
+            }
+            for _ in 0..4 {
+                m.set_attributes(def, rotz.clone()).unwrap();
+                let axes = [0, 1, 2].map(|c| col(&m, i, c));
+                assert_eq!(axes, [[0.0, 0.0, -1.0], green, [0.0, 1.0, 0.0]], "red still straight down, turned no further");
+                assert_eq!(m.instances()[i].xf.det() < 0.0, flip);
+            }
+        }
+    }
+
+    #[test]
     fn a_mirror_inside_an_open_group_works_in_model_directions() {
         let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 1.0, 1.0])]);
         m.open(ids[0]).unwrap();
         let all: Vec<usize> = (0..m.mesh().face_count()).collect();
         // the plane is given in the model: x = 11 is the group's middle
-        m.mirror(&all, &[], [11.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&all, &[], &[], [11.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&m), ([10.0, 0.0, 0.0], [12.0, 1.0, 1.0]));
-        m.mirror(&(0..6).collect::<Vec<_>>(), &[], [12.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
+        m.mirror(&(0..6).collect::<Vec<_>>(), &[], &[], [12.0, 0.0, 0.0], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(bounds_of(&m), ([12.0, 0.0, 0.0], [14.0, 1.0, 1.0]));
         m.close_all();
         assert_solid(&m.flatten(), 2.0);
@@ -3478,12 +3908,105 @@ mod tests {
     #[test]
     fn the_selection_centre_is_the_middle_of_its_box() {
         let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 4.0, 6.0])]);
-        assert_eq!(m.selection_centre(&[], &[ids[0]]), Some([11.0, 2.0, 3.0]));
-        assert_eq!(m.selection_centre(&[], &[]), None);
-        assert_eq!(m.selection_centre(&[], &[7]), None, "no such group");
+        assert_eq!(m.selection_centre(&[], &[], &[ids[0]]), Some([11.0, 2.0, 3.0]));
+        assert_eq!(m.selection_centre(&[], &[], &[]), None);
+        assert_eq!(m.selection_centre(&[], &[], &[7]), None, "no such group");
         let f = m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        assert_eq!(m.selection_centre(&[f], &[]), Some([1.0, 0.5, 0.0]));
-        assert_eq!(m.selection_centre(&[f], &[ids[0]]), Some([6.0, 2.0, 3.0]), "the box round both: x 0 to 12");
+        assert_eq!(m.selection_centre(&[f], &[], &[]), Some([1.0, 0.5, 0.0]));
+        assert_eq!(m.selection_centre(&[f], &[], &[ids[0]]), Some([6.0, 2.0, 3.0]), "the box round both: x 0 to 12");
+        // loose lines count with their ends
+        m.add_line([0.0, 10.0, 0.0], [4.0, 10.0, 2.0]).unwrap();
+        let line = m.mesh().lines[0];
+        assert_eq!(m.selection_centre(&[], &[line], &[]), Some([2.0, 10.0, 1.0]));
+    }
+
+    /// The loose lines of `m`, each as its two ends (lower first), sorted.
+    fn line_ends(m: &Model) -> Vec<[[f64; 3]; 2]> {
+        let mesh = m.mesh().to_mesh();
+        let mut out: Vec<[[f64; 3]; 2]> = mesh
+            .lines
+            .iter()
+            .map(|&[a, b]| {
+                let mut e = [a, b].map(|v| mesh.positions[v as usize].map(|c| c + 0.0));
+                e.sort_by(|p, q| p.partial_cmp(q).unwrap());
+                e
+            })
+            .collect();
+        out.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        out
+    }
+
+    #[test]
+    fn mirroring_loose_lines_flips_them_and_a_copy_keeps_the_originals() {
+        // an L of two lines from the origin, flipped across x = 0; with a face selected too, both go
+        let mut m = Model::new();
+        m.add_line([0.0; 3], [2.0, 0.0, 0.0]).unwrap();
+        m.add_line([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+        let f = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let lines = m.mesh().lines.clone();
+        let steps = m.undo.len();
+        assert_eq!(m.mirror(&[f], &lines, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap(), 3);
+        assert_eq!(m.undo.len(), steps + 1, "one undo step");
+        assert_eq!(line_ends(&m), vec![[[-2.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]);
+        assert_eq!(m.mesh().face_count(), 1);
+        assert_eq!(bounds_of(&m), ([-6.0, 0.0, 0.0], [0.0, 1.0, 0.0]), "the square at x from -6 to -5");
+        // a copy of the line along x, across x = 0, keeps it and adds its mirror image, joined at the origin
+        assert!(m.undo());
+        let mesh = m.mesh().to_mesh();
+        let along_x = *mesh.lines.iter().find(|l| l.iter().any(|&v| mesh.positions[v as usize][0] == 2.0)).unwrap();
+        m.mirror(&[], &[along_x], &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
+        assert_eq!(
+            line_ends(&m),
+            vec![[[-2.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]]
+        );
+        let mesh = m.mesh().to_mesh();
+        let at_origin = mesh.positions.iter().filter(|p| **p == [0.0; 3]).count();
+        assert_eq!(at_origin, 1, "the copy shares the corner it touches");
+        // a line lying in the plane is its own mirror image: a copy adds no second line on top of it (half a profile copied
+        // across its centre line)
+        let mut m = Model::new();
+        m.add_line([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+        m.add_line([0.0, 1.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        let lines = m.mesh().lines.clone();
+        m.mirror(&[], &lines, &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
+        assert_eq!(
+            line_ends(&m),
+            vec![[[-1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]]
+        );
+        let mesh = m.mesh().to_mesh();
+        assert_eq!(crate::inspect::repair(&mesh, mesh.tolerance()).1.removed_lines, 0, "nothing for Repair to take out");
+        // a hidden line keeps its Hide flag and its layer through the flip
+        let mut m = Model::new();
+        m.add_line([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).unwrap();
+        let l = m.add_layer("A").unwrap();
+        let line = m.mesh().lines[0];
+        m.assign_layer(&[], &[line], &[], l).unwrap();
+        m.hide(&[], &[line], &[]).unwrap();
+        m.mirror(&[], &[line], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let [a, b] = mesh.lines[0];
+        assert_eq!(mesh.positions[a as usize][0] + mesh.positions[b as usize][0], -3.0);
+        assert!(mesh.edge_hide_flag(a, b));
+        assert_eq!(mesh.edge_layer(a, b), l as u16);
+    }
+
+    #[test]
+    fn a_face_edge_mirrors_with_its_face_and_not_alone() {
+        // the square's edges picked with it go with it; picked without it, nothing moves and the square stays as it is
+        let mut m = Model::new();
+        let f = m.add_rectangle([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let edges: Vec<[u32; 2]> = m.mesh().to_mesh().edges().into_iter().map(|(a, b)| [a, b]).collect();
+        m.mirror(&[f], &edges, &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [-1.0, 1.0, 0.0]));
+        assert_eq!(m.mesh().to_mesh().lines.len(), 0, "no loose line left behind");
+        let edges: Vec<[u32; 2]> = m.mesh().to_mesh().edges().into_iter().map(|(a, b)| [a, b]).collect();
+        let steps = m.undo.len();
+        assert!(m.mirror(&[], &edges, &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "nothing that can be flipped alone");
+        assert_eq!(m.undo.len(), steps);
+        assert_eq!(bounds_of(&m), ([-2.0, 0.0, 0.0], [-1.0, 1.0, 0.0]));
+        // an edge that is not there is refused
+        assert!(m.mirror(&[0], &[[0, 0]], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err());
+        assert_eq!(m.undo.len(), steps);
     }
 
     #[test]
@@ -3491,10 +4014,10 @@ mod tests {
         let mut m = Model::new();
         let faces = box_at(&mut m, 0.0);
         let steps = m.undo.len();
-        assert!(m.mirror(&faces, &[], [0.0; 3], [0.0; 3], false).is_err(), "no plane");
-        assert!(m.mirror(&[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "nothing selected");
-        assert!(m.mirror(&[99], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such face");
-        assert!(m.mirror(&[], &[3], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such group");
+        assert!(m.mirror(&faces, &[], &[], [0.0; 3], [0.0; 3], false).is_err(), "no plane");
+        assert!(m.mirror(&[], &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "nothing selected");
+        assert!(m.mirror(&[99], &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such face");
+        assert!(m.mirror(&[], &[], &[3], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such group");
         assert_eq!(m.undo.len(), steps);
         assert_eq!(bounds_of(&m), ([0.0; 3], [2.0, 1.0, 1.0]));
     }
@@ -3588,7 +4111,8 @@ mod tests {
         assert_eq!(m.flatten().faces.len(), 0);
         assert!(m.parts().0.iter().all(|(_, mesh)| mesh.faces.is_empty()), "not drawn or picked");
         assert!(m.document().without_hidden().root.instances.is_empty());
-        assert!(m.hidden_parts().faces.is_empty(), "and not shown faded either");
+        let (inside, rest) = m.hidden_parts();
+        assert!(inside.is_empty() && rest.faces.is_empty(), "and not shown faded either");
         m.set_layer_visible(l, true).unwrap();
         assert_eq!(m.flatten().faces.len(), 6);
         assert!(m.assign_layer(&[], &[], &[7], l).is_err() && m.assign_layer(&[], &[], &[i], 9).is_err());
@@ -3712,8 +4236,287 @@ mod tests {
         m.set_layer_visible(3, false).unwrap();
         m.show_page(1).unwrap();
         assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, true, false, true]);
-        assert!(m.undo(), "visiting is one step");
-        assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, false, true, false]);
+        // switching C off now changes nothing, so that step is gone: undo takes back adding C, and the scene's layers stay
+        assert!(m.undo());
+        assert_eq!(m.layers().iter().map(|l| l.visible).collect::<Vec<_>>(), [true, true, false]);
+    }
+
+    /// DAE-46: going to a scene is not an undo step (SketchUp's way, as the camera's moves are not): undo and redo take
+    /// back the edits around it and leave the layers as the scene set them. It is a change to save.
+    #[test]
+    fn going_to_a_scene_is_not_an_undo_step_and_undo_keeps_its_layers() {
+        let (mut m, top) = loose_box();
+        let a = m.add_layer("A").unwrap();
+        m.assign_layer(&[top], &[], &[], a).unwrap();
+        m.set_layer_visible(a, false).unwrap();
+        m.add_page("Without A", view(0.0), "shaded", true).unwrap();
+        m.set_layer_visible(a, true).unwrap();
+        let faces = m.mesh().face_count();
+        m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let (steps, state) = (m.undo.len(), m.state());
+        m.show_page(0).unwrap();
+        assert_eq!(m.undo.len(), steps - 2, "no step recorded, and the two that only switched A, which change nothing now, gone");
+        assert_ne!(m.state(), state, "the layers changed: a change to save");
+        assert!(m.mesh().is_hidden(top) && !m.layers()[a].visible);
+        assert!(m.undo());
+        assert_eq!(m.mesh().face_count(), faces, "the rectangle is taken back");
+        assert!(m.mesh().is_hidden(top) && !m.layers()[a].visible, "and A stays off, as the scene left it");
+        assert!(m.redo());
+        assert_eq!(m.mesh().face_count(), faces + 1);
+        assert!(m.mesh().is_hidden(top) && !m.layers()[a].visible);
+        // even back past the step that switched it on
+        assert!(m.undo() && m.undo());
+        assert!(m.mesh().is_hidden(top) && !m.layers()[a].visible);
+        assert_eq!(m.document().without_hidden().root.mesh.faces.len(), 5, "what is drawn and exported follows");
+    }
+
+    /// DAE-46: going to a scene gives the whole history its layers, each followed through the steps that renamed it (a
+    /// layer is not found by its name alone), and drops the steps that only switched layers, before and after: undo and
+    /// redo always change something.
+    #[test]
+    fn going_to_a_scene_follows_a_renamed_layer_back_and_drops_the_steps_that_change_nothing() {
+        let mut m = Model::new();
+        let old = m.add_layer("Old").unwrap();
+        m.set_layer_visible(old, false).unwrap();
+        m.add_page("Bare", view(0.0), "shaded", true).unwrap();
+        m.set_layer_visible(old, true).unwrap();
+        m.set_current_layer(old);
+        m.rename_layer(old, "New").unwrap();
+        m.show_page(0).unwrap();
+        let shown = |m: &Model| m.layers().iter().map(|l| (l.name.clone(), l.visible)).collect::<Vec<_>>();
+        assert_eq!(shown(&m), [("Layer0".into(), true), ("New".into(), false)]);
+        // the history now: adding Old, adding the scene, renaming it (switching it off and on again change nothing)
+        assert_eq!(m.undo.len(), 3);
+        assert!(m.undo());
+        assert_eq!(shown(&m), [("Layer0".into(), true), ("Old".into(), false)], "the rename undone: still off, as the scene has it");
+        assert_eq!(m.current_layer(), old as u16, "and still the current layer");
+        assert!(m.undo());
+        assert!(m.pages().is_empty() && !m.layers()[old].visible);
+        // a step to redo that only switches a layer as the scene does is dropped too
+        assert!(m.redo() && m.redo());
+        m.set_layer_visible(old, true).unwrap();
+        m.add_page("All", view(1.0), "shaded", true).unwrap();
+        m.set_layer_visible(old, false).unwrap();
+        assert!(m.undo() && m.can_redo());
+        m.show_page(0).unwrap();
+        assert!(!m.can_redo(), "switching New off again would change nothing now");
+        assert!(m.undo(), "undo takes back adding the scene All");
+        assert_eq!(m.pages().len(), 1);
+        assert_eq!(shown(&m), [("Layer0".into(), true), ("New".into(), false)]);
+    }
+
+    /// DAE-46: a group or component on a layer that is off is not opened (nothing in it may be picked), and one that is
+    /// open is closed when its layer goes off, by the Layers panel, a scene, or an undo.
+    #[test]
+    fn a_group_on_a_layer_that_is_off_is_not_opened_and_is_closed_when_its_layer_goes_off() {
+        let (mut m, i, _) = cube_component();
+        let l = m.add_layer("Furniture").unwrap();
+        m.assign_layer(&[], &[], &[i], l).unwrap();
+        m.set_layer_visible(l, false).unwrap();
+        m.add_page("Bare", view(0.0), "shaded", true).unwrap();
+        assert_eq!(m.open(i), Err(TopologyError::LayerOff));
+        assert!(m.open_path().is_empty());
+        m.set_layer_visible(l, true).unwrap();
+        m.open(i).unwrap();
+        assert_eq!(m.open_layer(), l as u16, "its inside shows its layer with Colour by Layer");
+        m.set_layer_visible(l, false).unwrap();
+        assert!(m.open_path().is_empty(), "switched off while open: closed");
+        assert_eq!(m.mesh().face_count(), 0, "the loose geometry outside is being edited again");
+        assert!(m.undo());
+        assert_eq!(m.open_path(), [i], "undo opens it again, its layer on");
+        assert!(m.redo());
+        assert!(m.open_path().is_empty());
+        // an edit inside it, then a scene that switches it off: closed, and undoing that edit does not open it again
+        assert!(m.undo());
+        m.add_rectangle([0.2, 0.2, 1.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]).unwrap();
+        m.show_page(0).unwrap();
+        assert!(m.open_path().is_empty());
+        assert!(m.undo());
+        assert!(m.open_path().is_empty(), "the step was made inside it, but its layer is off now");
+        assert_eq!(m.scene.defs[m.instances()[i].def].ctx.mesh.faces.len(), 6, "the edit inside is taken back");
+        let mut flat = Mesh::new();
+        m.scene.flatten_instance(&m.instances()[i], &Xform::IDENTITY, &mut flat);
+        assert!(flat.faces.is_empty(), "nothing of it is drawn or picked");
+    }
+
+    /// DAE-46: a layer's colour (View > Colour by Layer) is set as one undo step; a run of colours for one layer with
+    /// nothing between is one step.
+    #[test]
+    fn a_layer_s_colour_is_one_undo_step_and_a_drag_in_the_picker_is_one_too() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        let b = m.add_layer("B").unwrap();
+        assert_eq!([0, a, b].map(|i| m.layers()[i].color), [0, 1, 2].map(crate::scene::layer_color), "each a colour of its own");
+        let (steps, given) = (m.undo.len(), m.layers()[a].color);
+        for k in 0..5 {
+            m.set_layer_color(a, [10 * k, 20, 30]).unwrap();
+        }
+        assert_eq!(m.undo.len(), steps + 1, "one step");
+        assert_eq!(m.layers()[a].color, [40, 20, 30]);
+        let after = m.state();
+        m.set_layer_color(b, [1, 2, 3]).unwrap();
+        m.set_layer_color(a, [9, 9, 9]).unwrap();
+        assert_eq!(m.undo.len(), steps + 3, "another layer between: steps of their own");
+        assert!(m.undo() && m.undo());
+        assert_eq!((m.state(), m.layers()[a].color, m.layers()[b].color), (after, [40, 20, 30], crate::scene::layer_color(2)));
+        // an undo then a colour for the same layer: a step of its own, so redo is not lost into it
+        m.set_layer_color(a, [7, 7, 7]).unwrap();
+        assert!(m.undo());
+        assert_eq!(m.layers()[a].color, [40, 20, 30]);
+        assert!(m.undo());
+        assert_eq!(m.layers()[a].color, given);
+        assert!(m.set_layer_color(9, [0; 3]).is_err());
+        // a layer made after one is deleted takes the colour that is free, not one another layer has
+        m.delete_layer(a).unwrap();
+        let c = m.add_layer("C").unwrap();
+        assert_eq!(m.layers().iter().map(|l| l.color).collect::<Vec<_>>(), [0, 2, 1].map(crate::scene::layer_color));
+        assert_eq!(m.layers()[c].name, "C");
+    }
+
+    /// DAE-46: a face Push/Pull moves keeps its layer, and so does every face it reshapes; only the faces it makes go on the
+    /// current layer.
+    #[test]
+    fn push_pull_keeps_the_layers_of_the_faces_it_moves_and_reshapes() {
+        let (mut m, top) = loose_box();
+        let (t, s, n) = (m.add_layer("Top").unwrap(), m.add_layer("Sides").unwrap(), m.add_layer("New").unwrap());
+        let sides: Vec<usize> = (0..m.mesh().face_count()).filter(|&f| m.mesh().face_normal(f)[2].abs() < 0.1).collect();
+        m.assign_layer(&[top], &[], &[], t).unwrap();
+        m.assign_layer(&sides, &[], &[], s).unwrap();
+        let before: std::collections::HashMap<crate::FaceId, u16> =
+            (0..m.mesh().face_count()).map(|f| (m.mesh().face_id(f), m.mesh().layer_of(f))).collect();
+        m.set_current_layer(n);
+        let (top, side) = (m.mesh().face_id(top), m.mesh().face_id(sides[0]));
+        for (face, d) in [(top, 1.0), (side, 0.5), (top, -0.5)] {
+            let f = m.mesh().face_index(face).unwrap();
+            m.push_pull(f, d).unwrap();
+            let mesh = m.mesh();
+            for f in 0..mesh.face_count() {
+                let want = before.get(&mesh.face_id(f)).copied().unwrap_or(n as u16);
+                assert_eq!(mesh.layer_of(f), want, "face {f} after pushing by {d}");
+            }
+        }
+        assert!(m.mesh().is_closed());
+        assert_eq!(m.mesh().euler_characteristic(), 2);
+        assert!(m.mesh().signed_volume() > 2.0);
+    }
+
+    /// DAE-46: the Solid Tools rebuild the faces: each face of the result is on the layer of the face it came from, one
+    /// from a face on Layer0 too (none goes on the current layer), and the result is on the first solid's layer.
+    #[test]
+    fn the_solid_tools_keep_each_face_on_the_layer_of_the_face_it_came_from() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        let c = m.add_layer("C").unwrap();
+        m.set_current_layer(a);
+        let f = m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        m.push_pull(f, 2.0).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let first = m.make_group(&all, &[], false).unwrap();
+        m.set_current_layer(0);
+        let f = m.add_rectangle([1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        m.push_pull(f, 2.0).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let second = m.make_group(&all, &[], false).unwrap();
+        m.set_current_layer(c);
+        let made = m.solid_tool(first, second, SolidTool::Union).unwrap();
+        let mut w = Mesh::new();
+        m.scene.flatten_instance(&m.instances()[made[0]], &Xform::IDENTITY, &mut w);
+        assert!((HalfEdgeMesh::from_mesh(&w).unwrap().signed_volume() - 12.0).abs() < 1e-9);
+        let at_x = |x: f64| (0..w.faces.len()).find(|&f| w.faces[f].iter().all(|&v| (w.positions[v as usize][0] - x).abs() < 1e-9));
+        assert_eq!((w.layer_of(at_x(0.0).unwrap()), w.layer_of(at_x(3.0).unwrap())), (a as u16, 0), "the end of each box");
+        assert!((0..w.faces.len()).all(|f| w.layer_of(f) != c as u16));
+        assert_eq!(m.instances()[made[0]].layer, a as u16, "the group made by A");
+    }
+
+    /// DAE-46: as SketchUp's models mostly are, the faces on Layer0 and the groups on layers: what a Solid Tool makes is on
+    /// the layer of the solid it is made from (the first; for Subtract and Trim the one cut, for Split each part its
+    /// own's), so switching that layer off hides it. The faces in it stay on Layer0.
+    #[test]
+    fn a_solid_tool_s_result_is_on_the_layer_of_the_group_it_is_made_from() {
+        use SolidTool::*;
+        // two 2 x 2 x 2 boxes overlapping by half, each a group on the layer given, its faces on Layer0
+        let boxes = |layers: [usize; 2]| {
+            let mut m = Model::new();
+            m.add_layer("A").unwrap();
+            m.add_layer("B").unwrap();
+            let mut groups = Vec::new();
+            for (x, layer) in [0.0, 1.0].into_iter().zip(layers) {
+                let f = m.add_rectangle([x, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+                m.push_pull(f, 2.0).unwrap();
+                let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+                let g = m.make_group(&all, &[], false).unwrap();
+                m.assign_layer(&[], &[], &[g], layer).unwrap();
+                groups.push(g);
+            }
+            (m, groups)
+        };
+        for (tool, layers, want) in [
+            (Union, [1, 1], vec![1]),
+            (OuterShell, [1, 2], vec![1]),
+            (Intersect, [1, 2], vec![1]),
+            (Subtract, [2, 1], vec![1]),
+            (Trim, [2, 1], vec![1]),
+            (Split, [1, 2], vec![1, 2, 1]),
+        ] {
+            let (mut m, g) = boxes(layers);
+            let made = m.solid_tool(g[0], g[1], tool).unwrap();
+            assert_eq!(made.iter().map(|&i| m.instances()[i].layer).collect::<Vec<_>>(), want, "{tool:?}");
+            for &i in &made {
+                let mesh = &m.scene.defs[m.instances()[i].def].ctx.mesh;
+                assert!((0..mesh.faces.len()).all(|f| mesh.layer_of(f) == 0), "{tool:?}");
+            }
+        }
+        // a Union of two groups on A is gone with A
+        let (mut m, g) = boxes([1, 1]);
+        m.solid_tool(g[0], g[1], Union).unwrap();
+        m.set_layer_visible(1, false).unwrap();
+        assert!(m.document().without_hidden().root.instances.is_empty());
+        // Outer Shell over several: the first one's layer
+        let (mut m, g) = boxes([1, 2]);
+        let made = m.solid_tool_all(&[g[1], g[0]], SolidTool::OuterShell).unwrap();
+        assert_eq!(m.instances()[made].layer, 2);
+    }
+
+    /// DAE-46: Follow Me, Offset outward and Add Detail make faces from a face: what they make is on its layer, edges too;
+    /// from a face on Layer0, on the current layer, as anything drawn is.
+    #[test]
+    fn follow_me_offset_and_add_detail_keep_the_layer_of_the_face_they_start_from() {
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        let c = m.add_layer("C").unwrap();
+        m.set_current_layer(a);
+        let f = m.add_rectangle([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).unwrap();
+        m.set_current_layer(c);
+        m.follow_me(f, &[[0.0; 3], [3.0, 0.0, 0.0]], false).unwrap();
+        let mesh = m.mesh().to_mesh();
+        assert_eq!(mesh.faces.len(), 6);
+        assert!((0..mesh.faces.len()).all(|f| mesh.layer_of(f) == a as u16), "walls and caps on the profile's layer");
+        assert!(mesh.all_edges().iter().all(|&(x, y)| mesh.edge_layer(x, y) == a as u16), "and their edges");
+        // a profile on Layer0 makes its faces on the current layer
+        let mut m = Model::new();
+        let c = m.add_layer("C").unwrap();
+        let f = m.add_rectangle([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).unwrap();
+        m.set_current_layer(c);
+        m.follow_me(f, &[[0.0; 3], [3.0, 0.0, 0.0]], false).unwrap();
+        assert!((0..m.mesh().face_count()).all(|f| m.mesh().layer_of(f) == c as u16));
+        // Offset outward: the ring is on the face's layer
+        let mut m = Model::new();
+        let a = m.add_layer("A").unwrap();
+        m.set_current_layer(a);
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let inner = m.mesh().face_id(f);
+        m.set_current_layer(0);
+        let ring = m.offset_outward(f, &[[-1.0, -1.0, 0.0], [2.0, -1.0, 0.0], [2.0, 2.0, 0.0], [-1.0, 2.0, 0.0]]).unwrap();
+        let outer = m.mesh().face_vertices(ring);
+        assert_eq!((m.mesh().layer_of(ring), m.mesh().edge_layer(outer[0], outer[1])), (a as u16, a as u16));
+        // Add Detail: the triangles stay on the face's layer
+        let c = m.add_layer("C").unwrap();
+        m.set_current_layer(c);
+        let f = m.mesh().face_index(inner).unwrap();
+        m.add_detail(&[f]).unwrap();
+        let mesh = m.mesh();
+        assert_eq!(mesh.face_count(), 5, "the ring and four triangles");
+        assert!((0..mesh.face_count()).all(|f| mesh.layer_of(f) == a as u16));
     }
 
     #[test]
