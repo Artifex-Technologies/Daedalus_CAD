@@ -1154,6 +1154,22 @@ mod tests {
     }
 
     #[test]
+    fn text_of_several_lines_is_one_line_of_the_file_and_comes_back_whole() {
+        // what the Text tool's box makes: lines, an empty one between, a line ending in a backslash, quotes, a # and a tab
+        let words = "First line\n\n  indented \\\n\"quoted\" # not a comment\tand a tab";
+        let mut s = Scene::from_mesh(cube());
+        s.notes.labels.push(Label { point: [0.0; 3], at: [1.0, 1.0, 1.0], text: words.into() });
+        s.notes.screen_texts.push(ScreenText { x: 0.5, y: 0.5, text: words.into() });
+        let bytes = write_scene(&s);
+        let file = String::from_utf8(bytes.clone()).unwrap();
+        let notes: Vec<&str> = file.lines().filter(|l| l.starts_with("text ") || l.starts_with("screentext ")).collect();
+        assert_eq!(notes.len(), 2, "{file}");
+        assert!(notes.iter().all(|l| l.contains("\"First line\\n\\n  indented \\\\\\n\\\"quoted") && l.ends_with("tab\"")), "{file}");
+        assert!(!file.lines().any(|l| l.trim_start().starts_with("indented")), "no line of the words is a line of the file");
+        assert_eq!(read_scene(&bytes).unwrap(), s, "the lines come back as typed");
+    }
+
+    #[test]
     fn only_a_ddls_file_keeps_what_is_hidden() {
         let dir = std::env::temp_dir().join(format!("daedalus-hide-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
