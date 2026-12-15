@@ -393,6 +393,23 @@ fn literal(text: &str) -> Value {
     }
 }
 
+/// A number typed for a value, as a sketch's dimension: a plain value (a length in any unit, metres back, or a number), or
+/// else a formula, with or without its `=`, its names looked up with `look`. Text, or no finite number, is an error.
+pub fn number(text: &str, look: &mut Lookup) -> Result<f64, String> {
+    let t = text.trim();
+    let v = match t.strip_prefix('=') {
+        Some(f) => eval(f, look)?,
+        None => match literal(t) {
+            Value::Num(n) => Value::Num(n),
+            Value::Text(_) => eval(t, look)?,
+        },
+    };
+    match v {
+        Value::Num(n) if n.is_finite() => Ok(n),
+        _ => Err(format!("{t} is not a number")),
+    }
+}
+
 /// Every attribute's value (lower-case names), formulas worked out in the right order; `given` supplies the built-ins
 /// an attribute does not set (where the copy is now). A formula that goes wrong (or refers round in a circle) is an error
 /// naming the attribute.
@@ -529,6 +546,19 @@ mod tests {
         assert_eq!(v["shelves"].num(), 5.0, "1.8 / 0.4 = 4.5, rounded");
         assert!((eval("2^3 + -1 * (4 - 1)", &mut |_| Err("none".into())).unwrap().num() - 5.0).abs() < 1e-12);
         assert!((eval("COS(60)", &mut |_| Err("none".into())).unwrap().num() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_typed_number_is_a_length_or_a_formula() {
+        let mut look = |n: &str| if n == "width" { Ok(Value::Num(4.0)) } else { Err(format!("there is no {n}")) };
+        assert_eq!(number("2.5", &mut look).unwrap(), 2.5);
+        assert!((number("300mm", &mut look).unwrap() - 0.3).abs() < 1e-12, "a unit written after it");
+        assert_eq!(number("width/2", &mut look).unwrap(), 2.0, "a formula without its =");
+        assert_eq!(number("=Width*2", &mut look).unwrap(), 8.0, "and with it, names in any case");
+        assert!(number("depth", &mut look).unwrap_err().contains("depth"));
+        assert!(number("\"text\"", &mut look).is_err(), "text is not a number");
+        assert!(number("SQRT(-1)", &mut look).is_err(), "nor is what has no value");
+        assert!(number("", &mut look).is_err());
     }
 
     #[test]

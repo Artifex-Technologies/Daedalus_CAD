@@ -57,7 +57,21 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - `crates/daedalus-core`: `Mesh` (interchange, `pick_face`, `edges`), `HalfEdgeMesh` (topology, `push_pull`,
   `split_face`, `erase_face`), `collapse` (what a push leaves tidied: welds, corners landed along edges, faces stretched over their own edges traced
   again by winding number (a block's foot pushed past the slab's edge: the part past it the overhang's bottom), faces landed on
-  faces back to back taken apart), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
+  faces back to back taken apart), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `constraint` (2D sketches held in shape: points, lines, circles and arcs by
+  centre, radius and angles on a workplane; geometric constraints and driving dimensions, whose values are text worked out
+  by `dynamic::number` (lengths with units, angles in degrees, formulas of the sketch's named parameters); `constraint/solve.rs`:
+  each constraint's residuals in metres with exact derivatives carried by dual numbers, solved part by part (parts share no
+  unknowns; a part that holds is not touched) by damped least squares in its smallest-step form, `(J W⁻¹ Jᵀ + λ) y = r`,
+  `δ = -W⁻¹ Jᵀ y`, so an edit moves the least (a dragged point held, or weighed heavily when it cannot be held); a refused
+  edit leaves the sketch as it was and names the constraints with residuals left at the least-squares compromise; `report`
+  (Gram-Schmidt on the rows): degrees of freedom, redundant constraints (each one the ties between the rows make from the
+  other constraints' rows: any one may go and nothing is freed; a two-row constraint only one of whose rows is implied is
+  not), free points and circles. A residual must keep a slope where a sketch is drawn: angles are held as angles (`atan2`,
+  within a quarter turn), never as a sine or cosine, which are flat a quarter turn off, so lines drawn exactly square could
+  not be made parallel; a length of nought is taken along `u`. A tangent whose touching point the constraints already put on
+  both (a line's end joined to an arc's, a point put on the line and the circle) is held as a radius square to the line, or
+  two radii in line: as a distance it is a double root there and the solve ends only near it. `to_mesh`/`update_mesh` give loose
+  lines, arcs as equal segments that `curve` recognises; no viewer tools and no `.ddls` lines yet), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
   (ear clipping; turn signs exact (`cross_2d`); each hole bridged to the outline by a cut checked clear of every edge, or joined with no cut at a corner it shares with the outline or a hole joined before it), `inspect` (solid checks and repair), `sheetmetal` (flat patterns), `printcheck` (3D print check: bed fit,
   filament, overhangs (a face resting all over on the bed or another part's top is none), thin walls by rays cast inward
   through a box tree of the triangles; parts are checked one by one, not joined), `scan` (3D scans: `PointCloud` with optional
