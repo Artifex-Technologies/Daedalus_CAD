@@ -2,7 +2,8 @@
 //!
 //! Each format implements [`MeshImporter`] and/or [`MeshExporter`]. `.ddls` (native.rs; `.daedalus` before it) is Daedalus's
 //! own; STEP (step.rs) holds a whole model too, groups and components as an assembly. formats.rs says where Save writes and
-//! what each format leaves out. Formats with
+//! what each format leaves out. Scans: a PLY file with faces opens as a mesh (ply.rs); its points, and those of an XYZ or PTS
+//! file (xyz.rs), are read as a point cloud by [`read_point_cloud`]. Formats with
 //! licensing or SDK constraints (DWG, SKP, FBX) belong in their own optional
 //! modules or crates so they can be feature-gated.
 
@@ -20,10 +21,12 @@ pub mod gltf;
 pub mod image_io;
 pub mod native;
 pub mod obj;
+pub mod ply;
 pub mod skp;
 pub mod step;
 pub mod stl;
 mod weld;
+pub mod xyz;
 
 #[derive(Debug)]
 pub enum IoError {
@@ -99,12 +102,23 @@ pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
         return finite_mesh(skp::read(&std::fs::read(path)?)?.flatten());
     }
     #[cfg_attr(not(feature = "fbx"), allow(unused_mut))]
-    let mut importers: Vec<&dyn MeshImporter> = vec![&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &step::Step];
+    let mut importers: Vec<&dyn MeshImporter> = vec![&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &step::Step, &ply::Ply];
     #[cfg(feature = "fbx")]
     importers.push(&fbx::Fbx);
     let importer =
         importers.iter().find(|i| i.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
     finite_mesh(importer.import(&std::fs::read(path)?)?)
+}
+
+/// Reads a scan as a point cloud, choosing the reader from the file extension: every vertex of a PLY file (with its colour
+/// and normal; its faces are left out), or the points of an XYZ or PTS file.
+pub fn read_point_cloud(path: &Path) -> Result<daedalus_core::scan::PointCloud, IoError> {
+    match extension(path).as_deref() {
+        Some("ply") => ply::read_points(&std::fs::read(path)?),
+        Some("xyz" | "pts") => xyz::read_points(&std::fs::read(path)?),
+        Some(e) => Err(IoError::Unsupported(format!(".{e} is not a point cloud Daedalus reads"))),
+        None => Err(IoError::Unsupported("no file extension".into())),
+    }
 }
 
 /// Opens a model: a `.ddls` or `.daedalus` file whole (groups, components, notes), a STEP file whole (its assembly as groups
@@ -449,6 +463,34 @@ mod tests {
         let (again, units) = open_scene_units(&path).unwrap();
         assert_eq!(units, Some(Units::FeetInches));
         assert!((len(&again) - 0.254).abs() < 1e-9);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scans_open_by_their_ending() {
+        let dir = std::env::temp_dir().join(format!("daedalus-scans-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n";
+        let points = "0 0 0\n1 0 0\n0 1 0\n";
+        let files = [
+            ("mesh.PLY", format!("{header}element face 1\nproperty list uchar int vertex_indices\nend_header\n{points}3 0 1 2\n")),
+            ("points.ply", format!("{header}end_header\n{points}")),
+            ("points.xyz", points.to_string()),
+            ("points.pts", format!("3\n{}", points.replace('\n', " 0 255 0 0\n"))),
+        ];
+        for (name, text) in &files {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let cloud = read_point_cloud(&path).unwrap();
+            assert_eq!(cloud.positions, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "{name}");
+        }
+        assert_eq!(read_point_cloud(&dir.join("points.pts")).unwrap().colours, Some(vec![[255, 0, 0]; 3]));
+        // a PLY with faces opens as a model; one of points only, and XYZ and PTS, do not
+        let (scene, _) = open_scene_units(&dir.join("mesh.PLY")).unwrap();
+        assert_eq!(scene.root.mesh.faces, vec![vec![0, 1, 2]]);
+        assert!(open_scene(&dir.join("points.ply")).unwrap_err().to_string().contains("point cloud"));
+        assert!(import_mesh(&dir.join("points.xyz")).is_err());
+        assert!(read_point_cloud(&dir.join("model.stl")).unwrap_err().to_string().contains("not a point cloud"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

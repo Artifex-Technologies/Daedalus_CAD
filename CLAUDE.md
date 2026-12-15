@@ -56,10 +56,17 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 ### Layout
 - `crates/daedalus-core`: `Mesh` (interchange, `pick_face`, `edges`), `HalfEdgeMesh` (topology, `push_pull`,
   `split_face`, `erase_face`), `Model` (document + undo/redo), `merge` (coplanar faces), `sketch` (workplanes and shapes), `split` (`SplitCache`: the geometry being edited split into triangles and edges, kept between edits so an edit splits only the faces it changed, found by their identity; measure with `cargo test --release -p daedalus-core --test split_bench -- --ignored --nocapture`), `triangulate`
-  (ear clipping), `inspect` (solid checks and repair), `sheetmetal` (flat patterns)
+  (ear clipping), `inspect` (solid checks and repair), `sheetmetal` (flat patterns), `scan` (3D scans: `PointCloud` with optional
+  colours and normals; `crop`, `remove_base` (RANSAC plane, then what is near or under it), `remove_outliers` (statistical, k
+  nearest), `thin` (voxel grid, averaged), `estimate_normals` (PCA, turned along a minimum spanning tree as Hoppe et al., each
+  piece then facing out, or up when it has no clear outside), `ball_pivot` (Bernardini et al. 1999, from the paper) with
+  `ball_radius` from the spacing; each a pure function, neighbours from a private k-d tree, RANSAC's draws from a fixed LCG so
+  every run is the same; tested on synthetic scans of a cylinder)
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
-  invisible "Soft edges" layer; STL, OBJ, DXF, DAE; FBX meshes in `fbx.rs` behind the `fbx` feature, off by default), `formats.rs` (where Save writes, what each format leaves out),
+  invisible "Soft edges" layer; STL, OBJ, DXF, DAE; FBX meshes in `fbx.rs` behind the `fbx` feature, off by default; PLY in
+  `ply.rs`, a file with faces as a mesh, a file of points refused there), `read_point_cloud` (scans as a `PointCloud`: PLY's
+  vertices, `xyz.rs` for XYZ and PTS), `formats.rs` (where Save writes, what each format leaves out),
   `dxf2d` (flat-pattern DXF), images/PSD
 - `crates/daedalus-app`: CLI (`inspect`, `flatten`, stats)
 - `crates/daedalus-sheet`: exact solids (B-rep) on SolidCraft's kernel (MIT/Apache, git dependency pinned to commit

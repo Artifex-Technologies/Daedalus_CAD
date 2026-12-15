@@ -22,7 +22,8 @@ laser/waterjet and bending services). SketchUp's tools and controls are the mode
 ## Layout
 - `daedalus-core`: `Mesh` (interchange), `HalfEdgeMesh` (topology checks, normals, `split_face`,
   `push_pull`, `erase_face`), `Model` (document with atomic undo/redo), `sketch` (workplanes,
-  rectangle, circle, polygon) and `triangulate` (ear clipping for concave faces)
+  rectangle, circle, polygon), `triangulate` (ear clipping for concave faces) and `scan` (3D scans: point clouds, their
+  clean-up and a mesh made of one)
 - `daedalus-io`: format importers/exporters behind `MeshImporter` / `MeshExporter`
 - `daedalus-app`: CLI that prints mesh stats
 - `daedalus-viewer`: the modeler (wgpu + egui). `cargo run -p daedalus-viewer [-- model.stl]`
@@ -146,6 +147,7 @@ no source from those projects is used.
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry)
 - Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study and each case's last result are saved in the `.ddls` and drawn again on opening (marked old when the part has changed)
+- 3D scans (in the core so far; the modeler does not show point clouds or offer these steps yet): point clouds read from PLY, XYZ and PTS files, cropped to a box, cleared of the table the object stood on (the plane holding the most points, found by RANSAC) and of outliers (points much farther from their nearest neighbours than the rest), thinned to one point per cell of a voxel grid, given normals (fitted to each point's neighbours and turned to agree across the surface) and made a mesh by ball pivoting (Bernardini et al. 1999), our own implementation from the paper
 
 Known limitations: no sheet layouts with vector PDF/DXF output.
 
@@ -168,6 +170,8 @@ highest stress is at the foot of the upright, and the bend is drawn larger so it
 | Daedalus (`.ddls`) | open + save | native, keeps everything: plain text, versioned (version 6 holds sheet-metal parts; version 7 records the units lengths are shown in when they are not metres, and opening the file shows them again; version 8 records what is hidden; version 11 records layers, what is on them and the saved scenes; version 12 records each face's identity, which stays with it through edits); `.daedalus`, its earlier name, still opens and saves under its own name |
 | SKP | import | through `tools/skp-convert` (OpenSKP, installed apart), which writes `.dskp` for Daedalus to read |
 | STEP (`.step`, `.stp`) | read (flat faces, cylinders, cones, spheres, tori) + write | what new models are saved as. AP214, our own reader and writer (`daedalus-io/src/step.rs`, from the standard): every face a plane with its holes, closed shells as solids and the rest as surfaces, loose lines as wireframe, soft edges in an invisible "Soft edges" layer, groups and components as an assembly (each written once), colours, units. Cylinders, cones, spheres and tori are read as triangles on the true surface with soft edges between them (circles stay circles); B-spline faces are made from their outline only, and other surfaces are named, not read yet. File > Export STEP for Fabrication writes sheet-metal parts exact (AP242, `daedalus-sheet`) |
+| PLY | import | ASCII and binary (little and big endian), read from Paul Bourke's description of the format: a file with faces opens as a mesh, each face painted its own colour or the mean of its corners' colours (vertex normals, and elements other than vertices and faces, are not kept); a PLY of points only is a point cloud, which the core reads with its colours and normals (`daedalus_io::read_point_cloud`) and the modeler does not open yet. Save writes a scan opened as a mesh beside it as STEP |
+| XYZ, PTS | read as a point cloud | text, a point per line: `x y z`, then a colour (`r g b`, 0 to 255 or 0 to 1) or a normal, or (PTS) `intensity r g b`, a count line before each scan; in metres; decimal commas are read too. Read by the core (`daedalus_io::read_point_cloud`); the modeler does not open point clouds yet |
 | DWG | not supported | LibreDWG is GPLv3, so isolate in an optional crate |
 | F3D/F3Z/CAM360 | blocked | no public spec; use STEP instead |
 | RBZ | not supported | needs a reimplementation of the public SketchUp Ruby API |
@@ -207,7 +211,7 @@ Files are meant to be shared, so they should not need Daedalus to be opened. Fil
 was opened in when Daedalus writes it (STEP, `.ddls`, OBJ, STL, DAE, DXF) and writes the file in place, with no dialog; a
 `.daedalus` file is saved back under its own name. A new model asks where, with STEP chosen to start with; `.ddls` (keeps
 everything), OBJ, STL, DAE and DXF are offered too. A SketchUp model (`.skp`, or `.dskp`) is saved beside itself as STEP,
-never over the `.skp`, and so is a STEP file Daedalus read only in part (surfaces it does not read); after that, Save goes to the file
+never over the `.skp`, and so are a PLY scan and a STEP file Daedalus read only in part (surfaces it does not read); after that, Save goes to the file
 chosen. When the format cannot hold everything, a notice says what was left out (STEP: notes, textures, Dynamic Component
 formulas, sheet-metal steps; STL: groups and components, colours, lines, the faces' shapes, the unit, and so on), with a
 button to save a full `.ddls` copy beside it too. File > Export STEP for Fabrication is something else: exact solids for a
@@ -217,7 +221,7 @@ shop (sheet-metal parts with true bends), leaving out what is not a closed solid
 first line, so it is readable, diffable and kept bit-exact. It holds lines, colours, groups and components, guides,
 dimensions, text, the section plane, the drawing axes, textures, Dynamic Components and sheet-metal parts. Opening a STEP
 file takes its length unit; what Daedalus does not read yet (some surfaces) is named in a notice. Open, Save As, Import
-(STEP, STL, OBJ, DXF, DAE) and Export use the desktop's own file dialog (Minos on the Yggdrasil desktop), or a file browser
+(STEP, STL, OBJ, DXF, DAE, PLY) and Export use the desktop's own file dialog (Minos on the Yggdrasil desktop), or a file browser
 built into the window where there is none. The title shows a dot while there are unsaved changes, and New, Open, Import or
 closing the window asks before throwing them away.
 

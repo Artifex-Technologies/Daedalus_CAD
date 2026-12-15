@@ -15,6 +15,7 @@ pub mod opening;
 pub mod profile;
 pub mod props;
 pub mod sandbox;
+pub mod scan;
 pub mod scene;
 pub mod section;
 pub mod sheetmetal;
