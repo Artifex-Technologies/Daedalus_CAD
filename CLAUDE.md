@@ -198,11 +198,23 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - STEP's curved faces (`daedalus-io/src/step/curved.rs`; B-splines in `step/nurbs.rs`, from Cox-de Boor): faces on cylinders,
   cones, spheres, tori, surfaces of revolution and extrusion, B-spline and offset surfaces are read as triangles on the true
   surface (24 segments a turn) with soft edges. Corners are found on the (u, v) plane, whole spheres and tori are cut open
-  clear of their holes, and the triangles are a constrained Delaunay triangulation. On a surface that closes on itself a
-  loop's way round and the face's sense say which side of the loop the face is, but the face lies inside a loop marked
-  `FACE_OUTER_BOUND` whichever way that loop runs (noted when it ran against the face), as on a plane. A B-spline face that
-  cannot be made on its surface is made from its outline (noted); another curved face that cannot be made is skipped, with
-  the reason.
+  clear of their holes and loops (a cut never runs over a loop), and the triangles are a constrained Delaunay
+  triangulation. A pair of loops round a surface's v (a torus's tube, a B-spline closed that way) is a band like a pair
+  round the axis; a loop through the point a B-spline patch is gathered to (collapsed on a u side and a v side) goes round
+  the patch's edge along the gathered sides. On a surface that closes on itself a loop's way round and the face's sense say
+  which side of the loop the face is, but the face lies inside a loop marked `FACE_OUTER_BOUND` whichever way that loop
+  runs (noted when it ran against the face), as on a plane. When the faces sharing that loop's edges run along them the
+  other way, the shell settles it once read (`Reader::settle`): the face is the side its sense says (the larger side, as a
+  sphere with one hole) when the shell then closes facing out of what it holds (into it when used turned); when it closes
+  facing in, the face's sense is the fault (turned, kept inside the loop, noted); when it does not close, inside, noted.
+  `RECTANGULAR_TRIMMED_SURFACE` and `CURVE_BOUNDED_SURFACE` are read on the surface they trim inside the face's loops; a
+  face with no loops on a rectangular trim is the rectangle the trim keeps (in the base surface's parameter units: angles
+  in the file's angle unit, lengths in its length unit), one with none on a curve-bounded surface, a trim of a trim or a
+  trim whose units cannot be told is skipped. A B-spline face that cannot be made on its surface is made from its outline
+  (noted); another curved face that cannot be made is skipped, with the reason. Loose B-splines of any degree come in as
+  segments (`Curve::run`), their ends at the file's points there so curves that meet join; a B-spline's corners (a knot
+  written as often as its degree, where the way in and the way out differ) are corners of its segments, on edges too. A
+  face used turned (`ORIENTED_FACE`, a shell used turned) has its loops turned with it.
 
 ### The window on Linux
 No system frame (Hyprland draws none): the menu bar is the title bar (drag to move, double-click to maximize, buttons at its
