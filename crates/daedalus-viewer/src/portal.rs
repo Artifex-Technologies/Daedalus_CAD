@@ -34,7 +34,7 @@ fn globs(f: Format) -> Vec<&'static str> {
 
 /// The filters offered, the first one selected: (label, glob patterns).
 fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
-    let models = vec!["*.ddls", "*.daedalus", "*.step", "*.stp", "*.skp", "*.dskp", "*.stl", "*.obj", "*.dxf", "*.dae"];
+    let models = vec!["*.ddls", "*.daedalus", "*.step", "*.stp", "*.skp", "*.dskp", "*.stl", "*.obj", "*.dxf", "*.dae", "*.ply"];
     match purpose {
         Purpose::Open => vec![
             ("Models Daedalus opens", models),
@@ -44,7 +44,7 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
             ("All files", vec!["*"]),
         ],
         Purpose::Import => vec![
-            ("STEP, STL, OBJ, DXF, COLLADA", vec!["*.step", "*.stp", "*.stl", "*.obj", "*.dxf", "*.dae"]),
+            ("STEP, STL, OBJ, DXF, COLLADA, PLY", vec!["*.step", "*.stp", "*.stl", "*.obj", "*.dxf", "*.dae", "*.ply"]),
             #[cfg(feature = "fbx")]
             ("FBX meshes (.fbx)", vec!["*.fbx"]),
             ("SketchUp models (.skp)", vec!["*.skp", "*.dskp"]),

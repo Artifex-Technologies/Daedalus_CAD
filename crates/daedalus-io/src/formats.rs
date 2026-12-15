@@ -4,8 +4,8 @@
 //! - a model is saved in the format it was opened in when Daedalus writes that format: STEP, the native `.ddls` (a
 //!   `.daedalus` file keeps its own name), OBJ, STL, DAE, DXF; Save writes it in place, with no dialog;
 //! - a new model asks where, STEP chosen to start with (`.ddls` keeps everything);
-//! - a model opened from a format Daedalus does not write (SketchUp's `.skp`, a `.dskp`) asks too, starting beside it with its
-//!   name and `.step`: the file it came from is never written over. Once saved, Save goes to the file chosen;
+//! - a model opened from a format Daedalus does not write (SketchUp's `.skp`, a `.dskp`, a PLY scan) asks too, starting beside
+//!   it with its name and `.step`: the file it came from is never written over. Once saved, Save goes to the file chosen;
 //! - so does a file Daedalus read only in part (a STEP file with curved faces, a DAE file with skins, animation or textures),
 //!   so what it did not read stays in that file.
 //!
@@ -241,6 +241,12 @@ mod tests {
             );
             assert_eq!(save_target(Some(Path::new(f)), true, true), ask(Some("/m"), "Sample 2.step", Format::Step));
         }
+    }
+
+    #[test]
+    fn a_scan_is_saved_beside_itself_as_step() {
+        assert_eq!(save_target(Some(Path::new("/m/vase.ply")), true, false), ask(Some("/m"), "vase.step", Format::Step));
+        assert_eq!(Format::of(Path::new("vase.PLY")), None, "Daedalus does not write PLY");
     }
 
     #[test]

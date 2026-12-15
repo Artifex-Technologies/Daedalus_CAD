@@ -44,7 +44,7 @@ impl Purpose {
     /// The file kinds it shows, the first being the default for a name typed without one.
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
-            Purpose::Open => &["ddls", "daedalus", "step", "stp", "skp", "dskp", "stl", "obj", "dxf", "dae"],
+            Purpose::Open => &["ddls", "daedalus", "step", "stp", "skp", "dskp", "stl", "obj", "dxf", "dae", "ply"],
             // the format it starts in first, then the others Save writes
             Purpose::SaveAs(Format::Step) => &["step", "stp", "ddls", "obj", "stl", "dae", "dxf", "glb", "gltf", "3mf", "daedalus"],
             Purpose::SaveAs(Format::Native) => &["ddls", "step", "stp", "obj", "stl", "dae", "dxf", "glb", "gltf", "3mf", "daedalus"],
@@ -56,9 +56,9 @@ impl Purpose {
             Purpose::SaveAs(Format::ThreeMf) => &["3mf", "step", "stp", "ddls", "obj", "stl", "dae", "dxf", "glb", "gltf", "daedalus"],
             Purpose::Copy => &["ddls"],
             #[cfg(not(feature = "fbx"))]
-            Purpose::Import => &["step", "stp", "stl", "obj", "dxf", "dae", "skp", "dskp"],
+            Purpose::Import => &["step", "stp", "stl", "obj", "dxf", "dae", "ply", "skp", "dskp"],
             #[cfg(feature = "fbx")]
-            Purpose::Import => &["step", "stp", "stl", "obj", "dxf", "dae", "fbx", "skp", "dskp"],
+            Purpose::Import => &["step", "stp", "stl", "obj", "dxf", "dae", "fbx", "ply", "skp", "dskp"],
             Purpose::Export => &["stl", "obj", "dxf", "dae", "glb", "gltf", "3mf"],
             Purpose::Texture => &["jpg", "jpeg", "png", "bmp"],
             Purpose::Step | Purpose::PartStep => &["step", "stp"],
