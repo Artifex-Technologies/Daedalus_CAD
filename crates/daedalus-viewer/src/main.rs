@@ -1797,8 +1797,8 @@ impl State {
         }
         let c = self.resolve_cursor();
         self.last_cursor = Some(c);
-        self.tools.hover(&c);
-        if self.tools.preview_mesh(&self.model).is_some() || self.tools.preview_instances().is_some() || self.highlight_changed() {
+        // a push just refused shows the model as it is (the last preview would look like it could be made)
+        if self.tools.hover_preview(&self.model, &c) || self.highlight_changed() {
             self.refresh();
         }
         self.window.request_redraw();
@@ -3186,7 +3186,8 @@ impl State {
             can_undo: self.model.can_undo(),
             can_redo: self.model.can_redo(),
             status: self.tools.status(),
-            message: self.message.as_deref(),
+            // why the push being dragged cannot be made there comes first: it is about where the mouse is now
+            message: self.tools.refusal().or(self.message.as_deref()),
             measure_label: label,
             measure_value: if self.typed.is_empty() { &current } else { &self.typed },
             typing: !self.typed.is_empty(),

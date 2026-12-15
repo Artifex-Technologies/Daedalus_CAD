@@ -428,6 +428,8 @@ enum Op {
         base: [f64; 3],
         normal: [f64; 3],
         distance: f64,
+        /// Why the push cannot be made at `distance` (the edit's own error), found by the preview, for the status bar.
+        refused: Option<String>,
     },
     /// 2 Point Arc: the ends `a` and `b` (once set), then the bulge toward the cursor.
     Arc2 {
@@ -1136,8 +1138,12 @@ impl Tools {
                     }
                 }
             }
-            Op::Push { base, normal, distance, .. } => {
+            Op::Push { base, normal, distance, refused, .. } => {
                 if let Some(d) = closest_on_line(*base, *normal, c.origin, c.dir) {
+                    // a reason belongs to the distance it was found at
+                    if d != *distance {
+                        *refused = None;
+                    }
                     *distance = d;
                 }
             }
@@ -1471,7 +1477,7 @@ impl Tools {
                 if let Some(Hit { face: Some(face), point, .. }) = c.hit {
                     let normal = model.mesh().face_normal(face);
                     if normal != [0.0; 3] {
-                        self.op = Op::Push { face, base: point, normal, distance: 0.0 };
+                        self.op = Op::Push { face, base: point, normal, distance: 0.0, refused: None };
                     }
                 }
             }
@@ -1730,8 +1736,9 @@ impl Tools {
         self.op = Op::Idle;
     }
 
-    /// Mesh to draw instead of the model while push/pull, Move, Rotate or Scale is live.
-    pub fn preview_mesh(&self, model: &Model) -> Option<HalfEdgeMesh> {
+    /// Mesh to draw instead of the model while push/pull, Move, Rotate or Scale is live. A push/pull the model refuses at the
+    /// distance it is dragged to shows none, and leaves the reason in [`Tools::refusal`].
+    pub fn preview_mesh(&mut self, model: &Model) -> Option<HalfEdgeMesh> {
         let moved = |verts: &[u32], f: &dyn Fn([f64; 3]) -> [f64; 3]| {
             let mut m = model.mesh().clone();
             for &v in verts {
@@ -1741,10 +1748,19 @@ impl Tools {
             }
             Some(m)
         };
-        match &self.op {
-            Op::Push { face, distance, .. } if *distance != 0.0 => {
+        match &mut self.op {
+            Op::Push { face, distance, refused, .. } if *distance != 0.0 => {
                 // the same edit as the commit, merge included
-                model.push_pull_preview(*face, *distance).ok()
+                match model.push_pull_preview(*face, *distance) {
+                    Ok(m) => {
+                        *refused = None;
+                        Some(m)
+                    }
+                    Err(e) => {
+                        *refused = Some(format!("Cannot push or pull this far: {e}."));
+                        None
+                    }
+                }
             }
             // Move with Ctrl: the faces stay, and a copy follows the mouse
             Op::Move { t, base, cursor: Some(c), .. } if self.copy && !t.faces.is_empty() => {
@@ -1766,6 +1782,25 @@ impl Tools {
             }
             _ => None,
         }
+    }
+
+    /// Why the push/pull being dragged cannot be made where it is now (found by [`Tools::preview_mesh`]), for the status bar;
+    /// None while it can, and once the drag is over.
+    pub fn refusal(&self) -> Option<&str> {
+        match &self.op {
+            Op::Push { refused, .. } => refused.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Mouse moved ([`Tools::hover`]): whether the view must be built again for what the tool shows of the model. It must
+    /// while a preview follows the mouse, and once when a push/pull is first refused (its last preview gives way to the
+    /// model as it is). While it stays refused the view stays as it is; only the reason in the status bar changes.
+    pub fn hover_preview(&mut self, model: &Model, c: &Cursor) -> bool {
+        let was_refused = self.refusal().is_some();
+        self.hover(c);
+        let preview = self.preview_mesh(model).is_some() || self.preview_instances().is_some();
+        preview || (!was_refused && self.refusal().is_some())
     }
 
     /// Guides to draw: the ones placed, plus the one Tape Measure or Protractor would place now.
@@ -3253,6 +3288,75 @@ mod tests {
             m.undo() && m.undo() && m.undo() && m.undo() && !m.can_undo(),
             "the pocket, the square, the box and the rectangle: nothing else was taken back"
         );
+    }
+
+    /// A 2 m box with a pocket 0.5 deep in its top, and Push/Pull started on the pocket's floor (at 1.5).
+    fn pushing_a_pocket_floor() -> (Model, Tools) {
+        let (mut m, _) = box_model();
+        m.add_outline(&[[0.5, 0.5, 2.0], [1.5, 0.5, 2.0], [1.5, 1.5, 2.0], [0.5, 1.5, 2.0]]).unwrap();
+        let inner = (0..m.mesh().face_count())
+            .find(|&f| m.mesh().face_vertices(f).len() == 4 && m.mesh().face_normal(f)[2] > 0.9 && m.mesh().face_holes(f).is_empty())
+            .unwrap();
+        let floor = m.push_pull(inner, -0.5).unwrap();
+        let (mut t, _) = with(Tool::PushPull);
+        let on_floor = Cursor {
+            origin: [1.0, 1.0, 10.0],
+            dir: [0.0, 0.0, -1.0],
+            hit: Some(Hit {
+                point: [1.0, 1.0, 1.5],
+                plane: Plane::from_point_normal([1.0, 1.0, 1.5], [0.0, 0.0, 1.0]).unwrap(),
+                face: Some(floor),
+                line: None,
+                instance: None,
+                snap: Snap::OnFace,
+            }),
+        };
+        t.click(&mut m, &on_floor).unwrap();
+        (m, t)
+    }
+
+    /// The mouse seen from the side at height `z`: the pocket's floor is dragged to that height (by `z` less 1.5).
+    fn from_the_side(z: f64) -> Cursor {
+        Cursor { origin: [1.0, -10.0, z], dir: [0.0, 1.0, 0.0], hit: None }
+    }
+
+    #[test]
+    fn a_push_dragged_to_a_refused_distance_says_why() {
+        let (m, mut t) = pushing_a_pocket_floor();
+        // down 0.5: a deeper pocket, shown, nothing refused
+        t.hover(&from_the_side(1.0));
+        assert!(t.preview_mesh(&m).is_some());
+        assert_eq!(t.refusal(), None);
+        // down 5, out through the bottom: no preview, and the reason for the status bar
+        t.hover(&from_the_side(-3.5));
+        assert!(t.preview_mesh(&m).is_none());
+        let why = t.refusal().expect("a reason to show").to_string();
+        assert!(why.contains(&daedalus_core::TopologyError::PushedThrough.to_string()), "{why}");
+        // back to a distance that works: the reason goes
+        t.hover(&from_the_side(1.0));
+        assert!(t.preview_mesh(&m).is_some());
+        assert_eq!(t.refusal(), None);
+        // and with the push given up
+        t.hover(&from_the_side(-3.5));
+        t.preview_mesh(&m);
+        assert!(t.refusal().is_some());
+        t.cancel();
+        assert_eq!(t.refusal(), None);
+    }
+
+    #[test]
+    fn a_push_that_stays_refused_builds_the_view_again_only_when_first_refused() {
+        let (m, mut t) = pushing_a_pocket_floor();
+        // a deeper pocket follows the mouse
+        assert!(t.hover_preview(&m, &from_the_side(1.0)));
+        // out through the bottom: the last preview gives way to the model as it is
+        assert!(t.hover_preview(&m, &from_the_side(-3.5)));
+        // further out, still refused: the view stays as it is, only the reason is found again
+        assert!(!t.hover_preview(&m, &from_the_side(-4.0)));
+        assert!(t.refusal().is_some());
+        // back to a pocket: its preview is drawn
+        assert!(t.hover_preview(&m, &from_the_side(1.0)));
+        assert_eq!(t.refusal(), None);
     }
 
     #[test]
