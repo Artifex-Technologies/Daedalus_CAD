@@ -40,7 +40,8 @@ pub fn triangulate(positions: &[[f64; 3]], ring: &[u32]) -> Vec<[u32; 3]> {
 }
 
 /// Triangulates a face with holes, the holes left open. Each hole is joined to the outline by a bridge (a cut walked there
-/// and back), the hole reaching furthest along the face first, so the face becomes one outline for ear clipping.
+/// and back), the hole reaching furthest along the face first, so the face becomes one outline for ear clipping; a hole that
+/// shares a corner with the outline, or with a hole joined before it, is joined at that corner instead, with no bridge.
 pub fn triangulate_with_holes(positions: &[[f64; 3]], outer: &[u32], holes: &[Vec<u32>]) -> Vec<[u32; 3]> {
     if outer.len() < 3 {
         return Vec::new();
@@ -49,9 +50,10 @@ pub fn triangulate_with_holes(positions: &[[f64; 3]], outer: &[u32], holes: &[Ve
     without_folds(clip(&ring, &pts, 1.0))
 }
 
-/// Takes out each triangle that comes with the same triangle turned round. A hole that touches another hole (or the outline)
-/// at a corner can make the bridged outline fold back over the hole, and clipping it gives such a pair: the two cancel out,
-/// cover nothing of the face, and drawn they would fill part of the hole.
+/// Takes out each triangle that comes with the same triangle turned round. A hole that touches the outline at a corner from
+/// outside the face (loops that do not make a proper face, as overlapping outlines drawn in a profile can give) can make the
+/// bridged outline fold back over the hole, and clipping it gives such a pair: the two cancel out, cover nothing of the face,
+/// and drawn they would fill part of the hole.
 fn without_folds(tris: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
     // a triangle as its corners from the lowest, the way round kept: a turned one is the same with the other two swapped
     let canon = |t: [u32; 3]| {
@@ -79,8 +81,8 @@ fn without_folds(tris: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
     out
 }
 
-/// The outline of a face with holes with every hole joined to it by a bridge (see [`triangulate_with_holes`]), and its
-/// points flattened (counter-clockwise).
+/// The outline of a face with holes with every hole joined to it (see [`triangulate_with_holes`]), and its points flattened
+/// (counter-clockwise).
 fn bridged(positions: &[[f64; 3]], outer: &[u32], holes: &[Vec<u32>]) -> (Vec<u32>, Vec<[f64; 2]>) {
     let (ax, ay) = match dominant_axis(newell(positions, outer)) {
         0 => (1, 2),
@@ -98,7 +100,9 @@ fn bridged(positions: &[[f64; 3]], outer: &[u32], holes: &[Vec<u32>]) -> (Vec<u3
         let q = flat(v);
         [q[0] * mirror, q[1]]
     };
+    // the outline as it grows, and its points
     let mut ring: Vec<u32> = outer.to_vec();
+    let mut at: Vec<[f64; 2]> = ring.iter().map(|&v| pt(v)).collect();
     let mut hs: Vec<Vec<u32>> = holes
         .iter()
         .filter(|h| h.len() >= 3)
@@ -112,14 +116,49 @@ fn bridged(positions: &[[f64; 3]], outer: &[u32], holes: &[Vec<u32>]) -> (Vec<u3
         .collect();
     let reach = |h: &Vec<u32>| h.iter().map(|&v| pt(v)[0]).fold(f64::MIN, f64::max);
     hs.sort_by(|a, b| reach(b).total_cmp(&reach(a)));
-    for h in hs {
+    // the holes through each vertex that two loops share (holes touching each other or the outline at a corner)
+    let mut through: Vec<(u32, usize)> =
+        outer.iter().map(|&v| (v, usize::MAX)).chain(hs.iter().enumerate().flat_map(|(i, h)| h.iter().map(move |&v| (v, i)))).collect();
+    through.sort_unstable();
+    through.dedup();
+    let touching: std::collections::HashMap<u32, Vec<usize>> = through
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|w| w.len() > 1)
+        .map(|w| (w[0].0, w.iter().filter(|e| e.1 != usize::MAX).map(|e| e.1).collect()))
+        .collect();
+    let mut done = vec![false; hs.len()];
+    // the loops just joined (None: the outline), whose shared corners may hold holes still to join
+    let mut fresh: Vec<Option<usize>> = if touching.is_empty() { Vec::new() } else { vec![None] };
+    let mut next = 0;
+    loop {
+        // a hole touching the outline as it is so far (a corner both run through) is joined there, with no bridge: bridged
+        // elsewhere, the outline would pass that corner once along each loop, and the face's two corners there would overlap
+        while let Some(l) = fresh.pop() {
+            for &v in l.map_or(outer, |i| hs[i].as_slice()) {
+                for &j in touching.get(&v).map_or(&[][..], Vec::as_slice) {
+                    if !done[j] && join_at(&mut ring, &mut at, &hs[j], v, &pt) {
+                        done[j] = true;
+                        fresh.push(Some(j));
+                    }
+                }
+            }
+        }
+        // then the hole reaching furthest along x of those left, bridged
+        while next < hs.len() && done[next] {
+            next += 1;
+        }
+        let Some(h) = hs.get(next) else { break };
+        done[next] = true;
+        if !touching.is_empty() {
+            fresh.push(Some(next));
+        }
         // M: the hole's corner furthest along x
         let mi = (0..h.len()).max_by(|&a, &b| pt(h[a])[0].total_cmp(&pt(h[b])[0])).expect("three corners");
         let m = pt(h[mi]);
+        let n = ring.len();
         // the nearest edge of the outline (holes joined so far included) met by a ray from M along +x
         let mut hit: Option<(f64, usize)> = None;
-        for i in 0..ring.len() {
-            let (a, b) = (pt(ring[i]), pt(ring[(i + 1) % ring.len()]));
+        for (i, (&a, &b)) in at.iter().zip(at.iter().cycle().skip(1)).enumerate() {
             if (a[1] - m[1]) * (b[1] - m[1]) > 0.0 || a[1] == b[1] {
                 continue;
             }
@@ -129,27 +168,31 @@ fn bridged(positions: &[[f64; 3]], outer: &[u32], holes: &[Vec<u32>]) -> (Vec<u3
             }
         }
         let pi = match hit {
+            // the ray meets the edge at its end: that corner itself (the triangle M, I, P has no area, and the corners
+            // further along the ray would all count as blocking it)
+            Some((_, i)) if at[i][1] == m[1] => i,
+            Some((_, i)) if at[(i + 1) % n][1] == m[1] => (i + 1) % n,
             Some((x, i)) => {
-                let j = (i + 1) % ring.len();
+                let j = (i + 1) % n;
                 // the end of that edge further along x, unless another corner inside the triangle M, I, P would block the
                 // bridge: then the one of those at the smallest angle from the ray
-                let p = if pt(ring[i])[0] >= pt(ring[j])[0] { i } else { j };
-                let (pp, ip) = (pt(ring[p]), [x, m[1]]);
-                let blocking = (0..ring.len())
-                    .filter(|&k| k != p && ring[k] != ring[p] && pt(ring[k])[0] > m[0] && in_triangle(pt(ring[k]), m, ip, pp))
-                    .min_by(|&a, &b| {
+                let p = if at[i][0] >= at[j][0] { i } else { j };
+                let (pp, ip) = (at[p], [x, m[1]]);
+                let blocking = (0..n).filter(|&k| k != p && ring[k] != ring[p] && at[k][0] > m[0] && in_triangle(at[k], m, ip, pp)).min_by(
+                    |&a, &b| {
                         let ang = |k: usize| {
-                            let q = pt(ring[k]);
+                            let q = at[k];
                             ((q[1] - m[1]).abs() / (q[0] - m[0]), (q[0] - m[0]).powi(2) + (q[1] - m[1]).powi(2))
                         };
                         ang(a).partial_cmp(&ang(b)).unwrap_or(std::cmp::Ordering::Equal)
-                    });
+                    },
+                );
                 blocking.unwrap_or(p)
             }
             // nothing to the right (a hole touching the outline): the nearest corner
-            None => (0..ring.len())
+            None => (0..n)
                 .min_by(|&a, &b| {
-                    let d = |k: usize| (pt(ring[k])[0] - m[0]).powi(2) + (pt(ring[k])[1] - m[1]).powi(2);
+                    let d = |k: usize| (at[k][0] - m[0]).powi(2) + (at[k][1] - m[1]).powi(2);
                     d(a).total_cmp(&d(b))
                 })
                 .expect("an outline"),
@@ -158,19 +201,76 @@ fn bridged(positions: &[[f64; 3]], outer: &[u32], holes: &[Vec<u32>]) -> (Vec<u3
         // toward M, or the new bridge would cross the old one
         let pi = {
             let v = ring[pi];
-            let copies: Vec<usize> = (0..ring.len()).filter(|&k| ring[k] == v).collect();
-            let len = ring.len();
-            copies.iter().copied().find(|&k| in_cone(pt(ring[(k + len - 1) % len]), pt(ring[k]), pt(ring[(k + 1) % len]), m)).unwrap_or(pi)
+            let copies: Vec<usize> = (0..n).filter(|&k| ring[k] == v).collect();
+            copies.iter().copied().find(|&k| in_cone(at[(k + n - 1) % n], at[k], at[(k + 1) % n], m)).unwrap_or(pi)
         };
-        let mut joined = Vec::with_capacity(ring.len() + h.len() + 2);
+        // where two edges meet the ray within rounding of each other (a hole a hair from another), the rounded meeting points
+        // can pick the wrong one: a bridge that is not clear goes to the nearest corner right of M that is
+        let pi = if clear(&at, m, pi) {
+            pi
+        } else {
+            let d = |k: usize| (at[k][0] - m[0]).powi(2) + (at[k][1] - m[1]).powi(2);
+            let mut right: Vec<usize> = (0..n).filter(|&k| at[k][0] > m[0]).collect();
+            right.sort_by(|&a, &b| d(a).total_cmp(&d(b)).then(a.cmp(&b)));
+            right.into_iter().find(|&k| clear(&at, m, k)).unwrap_or(pi)
+        };
+        // the hole from M round to M again, between the bridge's two sides
+        let walk: Vec<u32> = h[mi..].iter().chain(&h[..mi]).copied().chain([h[mi]]).collect();
+        let mut joined = Vec::with_capacity(n + walk.len());
         joined.extend_from_slice(&ring[..=pi]);
-        joined.extend(h[mi..].iter().chain(&h[..mi]).copied());
-        joined.push(h[mi]);
+        joined.extend_from_slice(&walk);
         joined.extend_from_slice(&ring[pi..]);
-        ring = joined;
+        let mut joined_at = Vec::with_capacity(joined.len());
+        joined_at.extend_from_slice(&at[..=pi]);
+        joined_at.extend(walk.iter().map(|&v| pt(v)));
+        joined_at.extend_from_slice(&at[pi..]);
+        (ring, at) = (joined, joined_at);
     }
-    let pts: Vec<[f64; 2]> = ring.iter().map(|&v| pt(v)).collect();
-    (ring, pts)
+    (ring, at)
+}
+
+/// Joins `hole` (clockwise, its points from `pt`) into the outline `ring` (points `at`) at vertex `v`, which both run through:
+/// at the place of `v` in the outline whose corner holds the hole's corner there, the hole is walked from `v` round to `v`
+/// again. False, and nothing changed, when no place of `v` holds it.
+fn join_at(ring: &mut Vec<u32>, at: &mut Vec<[f64; 2]>, hole: &[u32], v: u32, pt: &impl Fn(u32) -> [f64; 2]) -> bool {
+    let (n, m) = (ring.len(), hole.len());
+    let place = (0..n).filter(|&k| ring[k] == v).find_map(|k| {
+        let (prev, here, next) = (at[(k + n - 1) % n], at[k], at[(k + 1) % n]);
+        let holds = |j: usize| in_cone(prev, here, next, pt(hole[(j + 1) % m])) && in_cone(prev, here, next, pt(hole[(j + m - 1) % m]));
+        (0..m).find(|&j| hole[j] == v && holds(j)).map(|j| (k, j))
+    });
+    let Some((k, j)) = place else { return false };
+    let walk: Vec<u32> = hole[j + 1..].iter().chain(&hole[..j]).copied().chain([v]).collect();
+    at.splice(k + 1..k + 1, walk.iter().map(|&w| pt(w)));
+    ring.splice(k + 1..k + 1, walk);
+    true
+}
+
+/// Whether a bridge from M (at `m`) to the corner at place `p` of an outline with points `at` is clear: it leaves that
+/// corner into the face (M lies in the corner, unless the two are one point: a hole touching the outline there through a
+/// vertex of its own), and it crosses no edge of the outline and runs through no other corner of it.
+fn clear(at: &[[f64; 2]], m: [f64; 2], p: usize) -> bool {
+    let n = at.len();
+    let q = at[p];
+    if q == m {
+        return true;
+    }
+    if !in_cone(at[(p + n - 1) % n], q, at[(p + 1) % n], m) {
+        return false;
+    }
+    let (lo, hi) = ([m[0].min(q[0]), m[1].min(q[1])], [m[0].max(q[0]), m[1].max(q[1])]);
+    let apart = |x: f64, y: f64| (x > 0.0 && y < 0.0) || (x < 0.0 && y > 0.0);
+    let ahead =
+        |c: [f64; 2], from: [f64; 2], to: [f64; 2]| (c[0] - from[0]) * (to[0] - from[0]) + (c[1] - from[1]) * (to[1] - from[1]) > 0.0;
+    at.iter().zip(at.iter().cycle().skip(1)).all(|(&a, &b)| {
+        // an edge clear of the bridge's box cannot meet it
+        if a[0].max(b[0]) < lo[0] || a[0].min(b[0]) > hi[0] || a[1].max(b[1]) < lo[1] || a[1].min(b[1]) > hi[1] {
+            return true;
+        }
+        let (sa, sb) = (cross_2d(m, q, a), cross_2d(m, q, b));
+        let on_bridge = sa == 0.0 && a != m && a != q && ahead(a, m, q) && ahead(a, q, m);
+        !on_bridge && !(apart(sa, sb) && apart(cross_2d(a, b, m), cross_2d(a, b, q)))
+    })
 }
 
 /// Whether point `b` lies in the open corner at `a` between its neighbours `prev` and `next`, the outline running
@@ -321,13 +421,12 @@ fn ears_fast(ring: &[u32], pts: &[[f64; 2]], orientation: f64, kind: Ring) -> (V
             // the test ears_plain makes
             let (a, c) = (prev[b], next[b]);
             let (pa, pb, pc) = (pts[a], pts[b], pts[c]);
-            let area2 = cross_2d(pa, pb, pc);
-            let turn = area2 * orientation;
+            let turn = cross_2d(pa, pb, pc) * orientation;
             state[b] = if turn <= 0.0 {
                 Ear::Reflex
             } else {
                 let blocks = |p: usize| alive[p] && !kind.corner(ring, p, a, b, c) && in_triangle(pts[p], pa, pb, pc);
-                let found = match grid.as_ref().and_then(|g| g.near(pa, pb, pc, area2)) {
+                let found = match grid.as_ref().and_then(|g| g.near(pa, pb, pc)) {
                     Some(mut near) => near.find(|&p| blocks(p)),
                     None => {
                         let mut v = head;
@@ -404,11 +503,9 @@ fn ears_fast(ring: &[u32], pts: &[[f64; 2]], orientation: f64, kind: Ring) -> (V
 
 /// Points further than this from the origin keep a ring out of the [`Grid`] (no product of two coordinates may overflow).
 const GRID_REACH: f64 = 1e100;
-/// A triangle smaller than this across is tested against every corner (underflow is not worth bounding).
+/// A triangle smaller than this across is tested against every corner (far below it, products in the turn signs could
+/// underflow, where even [`cross_2d`] is not exact; not worth bounding).
 const GRID_SMALLEST: f64 = 1e-100;
-/// A triangle thinner than this (twice its area over the square of its size) is tested against every corner: see
-/// [`Grid::near`]. 2^-29, which is 2^24 times the precision of a double.
-const GRID_SLIVER: f64 = 1.0 / 536_870_912.0;
 
 /// A ring's points sorted into square cells, so the corners near a triangle are found without looking at all of them.
 struct Grid {
@@ -478,33 +575,20 @@ impl Grid {
         (((y - self.lo[1]) * self.inv) as isize).clamp(0, self.rows as isize - 1) as usize
     }
 
-    /// The points (places in the ring) in the cells round triangle `a`, `b`, `c` (`area2`: twice its area as `cross_2d`
-    /// works it out): every point for which `in_triangle` can come out true, and some more. None for a sliver or a speck,
-    /// which is then tested against every point.
-    ///
-    /// Why no other point can come out inside: write `w` for the triangle's size (the longer side of its box), `T` for twice
-    /// its true area (at least `2^23 u w^2` when the rounded one passes the test here; u = 2^-53, the precision of a double),
-    /// and take a point at distance `d` outside the box. Each of `in_triangle`'s three cross products comes out within
-    /// `E <= 4u (|dx1 dy2| + |dy1 dx2|) <= 8u w (d + w)` of its true value (coordinates within `GRID_REACH`: no overflow;
-    /// underflow is negligible above `GRID_SMALLEST`), and the three true values add up to `T`. For none of the three to come
-    /// out on the other side, either all are above `-E` (the point's barycentric coordinates are then all above `-E/T`,
-    /// which keeps it within `9 E w / T <= 1e-5 (d + w)` of the triangle, so `d` is at most about `1e-5 w` and the point is
-    /// that close to the triangle itself), or all are below `E` (which needs `T <= 3E`: impossible within `2w` of the box,
-    /// and further out the largest of the three grows faster than `E` does). So the cells looked at are those within a
-    /// thousandth of `w` of the triangle: row by row, the columns the triangle spans in that row (both grown by that), and
-    /// one cell more each way; not the whole of its box, which a long thin triangle mostly does not cover.
-    fn near(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2], area2: f64) -> Option<impl Iterator<Item = usize> + '_> {
+    /// The points (places in the ring) in the cells round triangle `a`, `b`, `c` (one with an area): every point inside it or
+    /// on its sides, the only ones for which `in_triangle` (its signs exact) comes out true, and some more. None for a speck,
+    /// which is then tested against every point. Row by row, the columns the triangle spans in that row's band, both grown by
+    /// more than rounding can move a point out of its cell, and one cell more each way; not the whole of its box, which a long
+    /// thin triangle mostly does not cover.
+    fn near(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<impl Iterator<Item = usize> + '_> {
         let (x0, x1) = (a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]));
         let (y0, y1) = (a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]));
-        let w = (x1 - x0).max(y1 - y0);
-        if !(w >= GRID_SMALLEST && area2.abs() >= GRID_SLIVER * w * w) {
+        if (x1 - x0).max(y1 - y0) < GRID_SMALLEST {
             return None;
         }
-        // a thousandth of its size, and more than the rounding of the coordinates themselves
-        let r = w * 1e-3 + x0.abs().max(x1.abs()).max(y0.abs()).max(y1.abs()) * 1e-12;
-        let (c0, c1) = (self.col(x0 - r).saturating_sub(1), (self.col(x1 + r) + 1).min(self.cols - 1));
-        let (r0, r1) = (self.row(y0 - r).saturating_sub(1), (self.row(y1 + r) + 1).min(self.rows - 1));
-        let grow = r + self.loose;
+        let grow = self.loose;
+        let (c0, c1) = (self.col(x0 - grow).saturating_sub(1), (self.col(x1 + grow) + 1).min(self.cols - 1));
+        let (r0, r1) = (self.row(y0 - grow).saturating_sub(1), (self.row(y1 + grow) + 1).min(self.rows - 1));
         Some((r0..=r1).flat_map(move |row| {
             let (lo, hi) = self.across(row, grow, [(a, b), (b, c), (c, a)]);
             let (from, to) =
@@ -572,8 +656,50 @@ fn signed_area_2d(pts: &[[f64; 2]]) -> f64 {
     s * 0.5
 }
 
-fn cross_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+/// Twice the signed area of the triangle `a`, `b`, `c` (positive when it runs counter-clockwise), its sign exact: zero only
+/// for corners exactly in a line. Worked out in floating point it is right unless it comes out within its rounding error of
+/// zero (the bound from Shewchuk's paper on robust geometric predicates), which only corners nearly in a line do; those are
+/// summed exactly instead. A rounded sign there can say a corner lies on one side of a line for one triangle and on the
+/// other side for the triangle across it, and clipping then cuts triangles that overlap.
+pub(crate) fn cross_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    let l = (b[0] - a[0]) * (c[1] - a[1]);
+    let r = (b[1] - a[1]) * (c[0] - a[0]);
+    let det = l - r;
+    // (products of opposite signs, or one of them zero, always pass)
+    if det.abs() >= CROSS_ERROR * (l.abs() + r.abs()) {
+        return det;
+    }
+    exact_cross(a, b, c)
+}
+
+/// How far [`cross_2d`]'s rounded value can be off, as a share of the sum of its two products' sizes: (3 + 16u) u, u = 2^-53.
+const CROSS_ERROR: f64 = (3.0 + 16.0 * f64::EPSILON / 2.0) * f64::EPSILON / 2.0;
+
+/// [`cross_2d`] summed exactly: its six products of coordinates, each split into its rounded value and the rounding error
+/// (a fused multiply-add gives that exactly), added up as an expansion (numbers that do not overlap, in increasing size,
+/// whose sum is exact); its sign is the sign of its largest part.
+#[cold]
+#[inline(never)]
+fn exact_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    let products = [(b[0], c[1]), (-b[0], a[1]), (-a[0], c[1]), (-b[1], c[0]), (b[1], a[0]), (a[1], c[0])];
+    let mut parts = [0.0f64; 12];
+    let mut n = 0;
+    for (x, y) in products {
+        let p = x * y;
+        for v in [x.mul_add(y, -p), p] {
+            // Grow-Expansion: v added to the parts so far, each rounding error kept as a part of its own
+            let mut q = v;
+            for part in &mut parts[..n] {
+                let s = q + *part;
+                let back = s - q;
+                *part = (q - (s - back)) + (*part - back);
+                q = s;
+            }
+            parts[n] = q;
+            n += 1;
+        }
+    }
+    parts.iter().rev().copied().find(|&v| v != 0.0).unwrap_or(0.0)
 }
 
 /// Inclusive point-in-triangle test, independent of the triangle's winding.
@@ -976,5 +1102,29 @@ mod tests {
         let polygon = |n: f64, r: f64| 0.5 * n * r * r * (std::f64::consts::TAU / n).sin();
         let want = polygon(2000.0, 10.0) - polygon(1500.0, 6.0);
         assert!((area_3d(&positions, &tris) - want).abs() < 1e-9 * want, "{} against {want}", area_3d(&positions, &tris));
+    }
+
+    #[test]
+    fn the_turn_of_corners_nearly_in_a_line_has_its_exact_sign() {
+        // a corner a few units of rounding from (0.5, 0.5), then (12, 12) and (24, 24) (Kettner and others' classroom
+        // example): rounded, the turn comes out with the wrong sign, or none, for many of them. The exact one is worked out
+        // in whole numbers of units of rounding (2^-53).
+        let u = f64::EPSILON / 2.0;
+        let units = |v: f64| (v / u) as i128;
+        let (q, r) = ([12.0, 12.0], [24.0, 24.0]);
+        let mut rounded_wrong = 0;
+        for i in 0..64 {
+            for j in 0..64 {
+                let p = [0.5 + i as f64 * u, 0.5 + j as f64 * u];
+                let exact =
+                    (units(q[0]) - units(p[0])) * (units(r[1]) - units(p[1])) - (units(q[1]) - units(p[1])) * (units(r[0]) - units(p[0]));
+                assert_eq!(cross_2d(p, q, r).partial_cmp(&0.0), Some(exact.cmp(&0)), "{p:?}");
+                let rounded = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+                if rounded.partial_cmp(&0.0) != Some(exact.cmp(&0)) {
+                    rounded_wrong += 1;
+                }
+            }
+        }
+        assert!(rounded_wrong > 0, "rounding alone gets some wrong");
     }
 }
