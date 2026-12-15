@@ -102,7 +102,7 @@ fn main() {
     m.edit_notes(|n| {
         n.labels.clear();
         n.dims.clear();
-        n.add_section([0.0, 2.6, 0.0], [0.0, -1.0, 0.0]);
+        daedalus_core::scene::add_section(&mut n.sections, [0.0, 2.6, 0.0], [0.0, -1.0, 0.0]);
     });
     daedalus_io::save_scene(&m.document(), &out.join("house-section.daedalus")).unwrap();
     // the same house in brick, with a tiled roof

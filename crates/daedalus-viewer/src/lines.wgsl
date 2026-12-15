@@ -3,13 +3,14 @@ struct Uniforms {
     light: vec4<f32>,
     // x: face style (0 shaded, 1 hidden line, 2 X-ray); y, z: viewport size in pixels; w: line width in pixels
     style: vec4<f32>,
-    // Section Plane: xyz the normal of the side cut away, w the offset; all zero when there is none
+    // the model's own section plane, which cuts everything: xyz the normal of the side cut away, w the offset; all zero
+    // when there is none
     section: vec4<f32>,
 };
 
-// whether a world point lies on the side the section plane cuts away
-fn cut_away(p: vec3<f32>) -> bool {
-    return dot(u.section.xyz, u.section.xyz) > 0.5 && dot(p, u.section.xyz) > u.section.w;
+// whether a world point lies on the side a section plane (as u.section is given) cuts away
+fn beyond(plane: vec4<f32>, p: vec3<f32>) -> bool {
+    return dot(plane.xyz, plane.xyz) > 0.5 && dot(p, plane.xyz) > plane.w;
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -21,8 +22,10 @@ struct SegmentIn {
     @builtin(vertex_index) corner: u32,
     @location(0) a: vec3<f32>,
     @location(1) color_a: vec4<f32>,
-    @location(2) b: vec3<f32>,
-    @location(3) color_b: vec4<f32>,
+    // the section plane of the group round the line that cuts it (zero: none; the same at both ends)
+    @location(2) cut_a: vec4<f32>,
+    @location(3) b: vec3<f32>,
+    @location(4) color_b: vec4<f32>,
 };
 
 struct VertexOut {
@@ -31,6 +34,7 @@ struct VertexOut {
     // distance from the middle of the line, in pixels
     @location(1) across: f32,
     @location(2) world: vec3<f32>,
+    @location(3) cut: vec4<f32>,
 };
 
 @vertex
@@ -44,6 +48,7 @@ fn vs_main(in: SegmentIn) -> VertexOut {
         out.color = vec4<f32>(0.0);
         out.across = 0.0;
         out.world = vec3<f32>(0.0);
+        out.cut = vec4<f32>(0.0);
         return out;
     }
     if (pa.z < 0.0) {
@@ -77,6 +82,7 @@ fn vs_main(in: SegmentIn) -> VertexOut {
     out.color = mix(in.color_a, in.color_b, end);
     out.across = side * half;
     out.world = mix(in.a, in.b, end);
+    out.cut = in.cut_a;
     return out;
 }
 
@@ -87,7 +93,7 @@ fn coverage(across: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    if (cut_away(in.world)) {
+    if (beyond(u.section, in.world) || beyond(in.cut, in.world)) {
         discard;
     }
     let a = coverage(in.across);
@@ -100,7 +106,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 // Back Edges: grey dashes (the dash follows the screen position)
 @fragment
 fn fs_dashed(in: VertexOut) -> @location(0) vec4<f32> {
-    if (cut_away(in.world)) {
+    if (beyond(u.section, in.world) || beyond(in.cut, in.world)) {
         discard;
     }
     let k = floor((in.clip.x + in.clip.y) / 5.0);

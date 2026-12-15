@@ -419,6 +419,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh, instances: Vec::new() },
         }
     }

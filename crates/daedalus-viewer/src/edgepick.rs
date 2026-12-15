@@ -60,6 +60,24 @@ impl Screen<'_> {
     }
 }
 
+/// The section plane whose outline is nearest `cursor` on screen, within `reach` pixels: `outline` is each plane's segments
+/// (`Tools::section_segments`), drawn over everything, so nothing hides them.
+pub fn section_at(
+    camera: &Camera,
+    size: (f32, f32),
+    outline: &[(usize, [f64; 3], [f64; 3])],
+    cursor: (f32, f32),
+    reach: f32,
+) -> Option<usize> {
+    let on_screen = |p: [f64; 3]| camera.project(DVec3::from(p), size.0, size.1);
+    outline
+        .iter()
+        .filter_map(|&(i, a, b)| Some((i, segment_distance(cursor, on_screen(a)?, on_screen(b)?))))
+        .filter(|&(_, d)| d <= reach)
+        .min_by(|x, y| x.1.total_cmp(&y.1))
+        .map(|(i, _)| i)
+}
+
 /// How far along the segment `pa`-`pb` (0 at `pa`, 1 at `pb`) its point nearest the line through `origin` along `dir` is
 /// (the middle when they are parallel).
 fn nearest(origin: DVec3, dir: DVec3, pa: DVec3, pb: DVec3) -> f64 {
@@ -163,6 +181,26 @@ mod tests {
         // nor is an edge outside the geometry being edited
         let outside = Screen { active_vertices: 0, ..screen };
         assert_eq!(outside.edge_at(click, REACH), None);
+    }
+
+    #[test]
+    fn a_click_near_a_section_plane_s_outline_takes_the_nearest_plane_and_one_far_from_both_none() {
+        let mut model = block();
+        let mut tools = Tools::default();
+        tools.set_tool(Tool::SectionPlane);
+        // two planes: across the block at half height, and standing up at x = 0.5
+        let mut hit = |p: [f64; 3], n: [f64; 3]| model.edit_sections(|s| daedalus_core::scene::add_section(s, p, n));
+        hit([0.5, 0.5, 0.5], [0.0, 0.0, 1.0]);
+        hit([0.5, 0.5, 0.5], [1.0, 0.0, 0.0]);
+        let camera = Camera::fit(DVec3::ZERO, DVec3::ONE);
+        let outline = tools.section_segments(&model, 2.0);
+        // a corner of the level plane's square, 2 m across round (0.5, 0.5, 0.5), clicked 3 px off
+        let (x, y) = drawn(&camera, [1.5, -0.5, 0.5]);
+        assert_eq!(section_at(&camera, SIZE, &outline, (x + 3.0, y), REACH), Some(0));
+        let (x, y) = drawn(&camera, [0.5, 1.5, 1.5]);
+        assert_eq!(section_at(&camera, SIZE, &outline, (x, y + 3.0), REACH), Some(1));
+        // the middle of the top face is far from both outlines
+        assert_eq!(section_at(&camera, SIZE, &outline, drawn(&camera, [0.2, 0.8, 1.0]), REACH), None);
     }
 
     #[test]

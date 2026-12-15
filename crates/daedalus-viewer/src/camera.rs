@@ -59,6 +59,19 @@ impl Camera {
         self.pitch = 0.0;
     }
 
+    /// Align View on a section plane: looking square at it from the side it cuts away (`normal` points there), the target
+    /// brought onto it, as far away as before.
+    pub fn square_to(&mut self, point: DVec3, normal: DVec3) {
+        let n = normal.normalize_or_zero();
+        if n == DVec3::ZERO {
+            return;
+        }
+        self.pitch = n.z.clamp(-1.0, 1.0).asin();
+        // straight down or up: the screen's up along y, as the top view has it
+        self.yaw = if n.z.abs() > 0.999_999 { -FRAC_PI_2 } else { n.y.atan2(n.x) };
+        self.target -= n * (self.target - point).dot(n);
+    }
+
     /// Unit vector from the target toward the eye.
     fn back_dir(&self) -> DVec3 {
         let (sy, cy) = self.yaw.sin_cos();
@@ -196,6 +209,22 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn align_view_looks_square_at_a_section_plane_from_the_side_it_cuts_away() {
+        let mut c = Camera::fit(DVec3::ZERO, DVec3::new(2.0, 2.0, 2.0));
+        let distance = c.distance;
+        let n = DVec3::new(1.0, 1.0, 0.5).normalize();
+        c.square_to(DVec3::new(1.0, 0.0, 0.0), n);
+        assert!((c.back_dir() - n).length() < 1e-12, "the eye stands on the side cut away");
+        assert!((c.target - DVec3::new(1.0, 0.0, 0.0)).dot(n).abs() < 1e-12, "the target is on the plane");
+        assert_eq!(c.distance, distance);
+        // a level plane: looking straight down, y up the screen as in the top view
+        c.square_to(DVec3::ZERO, DVec3::Z);
+        let mut top = c;
+        top.top();
+        assert!((c.yaw - top.yaw).abs() < 1e-12 && (c.pitch - top.pitch).abs() < 1e-12);
+    }
 
     #[test]
     fn top_view_looks_down_with_y_up_the_screen() {

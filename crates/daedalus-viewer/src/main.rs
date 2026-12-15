@@ -11,6 +11,7 @@ mod pieces;
 mod portal;
 mod printui;
 mod render;
+mod sections;
 mod settings;
 mod sheetui;
 mod slicer;
@@ -43,6 +44,8 @@ const SNAP_RADIUS: f32 = 12.0;
 /// How close (points, so the same reach on a high-density screen) the Select tool must be to an edge to take it rather than
 /// the face behind.
 const EDGE_PICK_RADIUS: f32 = 6.0;
+/// How far across a section plane's outline is drawn, as a share of the camera's distance.
+const SECTION_SIZE: f64 = 0.6;
 
 /// Position Camera: eye height above the point clicked (SketchUp's 5' 6").
 const EYE_HEIGHT: f64 = 1.676;
@@ -212,8 +215,13 @@ struct State {
     label_edit: Option<(TextRef, String)>,
     /// The text box opens this frame (its words get selected).
     label_fresh: bool,
-    /// Where the section plane cuts the model (black lines), rebuilt with the display.
+    /// Where the section planes cut the model (black lines), rebuilt with the display.
     cut_lines: Vec<LineVertex>,
+    /// View > Section Cuts: the planes cutting cut (else none does); View > Section Fill: the cut is filled, in `fill_color`
+    /// (both kept in settings.conf, as View > Section Planes, `Tools::show_section_planes`, is).
+    show_section_cuts: bool,
+    section_fill: bool,
+    fill_color: [u8; 3],
     /// The 3D Text window's fields (kept for next time).
     text3d: Text3dForm,
 }
@@ -267,6 +275,7 @@ impl State {
         };
         let mut tools = Tools::default();
         tools.units = settings::load_units();
+        tools.show_section_planes = settings::load("section-planes").as_deref() != Some("off");
         let mut s = State {
             window,
             gpu,
@@ -374,6 +383,9 @@ impl State {
             pending_name: String::new(),
             pending_at: None,
             cut_lines: Vec::new(),
+            show_section_cuts: settings::load("section-cuts").as_deref() != Some("off"),
+            section_fill: settings::load("section-fill").as_deref() != Some("off"),
+            fill_color: settings::load("section-fill-color").as_deref().and_then(settings::parse_color).unwrap_or(settings::FILL_COLOR),
             text3d: Text3dForm {
                 text: "Enter text".into(),
                 height: daedalus_core::units::format(0.3, settings::load_units()),
@@ -441,9 +453,10 @@ impl State {
         self.file_up = daedalus_io::UpAxis::File;
         self.partial = false;
         self.notice = None;
-        let units = self.tools.units;
+        let (units, planes) = (self.tools.units, self.tools.show_section_planes);
         self.tools = Tools::default();
         self.tools.units = units;
+        self.tools.show_section_planes = planes;
         self.flagged.clear();
         self.flagged_ids.clear();
         self.typed.clear();
@@ -897,6 +910,13 @@ impl State {
             (0..self.display.faces.len()).map(|f| Some(Some(self.display.layer_of(f)).filter(|&l| l != 0).unwrap_or(around))).collect();
         self.hidden_owners.clear();
         let mut highlight = if preview.is_some() { Vec::new() } else { self.tools.highlight() };
+        // which group's section plane cuts each piece drawn, from the open context's own geometry on (none without cuts)
+        let cuts = self.show_section_cuts;
+        let open_cut = if self.readonly.is_none() { self.model.cut_around() } else { None };
+        let mut spans = vec![sections::Span { face: 0, vertex: 0, cut: open_cut.filter(|_| cuts) }];
+        let mut span = |display: &Mesh, cut: Option<Section>| {
+            spans.push(sections::Span { face: display.faces.len(), vertex: display.positions.len() as u32, cut: cut.filter(|_| cuts) })
+        };
         if self.readonly.is_none() {
             // the groups and components, rebuilt when they may have changed: only the pieces an edit changed are split again
             let key = (self.doc, self.model.parts_revision());
@@ -915,12 +935,15 @@ impl State {
                 // the part under a stress test: painted with its supports and loads, or drawn as the result
                 if let Some(drawn) = stress.as_mut().filter(|s| s.is_part(open, *i) && moving.is_none()).and_then(|s| s.display(state)) {
                     self.owners.extend(std::iter::repeat_n(*i, drawn.0.faces.len()));
+                    span(&self.display, placed.first().and_then(|p| p.cut));
                     pieces::append_stress(&mut self.display, tris, edges, &mut shown, drawn);
                     continue;
                 }
                 let mut place = |xf: Option<&daedalus_core::scene::Xform>, owners: &mut Vec<usize>, display: &mut Mesh, lit_now: bool| {
                     let from = display.faces.len();
                     for p in placed {
+                        // a group being moved takes its plane along
+                        span(display, p.cut.map(|c| xf.map_or(c, |xf| c.placed(xf))));
                         pieces::append(display, tris, edges, &mut shown, p, xf);
                         owners.extend(std::iter::repeat_n(*i, p.mesh.faces.len()));
                     }
@@ -941,11 +964,13 @@ impl State {
             self.faded_from = self.display.faces.len();
             self.faded_vertex = self.display.positions.len() as u32;
             for p in &parts.outside {
+                span(&self.display, p.cut);
                 pieces::append(&mut self.display, &mut self.tris, &mut self.edges, &mut shown, p, None);
             }
             // View > Hidden Geometry: what is hidden inside groups (closed ones too; moved with its group), then the hidden
             // groups and components, faded (the open context's own hidden faces are drawn with it above)
             self.hidden_from = self.display.faces.len();
+            span(&self.display, None);
             if self.show_hidden {
                 let before = self.display.faces.len();
                 let key = (self.doc, self.model.parts_revision());
@@ -959,19 +984,15 @@ impl State {
         } else {
             self.faded_from = self.display.faces.len();
             self.faded_vertex = self.display.positions.len() as u32;
+            self.hidden_from = self.display.faces.len();
         }
-        // the section cut: black lines round it, a hair on the kept side so the cut does not hide them
-        self.cut_lines = match self.model.notes().cutting() {
-            Some(s) => {
-                let back = DVec3::from(s.normal) * -1e-4;
-                daedalus_core::section::cut_lines(&self.display, s.point, s.normal)
-                    .into_iter()
-                    .flat_map(|(a, b)| [DVec3::from(a) + back, DVec3::from(b) + back])
-                    .map(|p| LineVertex::at(p, [0.0, 0.0, 0.0, 1.0]))
-                    .collect()
-            }
-            None => Vec::new(),
-        };
+        // the section cuts: black lines round them, and the fill (not of hidden geometry shown faded)
+        let model_cut = self.model_cut();
+        self.cut_lines = sections::cut_lines(&self.display, &spans, self.hidden_from, model_cut)
+            .into_iter()
+            .flat_map(|(a, b, cut)| [a, b].map(|p| LineVertex { cut: render::plane(cut), ..LineVertex::at(p, [0.0, 0.0, 0.0, 1.0]) }))
+            .collect();
+        let fills = if self.section_fill { sections::fills(&self.display, &spans, self.hidden_from, model_cut) } else { Vec::new() };
         highlight.sort_unstable();
         // `self.edges` is the display's visible edges, put together piece by piece above (each piece's own vertices follow
         // the ones before, so the lists add up in order: what `self.display.visible_edges()` gives, without sorting it all)
@@ -993,9 +1014,16 @@ impl State {
             (self.faded_from, self.faded_vertex),
             &tiles,
             by_layer.as_deref(),
+            &spans,
+            (&fills, self.fill_color),
         );
         self.shown_highlight = highlight;
         self.window.request_redraw();
+    }
+
+    /// The model's own section plane that cuts, while View > Section Cuts is on: it cuts everything.
+    fn model_cut(&self) -> Option<Section> {
+        self.model.notes().cutting().filter(|_| self.show_section_cuts)
     }
 
     /// What a face of the display is: the geometry being edited (its face number), an instance, or outside.
@@ -1185,6 +1213,16 @@ impl State {
     /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
     fn edge_at(&self) -> Option<[u32; 2]> {
         self.screen().edge_at(self.cursor, EDGE_PICK_RADIUS * self.window.scale_factor() as f32)
+    }
+
+    /// The open context's section plane whose outline is under the mouse, while the outlines are shown.
+    fn section_at(&self) -> Option<usize> {
+        if self.readonly.is_some() {
+            return None;
+        }
+        let outline = self.tools.section_segments(&self.model, self.camera.distance * SECTION_SIZE);
+        let reach = EDGE_PICK_RADIUS * self.window.scale_factor() as f32;
+        edgepick::section_at(&self.camera, self.size(), &outline, self.cursor, reach)
     }
 
     /// What Entity Info shows about the selection (worked out again only when the model or the selection changed).
@@ -1722,6 +1760,7 @@ impl State {
         self.tools.instances.clear();
         self.tools.selected.clear();
         self.tools.edges.clear();
+        self.tools.section = None;
         match pick.and_then(|k| self.model.instances().get(k).map(|inst| (k, inst.layer))) {
             Some((_, layer)) if self.model.layer_off(layer) => {
                 self.message = Some(format!("Cannot select it: {}.", daedalus_core::TopologyError::LayerOff));
@@ -1765,7 +1804,9 @@ impl State {
     /// Right-click: what is under the mouse is selected first if it is not already (as in SketchUp), then the menu opens.
     fn open_context_menu(&mut self) {
         if self.tools.tool.edits() || self.tools.tool == Tool::Select {
-            if let Some(e) = self.edge_at() {
+            if let Some(i) = self.section_at() {
+                self.tools.select_section(i);
+            } else if let Some(e) = self.edge_at() {
                 if self.tools.edges.binary_search(&e).is_err() {
                     self.tools.select_edge(e, false, false);
                 }
@@ -1935,6 +1976,26 @@ impl State {
             }
             self.after_edit();
             return;
+        }
+        // a section plane's outline: Select takes the plane (a double-click turns its cut on or off), the Eraser erases it
+        if let Some(i) = self.section_at() {
+            match self.tools.tool {
+                Tool::Select => {
+                    self.tools.select_section(i);
+                    if count == 2 {
+                        self.tools.toggle_cut(&mut self.model);
+                    }
+                    self.refresh();
+                    return;
+                }
+                Tool::Eraser => {
+                    self.tools.select_section(i);
+                    self.tools.erase_section(&mut self.model);
+                    self.refresh();
+                    return;
+                }
+                _ => {}
+            }
         }
         // Select near an edge or loose line takes the line, not the face behind it (a triple-click still takes everything
         // joined)
@@ -2382,6 +2443,10 @@ impl State {
     }
 
     fn erase_selected(&mut self) {
+        if self.readonly.is_none() && self.tools.erase_section(&mut self.model) {
+            self.refresh();
+            return;
+        }
         if self.readonly.is_some() || !self.tools.has_selection() {
             return;
         }
@@ -2674,27 +2739,54 @@ impl State {
                     self.after_edit();
                 }
             }
+            UiAction::SectionPlanes => {
+                self.tools.show_section_planes = !self.tools.show_section_planes;
+                settings::save("section-planes", if self.tools.show_section_planes { "on" } else { "off" });
+            }
             UiAction::SectionCuts => {
-                // the current plane cuts or stops (one cuts at most)
-                self.model.edit_notes(|n| {
-                    if let Some(i) = n.current_section() {
-                        let on = !n.sections[i].active;
-                        n.activate_section(on.then_some(i));
-                    }
-                });
+                self.show_section_cuts = !self.show_section_cuts;
+                settings::save("section-cuts", if self.show_section_cuts { "on" } else { "off" });
+                self.refresh();
+            }
+            UiAction::SectionFill => {
+                self.section_fill = !self.section_fill;
+                settings::save("section-fill", if self.section_fill { "on" } else { "off" });
+                self.refresh();
+            }
+            UiAction::FillColor(c) => {
+                self.fill_color = c;
+                settings::save("section-fill-color", &settings::color_text(c));
                 self.refresh();
             }
             UiAction::ActiveSection(i) => {
-                self.model.edit_notes(|n| n.activate_section(i));
+                self.model.edit_sections(|s| daedalus_core::scene::activate_section(s, i));
                 self.refresh();
             }
-            UiAction::DeleteSection => {
-                self.model.edit_notes(|n| {
-                    if let Some(i) = n.current_section() {
-                        n.sections.remove(i);
-                    }
-                });
+            UiAction::ActiveCut => {
+                self.tools.toggle_cut(&mut self.model);
                 self.refresh();
+            }
+            UiAction::ReverseSection => {
+                self.tools.reverse_section(&mut self.model);
+                self.refresh();
+            }
+            UiAction::AlignView => {
+                if let Some(s) = self.tools.selected_section(&self.model).map(|i| self.model.sections()[i]) {
+                    self.remember_view();
+                    self.camera.square_to(DVec3::from(s.point), DVec3::from(s.normal));
+                }
+            }
+            UiAction::GroupFromSlice => {
+                if let Some(i) = self.tools.selected_section(&self.model) {
+                    match self.model.group_from_slice(i) {
+                        Ok(g) => {
+                            self.after_edit();
+                            self.tools.instances = vec![g];
+                        }
+                        Err(_) => self.message = Some("Create Group from Slice: the plane cuts nothing here.".into()),
+                    }
+                    self.refresh();
+                }
             }
             UiAction::DeleteDimensions => self.model.edit_notes(|n| n.dims.clear()),
             UiAction::MakeGroup => self.make_group(false),
@@ -3200,11 +3292,12 @@ impl State {
     }
 
     fn overlay(&self) -> Vec<LineVertex> {
-        let size = self.camera.distance * 0.6;
+        let planes =
+            if self.readonly.is_none() { self.tools.section_outline(&self.model, self.camera.distance * SECTION_SIZE) } else { Vec::new() };
         self.tools
             .preview_lines()
             .into_iter()
-            .chain(self.tools.section_outline(&self.model, size))
+            .chain(planes)
             .flat_map(|(a, b, color)| [LineVertex::at(a, color), LineVertex::at(b, color)])
             .collect()
     }
@@ -3279,8 +3372,12 @@ impl State {
             paint_color: self.tools.paint_color.filter(|p| p.texture.is_none()).map(|p| p.rgb),
             paint_texture: self.tools.paint_color.and_then(|p| p.texture).map(|t| t as usize),
             textures: self.model.textures().iter().map(|t| t.name.clone()).collect(),
-            section: self.model.notes().section().map(|s| s.active),
-            sections: self.model.notes().sections.iter().map(|s| s.active).collect(),
+            section: self.tools.selected_section(&self.model).map(|i| self.model.sections()[i].active),
+            sections: self.model.sections().iter().map(|s| s.active).collect(),
+            show_section_planes: self.tools.show_section_planes,
+            show_section_cuts: self.show_section_cuts,
+            section_fill: self.section_fill,
+            fill_color: self.fill_color,
             has_selection: self.tools.has_selection(),
             selection_hidden: self.show_hidden && self.selection_hidden(),
             has_hidden: self.model.has_hidden(),
@@ -3645,15 +3742,7 @@ impl State {
         let (axes, overlay) = (self.axes(), self.overlay());
         // edges about 1.5 points wide, like SketchUp's default
         let line_width = 1.4 * self.window.scale_factor() as f32;
-        let section = self.model.notes().cutting().map(|s: Section| (render::gpu(s.point), render::gpu(s.normal)));
-        let eye = if self.camera.ortho {
-            let d = (self.camera.eye() - self.camera.target).normalize_or_zero();
-            [d.x as f32, d.y as f32, d.z as f32, 0.0]
-        } else {
-            let e = self.camera.eye();
-            [e.x as f32, e.y as f32, e.z as f32, 1.0]
-        };
-        self.gpu.render(self.camera.view_proj(w / h), eye, self.style, line_width, section, &axes, &overlay, ui);
+        self.gpu.render(self.camera.view_proj(w / h), self.style, line_width, self.model_cut(), &axes, &overlay, ui);
 
         if out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero()) {
             self.window.request_redraw();

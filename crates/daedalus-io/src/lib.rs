@@ -408,6 +408,7 @@ mod tests {
                 cut: false,
                 attributes: Vec::new(),
                 part: None,
+                sections: Vec::new(),
                 ctx: Context { mesh: if last { leaf.clone() } else { Mesh::new() }, instances },
             });
         }
@@ -443,6 +444,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh, instances },
         };
         let mut s = Scene::default();

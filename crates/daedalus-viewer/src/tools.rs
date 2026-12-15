@@ -3,7 +3,7 @@
 //! snapped hit) and the tools turn clicks and typed values into model edits.
 
 use crate::camera::Camera;
-use daedalus_core::scene::{Axes, Dimension, InstanceId, Label, ScreenText, Section, Xform};
+use daedalus_core::scene::{self as scene, Axes, Dimension, InstanceId, Label, ScreenText, Section, Xform};
 use daedalus_core::sketch::{self, Plane, DEFAULT_ARC_SEGMENTS, DEFAULT_CIRCLE_SEGMENTS};
 use daedalus_core::units::{self, Units};
 use daedalus_core::{HalfEdgeMesh, Model};
@@ -662,6 +662,11 @@ pub struct Tools {
     pub instances: Vec<usize>,
     /// Selected edges and loose lines of the open context, as vertex pairs (lower number first), sorted.
     pub edges: Vec<[u32; 2]>,
+    /// The section plane selected (Select on its outline), by its number among the open context's (`Model::sections`);
+    /// selecting anything else, or Esc, lets go of it (see [`Tools::selected_section`]).
+    pub section: Option<usize>,
+    /// View > Section Planes: the planes' outlines are drawn and can be picked.
+    pub show_section_planes: bool,
     /// Paint Bucket's colour (None: the default material, which takes paint off).
     pub paint_color: Option<daedalus_core::Paint>,
     /// Move makes a copy (Ctrl toggles it while moving, as in SketchUp).
@@ -715,6 +720,8 @@ impl Default for Tools {
             arc_segments: DEFAULT_ARC_SEGMENTS,
             instances: Vec::new(),
             edges: Vec::new(),
+            section: None,
+            show_section_planes: true,
             paint_color: Some([196, 92, 64].into()),
             copy: false,
             last_copy: None,
@@ -767,6 +774,7 @@ impl Tools {
             self.instances.clear();
             self.solid_made.clear();
             self.edges.clear();
+            self.section = None;
         }
         self.op = Op::Idle;
         self.copy = false;
@@ -780,6 +788,7 @@ impl Tools {
     /// face indices may no longer mean the same faces.
     pub fn model_changed(&mut self) {
         self.op = Op::Idle;
+        self.section = None;
         self.selected.clear();
         self.instances.clear();
         self.edges.clear();
@@ -915,6 +924,7 @@ impl Tools {
     /// Select tool click on a curve: all its `edges` at once (replacing the selection; with `add` added; with `toggle` taken
     /// out if they were all in, else put in).
     pub fn select_edges(&mut self, edges: &[[u32; 2]], add: bool, toggle: bool) {
+        self.section = None;
         let norm: Vec<[u32; 2]> = edges.iter().map(|&[a, b]| [a.min(b), a.max(b)]).collect();
         if !add && !toggle {
             self.selected.clear();
@@ -934,6 +944,7 @@ impl Tools {
     /// Select tool click on an edge or loose line (vertices `a`, `b` of the open context): it replaces the selection; with
     /// `add` (Ctrl) it is added, with `toggle` (Shift) it goes in or out.
     pub fn select_edge(&mut self, [a, b]: [u32; 2], add: bool, toggle: bool) {
+        self.section = None;
         let e = [a.min(b), a.max(b)];
         if !add && !toggle {
             self.selected.clear();
@@ -952,6 +963,7 @@ impl Tools {
     /// Select tool click: `face` replaces the selection; with `add` (Ctrl) it is added, with `toggle` (Shift) it goes in
     /// or out; `connected` (a triple-click) takes every face joined to it. Clicking empty space clears the selection.
     pub fn select(&mut self, model: &Model, face: Option<usize>, instance: Option<usize>, add: bool, toggle: bool, connected: bool) {
+        self.section = None;
         if let (None, Some(i)) = (face, instance) {
             // a group or component is picked whole
             if !add && !toggle {
@@ -1022,6 +1034,7 @@ impl Tools {
                 }
             }
         }
+        self.section = None;
         let edges: Vec<[u32; 2]> = edges.iter().map(|&[a, b]| [a.min(b), a.max(b)]).collect();
         merge(&mut self.selected, faces, add, toggle);
         merge(&mut self.edges, &edges, add, toggle);
@@ -1030,6 +1043,7 @@ impl Tools {
 
     /// Ctrl+A.
     pub fn select_all(&mut self, model: &Model, show_hidden: bool) {
+        self.section = None;
         self.selected =
             (0..model.mesh().face_count()).filter(|&f| !model.mesh().face_off(f) && (show_hidden || !model.mesh().hide_flag(f))).collect();
         self.instances = (0..model.instances().len())
@@ -1167,21 +1181,79 @@ impl Tools {
         }
     }
 
-    /// The section planes' outlines: a square in each plane around its point, `size` across, with an arrow the way it
-    /// looks; the current one orange, the others grey.
-    pub fn section_outline(&self, model: &Model, size: f64) -> Vec<([f64; 3], [f64; 3], [f32; 4])> {
-        let notes = model.notes();
-        let current = notes.current_section();
+    /// The open context's section planes' outlines, by plane: a square in each plane around its point, `size` across, and
+    /// an arrow the way it looks (into what it keeps). None while View > Section Planes is off: nothing to draw or pick.
+    pub fn section_segments(&self, model: &Model, size: f64) -> Vec<(usize, [f64; 3], [f64; 3])> {
         let mut out = Vec::new();
-        for (i, &Section { point: o, normal: n, .. }) in notes.sections.iter().enumerate() {
+        if !self.show_section_planes {
+            return out;
+        }
+        for (i, Section { point: o, normal: n, .. }) in model.sections().into_iter().enumerate() {
             let Some(p) = Plane::from_point_normal(o, n) else { continue };
             let h = size / 2.0;
             let corners = [p.to_world(-h, -h), p.to_world(h, -h), p.to_world(h, h), p.to_world(-h, h)];
-            let color = if Some(i) == current { [0.9, 0.5, 0.15, 1.0] } else { [0.6, 0.6, 0.65, 1.0] };
-            out.extend((0..4).map(|k| (corners[k], corners[(k + 1) % 4], color)));
-            out.push((o, sub(o, scale(n, h * 0.4)), color));
+            out.extend((0..4).map(|k| (i, corners[k], corners[(k + 1) % 4])));
+            out.push((i, o, sub(o, scale(p.normal, h * 0.4))));
         }
         out
+    }
+
+    /// [`Tools::section_segments`] drawn: the selected plane in the selection colour, the one cutting orange, the others grey.
+    pub fn section_outline(&self, model: &Model, size: f64) -> Vec<([f64; 3], [f64; 3], [f32; 4])> {
+        let planes = model.sections();
+        let selected = self.selected_section(model);
+        let color = |i: usize| {
+            if selected == Some(i) {
+                crate::render::SELECTED_EDGE
+            } else if planes[i].active {
+                [0.9, 0.5, 0.15, 1.0]
+            } else {
+                [0.6, 0.6, 0.65, 1.0]
+            }
+        };
+        self.section_segments(model, size).into_iter().map(|(i, a, b)| (a, b, color(i))).collect()
+    }
+
+    /// Select on a section plane's outline: plane `i` of the open context is the selection.
+    pub fn select_section(&mut self, i: usize) {
+        self.selected.clear();
+        self.instances.clear();
+        self.edges.clear();
+        self.section = Some(i);
+    }
+
+    /// The selected section plane, while it is still there and nothing else is selected: a face, line or group selected
+    /// after it (also by a panel or a tool that selects what it works on) takes the selection's place.
+    pub fn selected_section(&self, model: &Model) -> Option<usize> {
+        self.section.filter(|&i| !self.has_selection() && i < model.sections().len())
+    }
+
+    /// Erase on the selected section plane: it goes (one undo step).
+    pub fn erase_section(&mut self, model: &mut Model) -> bool {
+        let Some(i) = self.selected_section(model) else { return false };
+        model.edit_sections(|s| {
+            s.remove(i);
+        });
+        self.section = None;
+        true
+    }
+
+    /// Reverse on the selected section plane: it cuts away the other side.
+    pub fn reverse_section(&self, model: &mut Model) {
+        if let Some(i) = self.selected_section(model) {
+            model.edit_sections(|s| s[i].normal = s[i].normal.map(|c| -c));
+        }
+    }
+
+    /// Active Cut on the selected section plane (or a double-click on it): it cuts, the others in its context stop; or it
+    /// stops when it cut.
+    pub fn toggle_cut(&self, model: &mut Model) {
+        if let Some(i) = self.selected_section(model) {
+            model.edit_sections(|s| {
+                let on = !s[i].active;
+                scene::activate_section(s, on.then_some(i));
+            });
+        }
     }
 
     /// The placed dimensions' lines (extension lines and the dimension line), in `color`.
@@ -1559,11 +1631,13 @@ impl Tools {
                 (b, _) => self.op = Op::Dim { a, b, cursor },
             },
             (Tool::SectionPlane, _) => {
-                // on the face clicked, cutting away what is in front of it
+                // on the face clicked, cutting away what is in front of it, in the open context: inside a group it cuts only
+                // that group
                 let face = c.hit.and_then(|h| h.face).ok_or("click a face to place the section plane on it")?;
                 let n = model.mesh().face_normal(face);
                 if let (Some(h), true) = (c.hit, n != [0.0; 3]) {
-                    model.edit_notes(|notes| notes.add_section(h.point, n));
+                    model.edit_sections(|s| scene::add_section(s, h.point, n));
+                    self.section = None;
                 }
             }
             (Tool::PaintBucket, _) => {
@@ -1921,11 +1995,12 @@ impl Tools {
                 model.smoove(center, self.smoove_radius, d).map_err(|e| e.to_string())?;
                 self.model_changed();
             }
-            (Entry::Value(d), Op::Idle) if self.tool == Tool::SectionPlane && model.notes().section().is_some() => {
-                // typed: the current plane moves that far into the model
-                model.edit_notes(|n| {
-                    if let Some(s) = n.section_mut() {
-                        s.point = sub(s.point, scale(s.normal, d));
+            (Entry::Value(d), Op::Idle) if self.tool == Tool::SectionPlane && !model.sections().is_empty() => {
+                // typed: the selected plane, else the current one, moves that far into the model
+                let pick = self.selected_section(model);
+                model.edit_sections(|s| {
+                    if let Some(i) = pick.or(scene::current_section(s)) {
+                        s[i].point = sub(s[i].point, scale(s[i].normal, d));
                     }
                 });
             }
@@ -3838,15 +3913,125 @@ mod tests {
         t.set_tool(Tool::SectionPlane);
         t.click(&mut m, &top).unwrap();
         let (o, n) = {
-            let s = m.notes().section().unwrap();
+            let s = m.notes().cutting().unwrap();
             (s.point, s.normal)
         };
         assert_eq!(n, [0.0, 0.0, 1.0], "it cuts away what is above the top");
         assert!((o[2] - 2.0).abs() < 1e-6);
         t.type_entry(&mut m, "0.5").unwrap();
-        assert!((m.notes().section().unwrap().point[2] - 1.5).abs() < 1e-6, "half a metre down into the box");
+        assert!((m.notes().cutting().unwrap().point[2] - 1.5).abs() < 1e-6, "half a metre down into the box");
         assert_eq!(t.section_outline(&m, 1.0).len(), 5);
         assert_eq!(m.mesh().face_count(), 6, "the model is not changed");
+    }
+
+    #[test]
+    fn a_section_plane_placed_inside_an_open_group_is_the_group_s_and_cuts_only_it() {
+        let (mut m, top) = box_model();
+        let all: Vec<usize> = (0..6).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        // a second box beside it, a group of its own
+        let f = m.add_rectangle([4.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        m.push_pull(f, 2.0).unwrap();
+        let other = m.make_group(&(0..6).collect::<Vec<_>>(), &[], false).unwrap();
+        m.open(g).unwrap();
+        let top_face = (0..m.mesh().face_count()).find(|&f| m.mesh().face_normal(f)[2] > 0.9).unwrap();
+        let mut c = top;
+        c.hit.as_mut().unwrap().face = Some(top_face);
+        let mut t = Tools::default();
+        t.set_tool(Tool::SectionPlane);
+        t.click(&mut m, &c).unwrap();
+        t.type_entry(&mut m, "0.5").unwrap();
+        assert_eq!(m.sections().len(), 1);
+        assert!((m.sections()[0].point[2] - 1.5).abs() < 1e-9);
+        assert!(m.notes().sections.is_empty(), "not the model's own plane");
+        assert_eq!(m.cut_around().map(|s| s.normal), Some([0.0, 0.0, 1.0]), "it cuts the group's own geometry");
+        m.close();
+        assert!(m.sections().is_empty() && t.section_outline(&m, 1.0).is_empty(), "outside the group its planes are not shown");
+        let cuts: Vec<(usize, Vec<Option<Section>>)> =
+            m.with_part_pieces(|inside, _| inside.iter().map(|(i, p)| (*i, p.iter().map(|p| p.cut).collect())).collect());
+        assert_eq!(cuts.len(), 2);
+        let cut_of = |i: usize| cuts.iter().find(|c| c.0 == i).unwrap().1.clone();
+        assert_eq!(cut_of(g).len(), 1);
+        assert!(cut_of(g)[0].is_some_and(|s| (s.point[2] - 1.5).abs() < 1e-9), "and still cuts the group closed");
+        assert_eq!(cut_of(other), vec![None], "the other group is not cut");
+    }
+
+    #[test]
+    fn a_selected_section_plane_is_cut_with_reversed_and_erased() {
+        let (mut m, top) = box_model();
+        let mut t = Tools::default();
+        t.set_tool(Tool::SectionPlane);
+        t.click(&mut m, &top).unwrap();
+        t.type_entry(&mut m, "1").unwrap();
+        t.click(&mut m, &top).unwrap();
+        assert_eq!(m.sections().iter().map(|s| s.active).collect::<Vec<_>>(), vec![false, true], "the newest cuts");
+        t.set_tool(Tool::Select);
+        t.select_section(0);
+        let outline = t.section_outline(&m, 1.0);
+        assert_eq!(outline[0].2, crate::render::SELECTED_EDGE, "the selected plane is drawn in the selection colour");
+        assert_eq!(t.section_segments(&m, 1.0).iter().filter(|s| s.0 == 0).count(), 5, "its square and its arrow");
+        // Active Cut: the selected plane cuts and the other stops; again, and none cuts
+        t.toggle_cut(&mut m);
+        assert_eq!(m.sections().iter().map(|s| s.active).collect::<Vec<_>>(), vec![true, false]);
+        t.toggle_cut(&mut m);
+        assert!(m.notes().cutting().is_none());
+        // Reverse: it cuts away the other side
+        t.reverse_section(&mut m);
+        assert_eq!(m.sections()[0].normal, [0.0, 0.0, -1.0]);
+        assert!((m.sections()[0].point[2] - 1.0).abs() < 1e-9, "where it was");
+        m.undo();
+        assert_eq!(m.sections()[0].normal, [0.0, 0.0, 1.0], "one undo step");
+        // selecting a face lets go of the plane; Erase then leaves the planes alone
+        t.select(&m, Some(0), None, false, false, false);
+        assert_eq!(t.section, None);
+        assert!(!t.erase_section(&mut m));
+        t.select_section(0);
+        assert!(t.erase_section(&mut m));
+        assert_eq!(m.sections().len(), 1);
+        assert!((m.sections()[0].point[2] - 2.0).abs() < 1e-9, "the other is left");
+        assert_eq!(m.mesh().face_count(), 6, "the model is not changed");
+    }
+
+    #[test]
+    fn esc_select_all_a_drag_box_or_another_selection_lets_go_of_a_section_plane() {
+        let (mut m, top) = box_model();
+        let mut t = Tools::default();
+        t.set_tool(Tool::SectionPlane);
+        t.click(&mut m, &top).unwrap();
+        t.set_tool(Tool::Select);
+        let plane_drawn_selected = |t: &Tools, m: &Model| t.section_outline(m, 1.0)[0].2 == crate::render::SELECTED_EDGE;
+        t.select_section(0);
+        assert!(plane_drawn_selected(&t, &m));
+        t.cancel();
+        assert_eq!(t.selected_section(&m), None, "Esc");
+        assert!(!plane_drawn_selected(&t, &m));
+        t.select_section(0);
+        t.select_all(&m, false);
+        assert_eq!(t.selected_section(&m), None, "Ctrl+A");
+        t.cancel();
+        assert_eq!(t.selected_section(&m), None, "and it does not come back when the faces are let go");
+        t.select_section(0);
+        t.select_box(&[0, 1], &[], &[], false, false);
+        assert_eq!(t.selected_section(&m), None, "a drag box");
+        assert!(!t.erase_section(&mut m), "Erase then leaves the plane alone, for the faces the box took");
+        // what a panel or tool selects itself (as the Outliner or a sheet-metal tool does) takes the plane's place too
+        t.select_section(0);
+        t.instances = vec![0];
+        assert_eq!(t.selected_section(&m), None);
+        assert!(!plane_drawn_selected(&t, &m) && !t.erase_section(&mut m));
+        assert_eq!(m.sections().len(), 1, "nothing erased the plane");
+    }
+
+    #[test]
+    fn with_view_section_planes_off_no_outline_is_drawn_or_picked() {
+        let (mut m, top) = box_model();
+        let mut t = Tools::default();
+        t.set_tool(Tool::SectionPlane);
+        t.click(&mut m, &top).unwrap();
+        assert_eq!(t.section_segments(&m, 1.0).len(), 5, "its square and its arrow, to draw and to pick");
+        t.show_section_planes = false;
+        assert!(t.section_segments(&m, 1.0).is_empty() && t.section_outline(&m, 1.0).is_empty());
+        assert!(m.notes().cutting().is_some(), "the plane is still there, and still cuts");
     }
 
     #[test]

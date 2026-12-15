@@ -6,7 +6,7 @@
 //! pieces it changed, not every group and component in the model. What is drawn is exactly what splitting everything again
 //! would give: a face's triangles and edges depend on that face alone, and the meshes are the same ones `Model::parts` makes.
 
-use daedalus_core::scene::{layer_color, Layer, Piece, Xform};
+use daedalus_core::scene::{layer_color, Layer, Piece, Section, Xform};
 use daedalus_core::{Mesh, Paint};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -14,14 +14,16 @@ use std::rc::Rc;
 /// Each face's triangles.
 pub type Tris = Vec<Vec<[u32; 3]>>;
 
-/// A piece placed: its geometry in the model, each face's triangles, the edges to draw (`Mesh::visible_edges`), and the
-/// layer its faces on Layer0 show with Colour by Layer (`Piece::layer`).
+/// A piece placed: its geometry in the model, each face's triangles, the edges to draw (`Mesh::visible_edges`), the
+/// layer its faces on Layer0 show with Colour by Layer (`Piece::layer`), and the section plane of the group round it that
+/// cuts it (`Piece::cut`).
 #[derive(Debug)]
 pub struct Placed {
     pub mesh: Mesh,
     pub tris: Tris,
     pub edges: Vec<(u32, u32)>,
     pub layer: u16,
+    pub cut: Option<Section>,
 }
 
 /// The parts as drawn: each instance of the open context (its number and its pieces), then what lies outside it.
@@ -55,9 +57,9 @@ struct Seen {
 }
 
 /// Where a piece goes, bit for bit: its transform, the paint on what has no colour in it (a group's round it, or a Dynamic
-/// Component's Material), and the layer it shows.
+/// Component's Material), the layer it shows, and the section plane cutting it (its point and normal, and whether any).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Spot([u64; 12], Option<Paint>, u16);
+struct Spot([u64; 12], Option<Paint>, u16, Option<[u64; 6]>);
 
 impl PieceCache {
     /// The parts drawn from the pieces `Model::with_part_pieces` hands over.
@@ -119,12 +121,13 @@ impl PieceCache {
         });
         let seen = &mut self.seen.get_mut(&hash).expect("found above")[k];
         let made = &mut self.made;
-        let (placed, used) = seen.placed.entry(Spot(bits(&p.xf), p.paint, p.layer)).or_insert_with(|| {
+        let cut = p.cut.map(|c| std::array::from_fn(|k| if k < 3 { c.point[k] } else { c.normal[k - 3] }.to_bits()));
+        let (placed, used) = seen.placed.entry(Spot(bits(&p.xf), p.paint, p.layer, cut)).or_insert_with(|| {
             *made += 1;
             let mesh = p.placed();
             let tris = mesh.face_triangles();
             let edges = mesh.visible_edges();
-            (Rc::new(Placed { mesh, tris, edges, layer: p.layer }), build)
+            (Rc::new(Placed { mesh, tris, edges, layer: p.layer, cut: p.cut }), build)
         });
         *used = build;
         placed.clone()
@@ -344,6 +347,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh, instances },
         }
     }

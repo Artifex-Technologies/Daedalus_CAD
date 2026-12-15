@@ -1203,6 +1203,7 @@ impl<'a> Builder<'a> {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx,
         });
         Ok((self.defs.len() - 1, marks, noted))
@@ -2585,7 +2586,7 @@ impl<'a> Writer<'a> {
         for (k, one, many) in [
             (n.guides.len(), "guide", "guides"),
             (n.screen_texts.len(), "screen text", "screen texts"),
-            (n.sections.len(), "section plane", "section planes"),
+            (scene.section_count(), "section plane", "section planes"),
         ] {
             if k > 0 {
                 out.push(count(k, one, many));
@@ -3286,6 +3287,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh, instances },
         }
     }

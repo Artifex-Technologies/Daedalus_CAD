@@ -95,6 +95,13 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   and `Cylinder::solid` closed solids with soft edges for `Model::place_group`); `surface` the model's triangles, pseudo-normals and
   box tree; `synthetic` the tests' scans. The eigen solver (`symmetric_eigen`, N x N Jacobi), `spread` (PCA) and
   `normal_equations` are in `scan.rs`)
+- Section planes: the model's own in `Notes::sections` (the cutting one cuts everything), a group's or component's in
+  `Definition::sections` (its coordinates; the cutting one cuts only what is inside it, every copy, carried to each piece
+  as `Piece::cut`; only the nearest group's plane cuts a piece). `Model::sections`/`edit_sections` are the open context's,
+  in model coordinates. `section.rs`: `cut_lines` (a corner within the faces' tolerance of the plane is on it, so a plane placed on a
+  slanted face takes that face whole; crossings worked out from the edge's end first by coordinates, so faces either side
+  give the same point to the bit), `cut_loops` (joined end to end), `fill` (faces with openings by nesting
+  depth, the loops round each found through a grid of their boxes, facing the side cut away; one solid's faces at a time). Explode carries a group's planes out.
 - `crates/daedalus-io`: `MeshImporter` / `MeshExporter` per format (`.ddls` native, earlier `.daedalus`; STEP in `step.rs`,
   our own AP214 reader and writer: flat faces, cylinders/cones/spheres/tori read as triangles with soft edges (`step/curved.rs`), assemblies, colours, units, loose lines as wireframe, soft edges in an
   invisible "Soft edges" layer, the model's layers as PRESENTATION_LAYER_ASSIGNMENTs (a copy by the AXIS2_PLACEMENT_3D placing it, the colour in the description "Daedalus layer r g b", a layer that is off in an INVISIBILITY, what is on it written all the same, inside a Dynamic Component too (flattened with every layer on, a group's Layer0 content on the group's layer); `save_scene_with` leaves out only what Hide hides for STEP); STL, OBJ, DXF, DAE (`dae::read`: texture images averaged to a colour, only from the model's folder down; `image_io` holds that, for FBX too: PNG, JPEG, TIFF, BMP, TGA (no mark in its bytes: known by its file's name) and DDS of DXT blocks through the `image` crate, PSD's 8-bit composite through the `psd` crate, which panics on a damaged file, so `psd_raster` checks the file and hands it the header and the channels to read alone); 3MF in `threemf.rs`, write only, with its own ZIP writer (parts stored
@@ -141,7 +148,9 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   snapping and the document (open, save, unsaved changes); `filedlg.rs` the built-in file browser (no GTK/Qt dialog);
   `portal.rs` the desktop's own open/save dialog (XDG FileChooser portal: Minos on Yggdrasil; the built-in `filedlg.rs` when
   there is no portal); `icons.rs` the toolbar's vector icons (thin line art in the theme's text colour, a few orange accents; no image files; our own drawings: IngeTrazo's look was the reference, from a screenshot only); `settings.rs` units and toolbar side;
-  `text3d.rs` 3D Text outlines; `printui.rs` the 3D Print panel (its paint is a copy of the drawn faces, never the model's);
+  `text3d.rs` 3D Text outlines; `sections.rs` the section planes as drawn (GPU-free, tested): which plane cuts each piece
+  drawn (`Span`), the fill and the cut lines, handed to `render.rs`, whose shaders cut by the model's own plane (a uniform)
+  and by each vertex's group plane; `printui.rs` the 3D Print panel (its paint is a copy of the drawn faces, never the model's);
   `slicer.rs` finds OrcaSlicer (PATH or flatpak) and hands it a 3MF, never run in tests; `frame.rs` the window's own frame on Linux (resize edges; the menu bar is the title bar, see below); `theme.rs` light or
   dark chrome from the desktop (XDG portal over zbus on Linux, winit on Windows)
 
@@ -160,7 +169,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   dialog (`formats::save_target`); new models default to STEP. `.skp`/`.dskp`, and STEP files read only in part, are saved
   beside themselves as STEP. A lossy save names what was left out and offers a full `.ddls` copy.
 - `.ddls` is versioned: a model with soft edges must be written as version 4 or later (versions 2 and 3 join faces across
-  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); version 14 the colour of an edge or line that has one of its own (`ce a b r g b`, from `Mesh::edge_colors`: a line read from a DXF keeps its colour); version 15 an instance's paint (`paint r g b` and maybe a texture's number at the end of its `i` line); a file
+  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); version 14 the colour of an edge or line that has one of its own (`ce a b r g b`, from `Mesh::edge_colors`: a line read from a DXF keeps its colour); version 15 an instance's paint (`paint r g b` and maybe a texture's number at the end of its `i` line); version 16 a section plane inside a definition (a `section` line before its `end`, in its coordinates; before 16 every `section` line was the model's own); a file
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag. Hiding changes what is
   drawn, picked and exported, not the solid: the Solid Tools work on `Scene::flatten_instance_whole` and `csg` carries the

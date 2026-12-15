@@ -32,6 +32,7 @@ pub fn big_scene() -> Scene {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: grid(n), instances: Vec::new() },
         });
         s.root.instances.push(Instance {

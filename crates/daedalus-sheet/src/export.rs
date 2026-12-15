@@ -155,6 +155,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part,
+            sections: Vec::new(),
             ctx: Context { mesh, instances: Vec::new() },
         };
         scene.defs.push(def("Sheet Part#1", Some(p.to_text()), p.faces(false).unwrap()));
