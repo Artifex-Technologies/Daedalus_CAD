@@ -684,7 +684,7 @@ impl<'a> Builder<'a> {
             return Ok(None);
         }
         let Some(def) = self.placed(e, &name, inherited)? else { return Ok(None) };
-        Ok(Some(Instance { def, xf: Xform::IDENTITY, hidden: false, layer: 0 }))
+        Ok(Some(Instance { def, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 }))
     }
 
     /// The colour of the layer entity `e` is on, and which inherited colour that took: layer 0's inside a block is the layer
@@ -1067,7 +1067,7 @@ impl<'a> Builder<'a> {
                     let rot = [q[0] * cos - q[1] * sin, q[0] * sin + q[1] * cos, q[2]];
                     ocs.world([rot[0] + ins[0], rot[1] + ins[1], rot[2] + ins[2]])
                 });
-                out.push(Instance { def, xf: to, hidden: false, layer: 0 });
+                out.push(Instance { def, xf: to, hidden: false, layer: 0, id: 0 });
             }
         }
         Ok(out)
@@ -3032,7 +3032,7 @@ mod tests {
         let mut leg = Mesh::new();
         let l = poly(&mut leg, &[[0.0, 0.0, 0.0], [0.0, 0.0, -0.5]]);
         leg.lines.push([l[0], l[1]]);
-        let inst = |def: usize, xf: Xform| Instance { def, xf, hidden: false, layer: 0 };
+        let inst = |def: usize, xf: Xform| Instance { def, xf, hidden: false, layer: 0, id: 0 };
         let leg_at = Xform::translation([0.1, 0.1, 0.0]);
         let mut scene = Scene::default();
         scene.defs.push(def("Chair", true, tri, vec![inst(1, leg_at)]));
@@ -4019,8 +4019,10 @@ mod tests {
         scene.defs.push(def("Chair", true, tri.clone(), Vec::new()));
         scene.defs.push(def("Group#1", false, tri, Vec::new()));
         let at = |x: f64| Xform::translation([x, 0.0, 0.0]);
-        scene.root.instances =
-            vec![Instance { def: 0, xf: at(0.0), hidden: false, layer: 0 }, Instance { def: 1, xf: at(5.0), hidden: false, layer: 0 }];
+        scene.root.instances = vec![
+            Instance { def: 0, xf: at(0.0), hidden: false, layer: 0, id: 0 },
+            Instance { def: 1, xf: at(5.0), hidden: false, layer: 0, id: 0 },
+        ];
         let w = write_scene(&scene, Units::Metres);
         assert!(w.left_out.is_empty(), "{:?}", w.left_out);
         assert!(w.text.contains("0\nBLOCK\n8\n0\n2\nChair\n70\n0\n"), "{}", w.text);

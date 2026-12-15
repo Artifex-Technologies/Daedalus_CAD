@@ -32,6 +32,18 @@ pub fn reserve_face_ids(max: FaceId) {
     NEXT_FACE_ID.fetch_max(max.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A vertex's identity: it stays with the vertex while its number changes (an edit that drops unused vertices renumbers the
+/// rest). An edge or a loose line is known by its two ends' identities (see [`HalfEdgeMesh::edge_id`]). 0 means none yet;
+/// [`HalfEdgeMesh::from_mesh`] gives such vertices new ones. Not saved: a model read from a file gets new ones.
+pub type VertexId = u64;
+
+static NEXT_VERTEX_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A new vertex identity, one nobody has had.
+pub fn fresh_vertex_id() -> VertexId {
+    NEXT_VERTEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Indexed polygon mesh. Faces may have any number of vertices (>= 3).
 ///
 /// This is the interchange representation used by importers/exporters.
@@ -68,6 +80,9 @@ pub struct Mesh {
     /// The identity of each face (see [`FaceId`]); the operations that remove or reorder faces keep it in step. May be shorter
     /// than `faces`: the rest have none yet (0).
     pub face_ids: Vec<FaceId>,
+    /// The identity of each vertex (see [`VertexId`]); the operations that drop or renumber vertices keep it in step. May be
+    /// shorter than `positions`: the rest have none yet (0).
+    pub vertex_ids: Vec<VertexId>,
 }
 
 impl Mesh {
@@ -101,6 +116,26 @@ impl Mesh {
         self.face_ids[f] = id;
         while self.face_ids.last() == Some(&0) {
             self.face_ids.pop();
+        }
+    }
+
+    /// The identity of vertex `v` (0: none yet).
+    pub fn vertex_id(&self, v: u32) -> VertexId {
+        self.vertex_ids.get(v as usize).copied().unwrap_or(0)
+    }
+
+    /// Gives vertex `v` the identity `id`.
+    pub fn set_vertex_id(&mut self, v: u32, id: VertexId) {
+        let v = v as usize;
+        if self.vertex_ids.len() <= v {
+            if id == 0 {
+                return;
+            }
+            self.vertex_ids.resize(v + 1, 0);
+        }
+        self.vertex_ids[v] = id;
+        while self.vertex_ids.last() == Some(&0) {
+            self.vertex_ids.pop();
         }
     }
 
@@ -625,6 +660,40 @@ impl Mesh {
         }
     }
 
+    /// [`Mesh::append_welded`] (with `weld`'s tolerance) or [`Mesh::append`], for geometry moved here rather than copied
+    /// (Explode, Mirror in place): the faces and vertices added keep their identities in `other`, each one this mesh does not
+    /// use already. A vertex welded onto one here is that vertex, with its identity.
+    pub fn append_moved(&mut self, other: &Mesh, weld: Option<f64>) {
+        let (faces_before, vertices_before) = (self.faces.len(), self.positions.len());
+        match weld {
+            Some(tol) => self.append_welded(other, tol),
+            None => self.append(other),
+        }
+        let mut used: std::collections::HashSet<FaceId> = self.face_ids.iter().copied().collect();
+        for f in 0..other.faces.len() {
+            let id = other.face_id(f);
+            if id != 0 && used.insert(id) {
+                self.set_face_id(faces_before + f, id);
+            }
+        }
+        // a vertex added is where one of `other`'s is (welding keeps the point it adds): the first of those gives its identity
+        let mut used: std::collections::HashSet<VertexId> = self.vertex_ids.iter().copied().collect();
+        let mut by_place: std::collections::HashMap<[u64; 3], VertexId> = std::collections::HashMap::new();
+        for (v, p) in other.positions.iter().enumerate() {
+            let id = other.vertex_id(v as u32);
+            if id != 0 && !used.contains(&id) {
+                by_place.entry(p.map(f64::to_bits)).or_insert(id);
+            }
+        }
+        for v in vertices_before..self.positions.len() {
+            if let Some(&id) = by_place.get(&self.positions[v].map(f64::to_bits)) {
+                if used.insert(id) {
+                    self.set_vertex_id(v as u32, id);
+                }
+            }
+        }
+    }
+
     /// Each face made of pieces joined by hidden seams (how a face with a hole was kept before faces had holes) becomes one
     /// face with its holes again. Only pieces lying in one plane are joined: a seam between faces at an angle is a soft edge
     /// (a curved wall) and stays. Returns how many faces were joined up.
@@ -732,6 +801,7 @@ impl Mesh {
         let take: std::collections::HashSet<usize> = faces.iter().copied().collect();
         let mut rest = Mesh {
             positions: self.positions.clone(),
+            vertex_ids: self.vertex_ids.clone(),
             lines: self.lines.clone(),
             seams: self.seams.clone(),
             hidden_edges: self.hidden_edges.clone(),
@@ -742,6 +812,7 @@ impl Mesh {
         };
         let mut part = Mesh {
             positions: self.positions.clone(),
+            vertex_ids: self.vertex_ids.clone(),
             seams: self.seams.clone(),
             hidden_edges: self.hidden_edges.clone(),
             edge_layers: self.edge_layers.clone(),
@@ -771,8 +842,8 @@ impl Mesh {
         (rest, part)
     }
 
-    /// Drops vertices no face, line or seam uses, renumbering the rest in order. An edge's colour keeps no vertex: it goes
-    /// when its edge's ends do.
+    /// Drops vertices no face, line or seam uses, renumbering the rest in order (each keeps its identity). An edge's colour
+    /// keeps no vertex: it goes when its edge's ends do.
     pub fn compact(&mut self) {
         let mut used = vec![false; self.positions.len()];
         for v in self
@@ -790,13 +861,19 @@ impl Mesh {
         self.edge_colors.retain(|&([a, b], _)| used[a as usize] && used[b as usize]);
         let mut map = vec![u32::MAX; self.positions.len()];
         let mut kept = Vec::new();
+        let mut ids = Vec::new();
         for (i, p) in self.positions.iter().enumerate() {
             if used[i] {
                 map[i] = kept.len() as u32;
                 kept.push(*p);
+                ids.push(self.vertex_id(i as u32));
             }
         }
         self.positions = kept;
+        while ids.last() == Some(&0) {
+            ids.pop();
+        }
+        self.vertex_ids = ids;
         for f in self.faces.iter_mut().chain(self.holes.iter_mut().flatten()) {
             for v in f.iter_mut() {
                 *v = map[*v as usize];

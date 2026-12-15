@@ -15,7 +15,8 @@
 //! part of a ball of the fillet's radius that touches the three faces, in as many segments a side as the strips. An edge
 //! whose corner a strip rounded before ends on that strip in the same mitre, when its strip has the same size and segments
 //! and the corner looks the same from both. Strips and corners are painted like one of the two faces along the edge (both,
-//! where they agree): the same colour, layer and Hide flag.
+//! where they agree): the same colour, layer and Hide flag. An edge running on from a rounded one, cut back to where the
+//! strip begins, keeps its layer, colour, Hide flag and softness.
 
 use crate::imprint::face_plane;
 use crate::Mesh;
@@ -508,8 +509,33 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
         }
     }
     let touched: BTreeSet<usize> = swap.keys().map(|&(f, _)| f).collect();
+    // an edge running on from a rounded one, cut back to where the strip begins, is the same edge: (old ends, new ends)
+    let mut cut_back: BTreeSet<([u32; 2], [u32; 2])> = BTreeSet::new();
     for f in touched {
-        out.faces[f] = mesh.faces[f].iter().flat_map(|&v| swap.get(&(f, v)).cloned().unwrap_or_else(|| vec![v])).collect();
+        let ring = &mesh.faces[f];
+        let end = |v: u32, last: bool| match swap.get(&(f, v)) {
+            Some(run) if last => run.last().copied(),
+            Some(run) => run.first().copied(),
+            None => Some(v),
+        };
+        for i in 0..ring.len() {
+            let (x, y) = (ring[i], ring[(i + 1) % ring.len()]);
+            if let (Some(a), Some(b)) = (end(x, true), end(y, false)) {
+                // once for both faces along it
+                if [a, b] != [x, y] && !edges.contains(&[x.min(y), x.max(y)]) {
+                    cut_back.insert(if x < y { ([x, y], [a, b]) } else { ([y, x], [b, a]) });
+                }
+            }
+        }
+        out.faces[f] = ring.iter().flat_map(|&v| swap.get(&(f, v)).cloned().unwrap_or_else(|| vec![v])).collect();
+    }
+    for ([x, y], [a, b]) in cut_back {
+        out.set_edge_layer(a, b, out.edge_layer(x, y));
+        out.set_edge_color(a, b, out.edge_color(x, y));
+        out.set_edge_hidden(a, b, out.edge_hide_flag(x, y));
+        if out.seams.iter().any(|&[p, q]| (p, q) == (x, y) || (p, q) == (y, x)) {
+            out.seams.push([a, b]);
+        }
     }
     let fillet = matches!(kind, Round::Fillet { .. });
     // a fillet is smooth across its strips and over its corner patches
@@ -1248,5 +1274,48 @@ mod tests {
         m.set_color(sides[1], Some(blue));
         let out = round_edges(&m, &[e], 0.2, Round::Chamfer).unwrap();
         assert!([Some(red), Some(blue)].contains(&out.color_of(6)));
+    }
+
+    /// DAE-90 with DAE-50: an edge that runs on from a rounded one, cut back to where the strip begins, is the same edge: it
+    /// keeps its layer, colour, Hide flag and softness. Every edge of a cube is given its own, then one edge, two meeting
+    /// in a mitre or three at a corner are rounded: each edge not rounded is one edge still, with what it had.
+    #[test]
+    fn an_edge_a_strip_cuts_back_keeps_its_layer_colour_hide_flag_and_softness() {
+        let mut m = cube();
+        let edges = m.edges();
+        for (i, &(a, b)) in edges.iter().enumerate() {
+            m.set_edge_layer(a, b, i as u16 + 1);
+            m.set_edge_color(a, b, Some([i as u8 * 20, 0, 0]));
+            m.set_edge_hidden(a, b, i % 2 == 0);
+            if i % 3 == 0 {
+                m.seams.push([a, b]);
+            }
+        }
+        let soft = |m: &Mesh, a: u32, b: u32| m.seams.iter().any(|&[x, y]| (x, y) == (a, b) || (x, y) == (b, a));
+        let what = |m: &Mesh, a: u32, b: u32| (m.edge_layer(a, b), m.edge_color(a, b), m.edge_hide_flag(a, b), soft(m, a, b));
+        let v = vertex_at(&m, [1.0, 1.0, 1.0]);
+        let three = [[vertex_at(&m, [0.0, 1.0, 1.0]), v], [vertex_at(&m, [1.0, 1.0, 0.0]), v], [vertex_at(&m, [1.0, 0.0, 1.0]), v]];
+        for rounded in [&three[..1], &three[..2], &three[..]] {
+            for kind in [Round::Chamfer, Round::Fillet { segments: 4 }] {
+                let out = round_edges(&m, rounded, 0.2, kind).unwrap();
+                let mut seams: Vec<[u32; 2]> = out.seams.iter().map(|&[a, b]| [a.min(b), a.max(b)]).collect();
+                let n = seams.len();
+                seams.sort_unstable();
+                seams.dedup();
+                assert_eq!(seams.len(), n, "each soft edge once ({kind:?})");
+                for &(a, b) in edges.iter().filter(|&&(a, b)| !rounded.iter().any(|e| e.contains(&a) && e.contains(&b))) {
+                    let (p, q) = (m.positions[a as usize], m.positions[b as usize]);
+                    let on = |x: u32| {
+                        let (d, r) = (sub(q, p), sub(out.positions[x as usize], p));
+                        let t = dot(r, d) / dot(d, d);
+                        (-1e-9..=1.0 + 1e-9).contains(&t) && len(sub(r, scale(d, t))) < 1e-9
+                    };
+                    let now: Vec<(u32, u32)> = out.edges().into_iter().filter(|&(x, y)| on(x) && on(y)).collect();
+                    assert_eq!(now.len(), 1, "{p:?}-{q:?} with {} rounded ({kind:?}): {now:?}", rounded.len());
+                    let (x, y) = now[0];
+                    assert_eq!(what(&out, x, y), what(&m, a, b), "{p:?}-{q:?} with {} rounded ({kind:?})", rounded.len());
+                }
+            }
+        }
     }
 }

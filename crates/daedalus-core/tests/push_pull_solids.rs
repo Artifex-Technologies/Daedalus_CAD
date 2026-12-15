@@ -526,6 +526,38 @@ fn block_wall_pushed_past_the_slab_edge_hangs_over_it_on_a_bottom_face() {
 }
 
 #[test]
+fn a_block_hanging_over_the_slab_edge_puts_only_its_new_bottom_on_the_current_layer() {
+    // DAE-89 with DAE-50: the push of the test above with another layer current. Every corner keeps its identity (the pushed
+    // wall's four moved), and the two where the foot crosses the slab's edge are new. The only thing made is the overhang's
+    // bottom, on the current layer; every edge stays on Layer0: the foot's edges along y = 1 and y = 3, stretched to x = 4.5
+    // and cut at the slab's edge, are the same edges in two pieces, as is the slab's edge cut where the foot crosses it
+    let (mut m, _) = block();
+    let c = m.add_layer("C").unwrap();
+    m.set_current_layer(c);
+    let corners: Vec<daedalus_core::VertexId> = (0..m.mesh().vertex_count() as u32).map(|v| m.mesh().vertex_id(v)).collect();
+    let wall = find_face(&m, [1.0, 0.0, 0.0], 3.0, 0);
+    m.push_pull(wall, 1.5).unwrap();
+    assert_valid(&m, 23.0, 12, 18);
+    let mut now: Vec<daedalus_core::VertexId> = (0..m.mesh().vertex_count() as u32).map(|v| m.mesh().vertex_id(v)).collect();
+    assert!(corners.iter().all(|id| now.contains(id)), "every corner is still itself");
+    now.sort_unstable();
+    now.dedup();
+    assert!(now.len() == 18 && !now.contains(&0), "the two new corners have identities of their own: {now:?}");
+    let under = find_face(&m, [0.0, 0.0, -1.0], -1.0, 0);
+    let mesh = m.mesh().to_mesh();
+    let on_c: Vec<usize> = (0..mesh.faces.len()).filter(|&f| mesh.layer_of(f) != 0).collect();
+    assert_eq!((on_c, mesh.layer_of(under)), (vec![under], c as u16), "only the overhang's bottom is new");
+    let moved: Vec<[[f64; 3]; 2]> = mesh
+        .all_edges()
+        .into_iter()
+        .filter(|&(a, b)| mesh.edge_layer(a, b) != 0)
+        .map(|(a, b)| [mesh.positions[a as usize], mesh.positions[b as usize]])
+        .collect();
+    assert!(moved.is_empty(), "edges put on the current layer: {moved:?}");
+    assert_one_undo_step(&mut m, (20.0, 11), (23.0, 12));
+}
+
+#[test]
 fn block_wall_pushed_past_the_slab_edge_on_the_other_side_hangs_over_it_too() {
     // the mirror: the block's -X wall pushed 1.5, from x = 1 to x = -0.5, past the slab's -X side
     let (mut m, _) = block();
@@ -629,6 +661,43 @@ fn slanted_block_wall_pushed_across_the_slab_corner_hangs_over_both_edges() {
     };
     assert_eq!(count([0.0, 0.0, 1.0]), 2, "the slab's top, and its corner cut off");
     assert_eq!(count([0.0, 0.0, -1.0]), 2, "a bottom past each edge");
+}
+
+#[test]
+fn a_slab_top_a_block_s_foot_cuts_in_two_stays_on_its_layer_in_both_pieces() {
+    // DAE-89 with DAE-50: the block's +Y wall pushed 2.5 past the slab's +Y edge, then, with another layer current, its -Y
+    // wall 2.5 past the -Y edge. The foot now runs right across the slab and cuts its top in two along edges that were there
+    // (the slab's edges and the foot's, stretched, in pieces): both pieces are the slab's top and stay on Layer0, the one
+    // that takes a new identity too, and so do all their edges. The only thing made is the overhang's bottom past the -Y
+    // edge, on the current layer
+    let (mut m, _) = block();
+    let wall = find_face(&m, [0.0, 1.0, 0.0], 3.0, 0);
+    m.push_pull(wall, 2.5).unwrap();
+    let c = m.add_layer("C").unwrap();
+    m.set_current_layer(c);
+    let wall = find_face(&m, [0.0, -1.0, 0.0], -1.0, 0);
+    m.push_pull(wall, 2.5).unwrap();
+    // the slab 16 and the block 2 x 7 x 1 = 14: 30. Faces: the slab's bottom and four sides, its top in two pieces, the block's
+    // top and four walls, the overhang's bottom past each edge: 14. Corners: the slab's 8, the block's 4 on top and 4 at its
+    // foot, and the 4 where its foot crosses the slab's edges: 20
+    assert_valid(&m, 30.0, 14, 20);
+    assert_eq!(m.mesh().euler_characteristic(), 2);
+    let mesh = m.mesh().to_mesh();
+    let facing = |f: usize, z: f64| m.mesh().face_normal(f)[2] == z && spans(&m, f)[2] == [1.0, 1.0];
+    let top: Vec<usize> = (0..mesh.faces.len()).filter(|&f| facing(f, 1.0)).collect();
+    let spans_of: Vec<[[f64; 2]; 3]> = top.iter().map(|&f| spans(&m, f)).collect();
+    assert_eq!(top.len(), 2, "the slab's top in two: {spans_of:?}");
+    assert!(top.iter().all(|&f| spans(&m, f)[1] == [0.0, 4.0] && mesh.layer_of(f) == 0), "both on Layer0: {spans_of:?}");
+    let on_c: Vec<usize> = (0..mesh.faces.len()).filter(|&f| mesh.layer_of(f) != 0).collect();
+    let under = (0..mesh.faces.len()).find(|&f| facing(f, -1.0) && spans(&m, f)[1] == [-1.5, 0.0]).expect("the new bottom");
+    assert_eq!(on_c, vec![under], "only the overhang's new bottom is on the current layer");
+    let moved: Vec<[[f64; 3]; 2]> = mesh
+        .all_edges()
+        .into_iter()
+        .filter(|&(a, b)| mesh.edge_layer(a, b) != 0)
+        .map(|(a, b)| [mesh.positions[a as usize], mesh.positions[b as usize]])
+        .collect();
+    assert!(moved.is_empty(), "edges put on the current layer: {moved:?}");
 }
 
 #[test]

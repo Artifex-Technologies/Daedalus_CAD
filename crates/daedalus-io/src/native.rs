@@ -373,7 +373,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
                 let c = numbers(nums, 12, what, n)?;
                 let xf = Xform([[c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]], [c[8], c[9], c[10], c[11]]]);
-                ctx.instances.push(Instance { def, xf, hidden, layer });
+                ctx.instances.push(Instance { def, xf, hidden, layer, id: 0 });
             }
             "def" if v3 => {
                 if block.is_some() {
@@ -940,7 +940,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: s.root.mesh.clone(), instances: Vec::new() },
         });
-        g.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        g.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
         let again = read_scene(&write_scene(&g)).unwrap();
         assert_eq!(again.defs[0].ctx.mesh.face_ids, vec![4_000_000_001, 7]);
     }
@@ -1002,10 +1002,10 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
-            ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn, hidden: false, layer: 0 }] },
+            ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn, hidden: false, layer: 0, id: 0 }] },
         });
-        s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0 });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
         s.notes.guides = vec![Guide::Point([1.0, 2.0, 3.0]), Guide::Line([0.0; 3], [0.0, 1.0, 0.0])];
         s.notes.dims.push(Dimension { a: [0.0; 3], b: [1.0, 0.0, 0.0], offset: [0.0, -0.3, 0.0] });
         s.notes.labels.push(Label { point: [1.0; 3], at: [1.5, 1.5, 2.0], text: "Area # 1\nsecond \\ line".into() });
@@ -1061,8 +1061,8 @@ mod tests {
             ctx: Context { mesh: cube(), instances: vec![] },
         });
         s.defs[0].ctx.mesh.set_layer(2, 2);
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2 });
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([6.0, 0.0, 0.0]), hidden: true, layer: 1 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([6.0, 0.0, 0.0]), hidden: true, layer: 1, id: 0 });
         s.pages.push(Page {
             name: "Front \"view\"".into(),
             camera: PageCamera { target: [1.5, -2.0, 0.25], distance: 12.5, yaw: -std::f64::consts::FRAC_PI_2, pitch: 0.3, ortho: true },
@@ -1153,7 +1153,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: group, instances: Vec::new() },
         });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
         let text = String::from_utf8(write_scene(&s)).unwrap();
         assert!(text.starts_with("daedalus 14\n"), "{text}");
         assert!(text.contains("\nce 0 8 200 80 40\nce 1 3 0 0 255\n") && text.contains("\nce 4 5 1 2 3\n"), "{text}");
@@ -1200,7 +1200,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
-            ctx: Context { mesh: cube(), instances: vec![Instance { def: 1, xf: Xform::IDENTITY, hidden: true, layer: 0 }] },
+            ctx: Context { mesh: cube(), instances: vec![Instance { def: 1, xf: Xform::IDENTITY, hidden: true, layer: 0, id: 0 }] },
         });
         s.defs.push(Definition {
             name: "Group#2".into(),
@@ -1212,8 +1212,8 @@ mod tests {
             ctx: Context { mesh: cube(), instances: Vec::new() },
         });
         s.defs[0].ctx.mesh.set_hidden(0, true);
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([1.0, 0.0, 0.0]), hidden: true, layer: 0 });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([1.0, 0.0, 0.0]), hidden: true, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
         let bytes = write_scene(&s);
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(text.starts_with("daedalus 8\n"), "{text}");

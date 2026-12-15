@@ -397,7 +397,7 @@ mod tests {
             let instances = if last {
                 Vec::new()
             } else {
-                [0.0, 2.0].map(|x| Instance { def: k + 1, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0 }).to_vec()
+                [0.0, 2.0].map(|x| Instance { def: k + 1, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0, id: 0 }).to_vec()
             };
             s.defs.push(Definition {
                 name: format!("Level{k}"),
@@ -409,7 +409,7 @@ mod tests {
                 ctx: Context { mesh: if last { leaf.clone() } else { Mesh::new() }, instances },
             });
         }
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
         s
     }
 

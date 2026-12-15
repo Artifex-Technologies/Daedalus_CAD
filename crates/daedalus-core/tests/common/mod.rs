@@ -34,7 +34,7 @@ pub fn big_scene() -> Scene {
             part: None,
             ctx: Context { mesh: grid(n), instances: Vec::new() },
         });
-        s.root.instances.push(Instance { def: k, xf: Xform::translation([k as f64 * 10.0, 5.0, 0.0]), hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: k, xf: Xform::translation([k as f64 * 10.0, 5.0, 0.0]), hidden: false, layer: 0, id: 0 });
     }
     s
 }

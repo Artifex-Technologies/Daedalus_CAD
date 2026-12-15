@@ -66,10 +66,15 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   does not show it; a group or component on a layer that is off cannot be opened, and one open is
   closed when its layer goes off. Each layer has a colour (the swatch on its row); View > Colour by Layer (or the switch
   in the panel) draws every face in its layer's colour, and what is on Layer0 inside a group in the group's layer's colour,
-  as SketchUp's Color by tag. A face Push/Pull moves or stretches keeps its layer, and a face made from another (the Solid
-  Tools, Follow Me, Offset, Add Detail, a shape drawn on a face) is on that face's layer; other new faces go on the current
-  layer. What a Solid Tool makes is on the layer of the solid it is made from (the first one picked; for Subtract and Trim
-  the one cut), as in SketchUp. Scenes (View > Scenes) save the camera, the layers that are on and the display style under a name, and show as
+  as SketchUp's Color by tag. A face Push/Pull moves or stretches keeps its layer, as does an edge it stretches, in both
+  pieces where it is cut (a block's foot pushed past the edge of the slab under it), and so does a face it cuts in two
+  along edges that were there (the slab's top, where that foot is pushed right across it), Layer0 too; a part of a face a
+  push turns round (the bottom of a block hanging over) is new. A face made from another (the Solid Tools, Follow Me, Offset,
+  Add Detail, a shape drawn on a face) is on that face's layer; other new faces go on the current layer. What a Solid
+  Tool makes is on the layer of the solid it is made from (the first one picked; for Subtract and Trim the one cut), as
+  in SketchUp; made from solids on Layer0, it goes on the current layer as other new things do. What
+  Explode and Mirror bring out keeps its layer, Layer0 too, and its colour, and so do both pieces of a line cut in two;
+  a copy of something on a layer other than Layer0 stays on that layer. Scenes (View > Scenes) save the camera, the layers that are on and the display style under a name, and show as
   tabs along the top of the view: click one (a tab or a row) to go to it, Update saves the present view over it (also on a
   tab's right-click menu), Rename and Delete. Every one of these is an undo step but going to a scene, which, as in
   SketchUp, is not: undo and redo leave the layers as the scene set them, and a step that only switched layers, which
@@ -89,12 +94,14 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   from both (a block's corner, a prism's top, the inside corner of an L); an edge that ends on a strip made before meets it
   the same way when the size and segments match. All three edges at a corner, picked together, end in a triangle (chamfer)
   or a piece of a ball of the fillet's radius, so filleting every edge of a block makes a rounded box. The strips and
-  corners take the paint, layer and Hide state of the faces beside them. Corners where more than three edges meet, faces
-  with openings, faces that are not flat and a size too large for the faces are refused with the reason.
+  corners take the paint, layer and Hide state of the faces beside them, and an edge cut back where a strip begins keeps
+  its own layer, colour, Hide state and softness. Corners where more than three edges meet, faces with openings, faces
+  that are not flat and a size too large for the faces are refused with the reason.
 - Trim and Extend (Tools menu and toolbar), on loose lines: Trim takes the stretch of a line between the crossings either side
-  of your click away (back to the line's end where nothing crosses that side); Extend lengthens the end of a line nearest your
-  click to the first line or edge it would meet, and closes the face that completes. A line drawn in two goes counts as one;
-  both are one undo step, and say why when there is nothing to trim back to or nothing ahead.
+  of your click away (back to the line's end where nothing crosses that side), and what is left keeps the line's colour,
+  layer and Hide state; Extend lengthens the end of a line nearest your click to the first line or edge it would meet,
+  and closes the face that completes. A line drawn in two goes counts as one; both are one undo step, and say why when
+  there is nothing to trim back to or nothing ahead.
 - Move copies when Ctrl is tapped during the move; type `x5` right after for five copies in a row, or `/5` to divide the
   distance.
 - Text: click what it points at, then where it goes, and type; Enter starts a new line, and a click away (or Ctrl+Enter)
@@ -172,7 +179,7 @@ no source from those projects is used.
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry, moved by dragging it); either may run over several lines
 - 3D printing: 3MF export and a print check (bed size, filament, overhangs, thin walls), then on to OrcaSlicer
-- Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed). When CalculiX (`ccx`) is installed, the panel also runs the same cubes in it (Run in CalculiX, its result shown like our own) and exports the study as a CalculiX input deck to run elsewhere (both with Run's limits on the number of cubes); without it those buttons are not there
+- Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed; the faces picked are found again by their identities). When CalculiX (`ccx`) is installed, the panel also runs the same cubes in it (Run in CalculiX, its result shown like our own) and exports the study as a CalculiX input deck to run elsewhere (both with Run's limits on the number of cubes); without it those buttons are not there
 - 3D scans (in the core so far; the modeler does not show point clouds or offer these steps yet): point clouds read from PLY, XYZ and PTS files, cropped to a box, cleared of the table the object stood on (the plane holding the most points, found by RANSAC) and of outliers (points much farther from their nearest neighbours than the rest), thinned to one point per cell of a voxel grid, given normals (fitted to each point's neighbours and turned to agree across the surface) and made a mesh by ball pivoting (Bernardini et al. 1999), our own implementation from the paper
 
 Known limitations: no sheet layouts with vector PDF/DXF output.

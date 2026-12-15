@@ -420,7 +420,7 @@ mod tests {
     }
 
     fn placed(def: usize, xf: Xform) -> Instance {
-        Instance { def, xf, hidden: false, layer: 0 }
+        Instance { def, xf, hidden: false, layer: 0, id: 0 }
     }
 
     /// A 3 x 3 placement turning a quarter about z, then moving.

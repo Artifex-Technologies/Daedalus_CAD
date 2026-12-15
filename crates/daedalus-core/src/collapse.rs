@@ -618,7 +618,8 @@ fn retrace(m: &mut Mesh, landed: &HashSet<u32>) {
     }
 }
 
-/// Drops the vertices no face, hole or line uses, numbering the rest in their old order; an edge's colour goes with its ends.
+/// Drops the vertices no face, hole or line uses, numbering the rest in their old order (each keeps its identity); an edge's
+/// colour goes with its ends.
 pub(crate) fn compact(m: &mut Mesh) {
     let mut used = vec![false; m.positions.len()];
     for &v in m
@@ -636,13 +637,19 @@ pub(crate) fn compact(m: &mut Mesh) {
     m.edge_colors.retain(|&([a, b], _)| used[a as usize] && used[b as usize]);
     let mut renumber = vec![u32::MAX; m.positions.len()];
     let mut kept = Vec::new();
+    let mut ids = Vec::new();
     for (i, &u) in used.iter().enumerate() {
         if u {
             renumber[i] = kept.len() as u32;
             kept.push(m.positions[i]);
+            ids.push(m.vertex_id(i as u32));
         }
     }
     m.positions = kept;
+    while ids.last() == Some(&0) {
+        ids.pop();
+    }
+    m.vertex_ids = ids;
     for v in m.faces.iter_mut().chain(m.holes.iter_mut().flatten()).flatten() {
         *v = renumber[*v as usize];
     }

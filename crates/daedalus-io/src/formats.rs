@@ -386,7 +386,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: m, instances: Vec::new() },
         });
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
         s.notes.guides.push(Guide::Point([0.0; 3]));
         let stl = left_out(Format::Stl, &s);
         assert_eq!(
@@ -456,9 +456,9 @@ mod tests {
         };
         let mut s = Scene::default();
         s.defs.push(def("Inner", square(), Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
         assert_eq!(left_out(Format::ThreeMf, &s), vec!["the faces' shapes (1 face written as triangles)"]);
-        s.defs.push(def("Outer", Mesh::new(), vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 }]));
+        s.defs.push(def("Outer", Mesh::new(), vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 }]));
         s.root.instances[0].def = 1;
         assert_eq!(
             left_out(Format::ThreeMf, &s),

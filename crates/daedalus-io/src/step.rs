@@ -1892,7 +1892,7 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
         }
         if top.is_none() {
             for pd in roots {
-                scene.root.instances.push(Instance { def: def_of[&pd], xf: Xform::IDENTITY, hidden: false, layer: 0 });
+                scene.root.instances.push(Instance { def: def_of[&pd], xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
             }
         }
     }
@@ -2403,7 +2403,7 @@ impl<'f> Reader<'f> {
             });
             // the copy's layer: the usage's, or that of the axes it is placed at
             let layer = self.layer(usage).or_else(|| at.and_then(|a| self.layer(a))).unwrap_or(0);
-            b.instances.push(Instance { def, xf, hidden: false, layer });
+            b.instances.push(Instance { def, xf, hidden: false, layer, id: 0 });
         }
         b.finish()
     }
@@ -2663,7 +2663,7 @@ impl<'f> Reader<'f> {
             Some(inv) => to.after(&inv),
             None => to,
         };
-        b.instances.push(Instance { def, xf, hidden: false, layer });
+        b.instances.push(Instance { def, xf, hidden: false, layer, id: 0 });
     }
 
     /// A shell's faces (`flip`: used the other way round, as an inner void or an oriented shell may be).
@@ -3650,7 +3650,7 @@ mod tests {
             turn([1.0, 2.0, 3.0], 137.0, [0.5, -0.25, 3.0]),
             Xform::translation([0.0, 0.0, -4.5]).after(&turn([1.0, 0.0, 0.0], 90.0, [0.0; 3])),
         ];
-        s.root.instances = places.iter().map(|&xf| Instance { def: 0, xf, hidden: false, layer: 0 }).collect();
+        s.root.instances = places.iter().map(|&xf| Instance { def: 0, xf, hidden: false, layer: 0, id: 0 }).collect();
         let w = written(&s);
         assert_eq!(
             (n(&w.text, "PRODUCT"), n(&w.text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"), n(&w.text, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")),
@@ -3711,15 +3711,16 @@ mod tests {
         let mut s = Scene::from_mesh(root);
         s.defs.push(def("Leg", true, leg, Vec::new()));
         let legs = vec![
-            Instance { def: 0, xf: Xform::translation([0.05, 0.05, 0.0]), hidden: false, layer: 0 },
-            Instance { def: 0, xf: Xform::translation([1.1, 0.05, 0.0]), hidden: false, layer: 0 },
+            Instance { def: 0, xf: Xform::translation([0.05, 0.05, 0.0]), hidden: false, layer: 0, id: 0 },
+            Instance { def: 0, xf: Xform::translation([1.1, 0.05, 0.0]), hidden: false, layer: 0, id: 0 },
             Instance {
                 def: 0,
                 xf: turn([0.0, 0.0, 1.0], 90.0, [1.125, 1.125, 0.0]).after(&Xform::translation([1.1, 1.1, 0.0])),
                 hidden: false,
                 layer: 0,
+                id: 0,
             },
-            Instance { def: 0, xf: Xform::translation([0.05, 1.1, 0.0]), hidden: false, layer: 0 },
+            Instance { def: 0, xf: Xform::translation([0.05, 1.1, 0.0]), hidden: false, layer: 0, id: 0 },
         ];
         s.defs.push(def("Table", false, top, legs));
         let mut shelf_def = def("Shelf 'A' \"Tür\" \\ #1 € 😀", true, shelf, Vec::new());
@@ -3728,15 +3729,16 @@ mod tests {
         s.defs.push(shelf_def);
         s.defs.push(def("", false, triangle, Vec::new()));
         s.root.instances = vec![
-            Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0 },
-            Instance { def: 0, xf: turn([1.0, 2.0, 3.0], 37.0, [0.5, 0.5, 0.0]), hidden: false, layer: 0 },
+            Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 },
+            Instance { def: 0, xf: turn([1.0, 2.0, 3.0], 37.0, [0.5, 0.5, 0.0]), hidden: false, layer: 0, id: 0 },
             Instance {
                 def: 2,
                 xf: Xform::translation([0.0, 5.0, 1.0]).after(&turn([0.0, 0.0, 1.0], 90.0, [0.0; 3])),
                 hidden: false,
                 layer: 0,
+                id: 0,
             },
-            Instance { def: 3, xf: Xform::IDENTITY, hidden: false, layer: 0 },
+            Instance { def: 3, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 },
         ];
 
         let w = written(&s);
@@ -3772,7 +3774,7 @@ mod tests {
         let stretch = turn([0.0, 0.0, 1.0], 30.0, [0.0; 3]).after(&Xform::from_fn(|p| [2.0 * p[0], p[1] + 1.0, 0.5 * p[2]]));
         let slant = Xform::from_fn(|p| [p[0] + 0.5 * p[1], p[1] - 2.0, p[2]]);
         s.root.instances =
-            [Xform::IDENTITY, mirror, stretch, slant].iter().map(|&xf| Instance { def: 0, xf, hidden: false, layer: 0 }).collect();
+            [Xform::IDENTITY, mirror, stretch, slant].iter().map(|&xf| Instance { def: 0, xf, hidden: false, layer: 0, id: 0 }).collect();
         let w = written(&s);
         assert_eq!(w.products, 5, "the model, the bracket, and three brackets reshaped");
         assert_eq!(w.left_out, vec!["3 scaled or mirrored copies (each written as a part of its own)".to_string()]);
@@ -3794,8 +3796,8 @@ mod tests {
         ghost.attributes = vec![a("Hidden", "true")];
         let mut s = Scene { defs: vec![post, ghost], ..Default::default() };
         s.root.instances = vec![
-            Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 },
-            Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0 },
+            Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 },
+            Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 },
         ];
         let drawn = s.flatten();
         assert_eq!(drawn.faces.len(), 18, "three posts, no ghost");
@@ -3813,12 +3815,12 @@ mod tests {
         // a post (a Dynamic Component) with a face on Lids and a knob in it, a group on Knobs; its copy on Posts
         let mut post = cube(1.0);
         post.set_layer(0, 2);
-        let knob = Instance { def: 1, xf: Xform::translation([0.4, 0.4, 1.0]), hidden: false, layer: 3 };
+        let knob = Instance { def: 1, xf: Xform::translation([0.4, 0.4, 1.0]), hidden: false, layer: 3, id: 0 };
         let mut post = def("Post", true, post, vec![knob]);
         post.attributes = vec![a("Material", "#00ff00")];
         let mut s = Scene { defs: vec![post, def("Knob", false, cube(0.2), Vec::new())], ..Default::default() };
         s.layers.extend([Layer::new("Posts", true, 1), Layer::new("Lids", false, 2), Layer::new("Knobs", false, 3)]);
-        s.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 1 }];
+        s.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 1, id: 0 }];
         for layer0 in [true, false] {
             s.layers[0].visible = layer0;
             s.sync_layers();
@@ -3934,8 +3936,8 @@ mod tests {
         m.lines.push([1, v]);
         let mut s = Scene::default();
         s.defs.push(def("Box", true, m, Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [2.0 * p[0], p[1], 3.0 * p[2]]), hidden: false, layer: 0 });
-        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [-p[0], p[1], p[2]]), hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [2.0 * p[0], p[1], 3.0 * p[2]]), hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [-p[0], p[1], p[2]]), hidden: false, layer: 0, id: 0 });
         let w = written(&s);
         let back = read_back(&w).scene.flatten();
         let flat = s.flatten();
@@ -3975,8 +3977,8 @@ mod tests {
         post.set_layer(2, 3);
         s.defs.push(def("Post", true, post, Vec::new()));
         s.root.instances = vec![
-            Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 1 },
-            Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2 },
+            Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 1, id: 0 },
+            Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2, id: 0 },
         ];
         // loose faces: the top and bottom of a cube on Floor, the rest on Layer0; an edge of the top on Floor with it, an
         // edge of the bottom on Walls without it; a loose line on Doors running on into one on Layer0
@@ -4227,7 +4229,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Scene::from_mesh(cube(1.0));
         s.defs.push(def("Box", true, cube(0.5), Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
         for name in ["model.step", "model.STP"] {
             let path = dir.join(name);
             crate::save_scene(&s, &path).unwrap();
@@ -4773,6 +4775,37 @@ END-ISO-10303-21;
             .unwrap();
         let c = daedalus_core::curve::curve_through(m, next.0, next.1).expect("the top edge is a circle");
         assert!(c.closed && c.segments() == 24 && (c.radius - 0.005).abs() < 1e-12, "{c:?}");
+    }
+
+    /// DAE-50 with DAE-24: identities are not saved, so a STEP file is read with none (a reader giving any could give one
+    /// twice, or one the session gave already); the model made of it gives every face and every corner of each part one (the
+    /// curved faces' triangles and their corners too), and every copy placed one, a component's two copies too. The model
+    /// takes each from the session's counter, so none is given twice.
+    #[test]
+    fn a_step_file_read_into_a_model_gives_every_face_corner_and_copy_an_identity_of_its_own() {
+        let curved = read(cylinder("CYLINDRICAL_SURFACE('',#110,5.)", ".T.").as_bytes()).unwrap().scene;
+        let mut s = Scene::default();
+        s.defs.push(def("Post", true, cube(0.1), Vec::new()));
+        s.root.instances =
+            [0.0, 1.0].map(|x| Instance { def: 0, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0, id: 0 }).to_vec();
+        let placed = read_back(&written(&s)).scene;
+        for (scene, copies) in [(curved, 0), (placed, 2)] {
+            let none = |c: &Context| {
+                c.mesh.face_ids.iter().all(|&id| id == 0) && c.mesh.vertex_ids.is_empty() && c.instances.iter().all(|i| i.id == 0)
+            };
+            assert!(none(&scene.root) && scene.defs.iter().all(|d| none(&d.ctx)), "none as read");
+            let model = daedalus_core::Model::from_scene(scene).unwrap();
+            let doc = model.document();
+            let mut placed = 0;
+            for c in std::iter::once(&doc.root).chain(doc.defs.iter().map(|d| &d.ctx)) {
+                let m = &c.mesh;
+                assert!((0..m.faces.len()).all(|f| m.face_id(f) != 0), "each face has one");
+                assert!((0..m.positions.len() as u32).all(|v| m.vertex_id(v) != 0), "each corner has one");
+                assert!(c.instances.iter().all(|i| i.id != 0), "each copy has one");
+                placed += c.instances.len();
+            }
+            assert_eq!(placed, copies);
+        }
     }
 
     #[test]

@@ -120,7 +120,8 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - Every kernel or format feature gets a unit test. Solids are verified with **signed volume and Euler
   characteristic**; flat patterns are cross-checked against bend deduction by hand-computed numbers.
 - Edits are atomic undo steps; a failed edit must leave the model unchanged (`Model::edit`). An undo step keeps the model in parts (the geometry being edited, the loose geometry, each definition, the notes, layers and scenes), and a part an edit did not change is shared with the step before it (`Arc`, found by comparing), so a step costs what the edit changed. Measure with `cargo test --release -p daedalus-core --test undo_bench -- --ignored --nocapture`.
-- Face indices are not stable (every edit that removes or adds faces renumbers them); a face's identity is (`FaceId`, `HalfEdgeMesh::face_id`). It stays with the face through Push/Pull (the pushed face keeps it on its far side; new walls and the base left behind get new ones; a face that another lands on back to back keeps it on its largest piece left, the other pieces get new ones; a face stretched past its own edge keeps it on its largest piece still facing its way, the pieces turned round (an overhang's bottom) get new ones), merging coplanar faces (the merged face keeps the first joined face's), repair, collapse, fillet and erasing other faces; a split gives the new half a new one. `face_index` and `face_indices` find a face again by identity: use them where a face is tracked across an edit (the selection, Stress Test picks, `Model::settle_layers`). Numbers are never given out twice in a session (a global counter, kept ahead of what a file holds).
+- Face indices are not stable (every edit that removes or adds faces renumbers them); a face's identity is (`FaceId`, `HalfEdgeMesh::face_id`). It stays with the face through Push/Pull (the pushed face keeps it on its far side; new walls and the base left behind get new ones; a face that another lands on back to back keeps it on its largest piece left, the other pieces get new ones; a face stretched past its own edge keeps it on its largest piece still facing its way, the pieces turned round (an overhang's bottom) get new ones), merging coplanar faces (the merged face keeps the first joined face's), repair, collapse, fillet and erasing other faces; a split gives the new half a new one. `face_index` and `face_indices` find a face again by identity: use them where a face is tracked across an edit (the selection, the Solid Inspector's flagged faces, Stress Test picks, also in a saved study, `Model::settle_layers`). Numbers are never given out twice in a session (a global counter, kept ahead of what a file holds).
+- Vertices and instances have identities too, for the session only (not saved: a model read from a file gets new ones): a vertex's `VertexId` (`HalfEdgeMesh::vertex_id`; an edge or a loose line is known by its two ends', `edge_id`, found again with `edge_indices`) and an instance's `InstanceId` (`Instance::id`, given by `Scene::identify` after every edit; 0 = none yet). The selection (`SelectionIds` in `tools.rs`) and `Model::settle_layers` follow lines and groups by them. Explode and Mirror in place keep the faces', vertices' and instances' identities (`Mesh::append_moved`; a corner Mirror flips away from what stays is split in two, and the flipped one keeps the identity; a corner welded onto one already there is that one, with its identity, so a line ending there is known by other ends); a copy (Copy, a mirror copy, a second explode of the same component) is new and gets new ones.
 - Importers/exporters stay behind the traits. Formats with licence or SDK constraints (DWG, SKP, FBX) go in
   optional, feature-gated modules.
 - Keep K-factor, bend radius and other fabricator values as inputs, never constants.
@@ -145,12 +146,20 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   snapshot the layers' visibility, a layer followed a step at a time (`layer_across`: the same place, or the same name
   across a step that added or deleted one), so stepping through the history keeps the scene's layers; steps that then
   change nothing are dropped. A tool that makes faces from a face carries its layer (as its paint), and a Solid Tool's
-  result goes on its source solid's layer; `Model::settle_layers` puts only new faces still on Layer0 on the current layer.
+  result goes on its source solid's layer; `Model::settle_layers` puts only new faces, lines and instances (by identity: not
+  in the open context before the edit; the pieces of an edge or line the edit cut, where it was or where a push stretched
+  it, are not new, nor are the pieces of a face cut only along edges that were there, lying where it was and facing its
+  way; a piece a new edge cuts off, as the half of a face a line is drawn across, and a part a push turns round are new)
+  still on Layer0 on the current layer. Explode and Mirror in place make nothing new. Trim's pieces and an edge a fillet's
+  strip cuts back keep the line's or edge's colour, layer and Hide flag.
 - The Stress Test study in a `.ddls` (its `stress` lines) is the viewer's own text with its own version
   (`daedalus-viewer/src/stressui/save.rs`): a change there leaves the `.ddls` version alone, and an older Daedalus opens the
   model without a study it cannot read. Version 2 finds a part inside groups by its path of instance numbers and writes a
-  result's surface as shared corners, squares and each case's values at the corners (four significant digits); a study
-  version 1 holds (a part in the top level, no result) is still written as version 1.
+  result's surface as shared corners, squares and each case's values at the corners (four significant digits); version 3
+  writes the picked faces by their identities (`@` and the number for a face without one of its own: one of a group or
+  component placed more than once in the part, `Scene::part_face_ids`), so a study saved before an edit finds its faces
+  again; versions 1 and 2 wrote numbers, kept only on the shape they were picked on. A study is written in the oldest
+  version that holds it (1: a part in the top level, no picks, no result; 2: no picks).
 - 3MF: each group or component at the top is an object (a component's copies share it, each a build item with its
   transform; a mirrored copy or Dynamic Component is baked into its own), nested ones are written into it, the loose faces
   are one more object; paint as `basematerials`; Save writes the units shown (feet and inches as inches), Export and Open

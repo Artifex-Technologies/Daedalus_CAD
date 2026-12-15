@@ -242,6 +242,7 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
     for (i, &u) in used.iter().enumerate() {
         if u {
             renumber[i] = out.add_vertex(mesh.positions[i]);
+            out.set_vertex_id(renumber[i], mesh.vertex_id(i as u32));
         }
     }
     for f in faces {

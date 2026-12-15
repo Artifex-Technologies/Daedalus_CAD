@@ -4,15 +4,16 @@
 //! One line each, the first word naming it:
 //!
 //! ```text
-//! stress 2                       the text's own version
+//! stress 3                       the text's own version
 //! part 1/3 9f2c1d0a7b4e5a60 9f2c...  where the part is: the numbers of the groups and components it is inside, from the top
 //!                                level down, and its own (`3`: instance 3 of the top level; `1/3`: instance 3 inside instance
 //!                                1); a fingerprint of the part's shape when the picks were made, and of the shape the saved
 //!                                result belongs to
 //! material Mild steel (A36)      the material's name
 //! settings 60 0 1 1              cubes along the longest side, the case shown, the result shown, the bend drawn larger
-//! supports 4 7                   faces held
-//! case 100 0 0 12,13 Case 1      force (N), direction, own weight, load faces ("-": none), name
+//! supports 4 7                   faces held, each by its identity (`@` and its number for a face without one of its own: a
+//!                                face of a group or component placed more than once in the part)
+//! case 100 0 0 12,13 Case 1      force (N), direction, own weight, load faces as above ("-": none), name
 //! result 1.5                     the seconds the run took; the surfaces and reports follow
 //! surface 2402 2400              the surface the reports after it are drawn on: its corners and squares, on the lines after it
 //! p 0.0125 0 0.01                a corner (single precision)
@@ -25,18 +26,21 @@
 //!
 //! The cases of a run are drawn on the same squares, so the corners and squares are written once and each case adds only its
 //! values. Version 1 (still read) named a part in the top level only (`part 3`) and wrote each square on a line of its own:
-//! `q`, its corners, their displacements and stresses (single precision) and its face, 29 words. A study version 1 holds (a
-//! part in the top level, no result) is still written as version 1, so an earlier Daedalus reads it.
+//! `q`, its corners, their displacements and stresses (single precision) and its face, 29 words. Versions 1 and 2 (still read)
+//! wrote the picked faces by their numbers. A study is written in the oldest version that holds it, so an earlier Daedalus
+//! reads it: version 1 for a part in the top level with no picks and no result, version 2 for one with no picks.
 //!
-//! The picks of a part whose shape has changed since are left behind (their face numbers may not fit any more) and the result
-//! is kept, marked as out of date.
+//! When the part's shape has changed since, a face picked by its identity is found again wherever its number went (a face
+//! that is gone is left behind), a face picked by its number is left behind (that number may not fit any more), and the
+//! result is kept, marked as out of date.
 
 use super::{CaseSetup, Stress, DIRECTIONS};
 use daedalus_core::model::Model;
+use daedalus_core::FaceId;
 use daedalus_fea::{Material, Report, SurfaceQuad};
 use std::collections::HashMap;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// A fingerprint of a part's shape (FNV-1a over its triangles' corners to a nanometre): the same part reads the same, an
 /// edit that moves anything changes it.
@@ -64,6 +68,25 @@ fn flag(b: bool) -> u8 {
 
 fn list(v: &[usize]) -> String {
     v.iter().map(usize::to_string).collect::<Vec<_>>().join(" ")
+}
+
+/// A picked face as it is read: by its identity, or by its number (versions 1 and 2, and a face without an identity of its
+/// own).
+enum Pick {
+    Id(FaceId),
+    Number(usize),
+}
+
+impl Pick {
+    /// A pick as `version` wrote it.
+    fn read(w: &str, version: u32) -> Option<Pick> {
+        match (w.strip_prefix('@'), version >= 3) {
+            (Some(n), true) => n.parse().ok().map(Pick::Number),
+            (None, true) => w.parse().ok().filter(|&id| id != 0).map(Pick::Id),
+            (None, false) => w.parse().ok().map(Pick::Number),
+            (Some(_), false) => None,
+        }
+    }
 }
 
 /// `x` to four significant digits, as short as that is written: "5.988e7", "-1.2e-6", "3.5", "0".
@@ -164,17 +187,29 @@ struct Surface {
 impl Stress {
     /// The study as text for the `.ddls`.
     pub fn to_text(&self) -> String {
-        // what version 1 holds (a part in the top level, no result) is written as version 1, so an earlier Daedalus reads it
-        let version = if self.open.is_empty() && self.result.is_none() { 1 } else { VERSION };
+        // the oldest version that holds the study, so an earlier Daedalus reads it: picks by identity need this one, a part
+        // inside a group or a result version 2
+        let picks = !self.supports.is_empty() || self.cases.iter().any(|c| !c.loads.is_empty());
+        let version = if picks {
+            VERSION
+        } else if self.open.is_empty() && self.result.is_none() {
+            1
+        } else {
+            2
+        };
+        // a face by its identity, so an edit that renumbers the part's faces finds it again
+        let pick = |&f: &usize| match self.mesh.face_id(f) {
+            0 => format!("@{f}"),
+            id => id.to_string(),
+        };
         let mut s = format!("stress {version}\n");
         let place = self.open.iter().chain([&self.instance]).map(usize::to_string).collect::<Vec<_>>().join("/");
         s.push_str(&format!("part {place} {:016x} {:016x}\n", self.part_hash, self.result_hash));
         s.push_str(&format!("material {}\n", Material::presets().get(self.material).map_or("", |m| m.name.as_str())));
         s.push_str(&format!("settings {} {} {} {}\n", self.divisions, self.active, flag(self.show), flag(self.exaggerate)));
-        s.push_str(&format!("supports {}\n", list(&self.supports)));
+        s.push_str(&format!("supports {}\n", self.supports.iter().map(pick).collect::<Vec<_>>().join(" ")));
         for c in &self.cases {
-            let loads =
-                if c.loads.is_empty() { "-".to_string() } else { c.loads.iter().map(usize::to_string).collect::<Vec<_>>().join(",") };
+            let loads = if c.loads.is_empty() { "-".to_string() } else { c.loads.iter().map(pick).collect::<Vec<_>>().join(",") };
             s.push_str(&format!("case {} {} {} {} {}\n", c.force, c.direction, flag(c.gravity), loads, one_line(&c.name)));
         }
         if let Some((reports, seconds, _)) = &self.result {
@@ -185,8 +220,8 @@ impl Stress {
     }
 
     /// A study read back from `text` (what [`Stress::to_text`] wrote) for the instance it names, whichever groups are open.
-    /// Its result is as the file had it; when the part's shape is not the one it was made on, the picks are left out and the
-    /// result is out of date.
+    /// Its result is as the file had it; when the part's shape is not the one it was made on, the result is out of date and
+    /// only the picks found by their faces' identities are kept.
     pub fn from_text(model: &Model, text: &str) -> Result<Stress, String> {
         let bad = |what: &str| format!("the saved Stress Test is not readable ({what})");
         let mut lines = text.lines();
@@ -199,8 +234,10 @@ impl Stress {
         let (mut saved_part, mut saved_result) = (0u64, 0u64);
         let mut material = String::new();
         let (mut divisions, mut active, mut show, mut exaggerate) = (0usize, 0usize, false, true);
-        let mut supports = Vec::new();
+        let mut supports: Vec<Pick> = Vec::new();
         let mut cases: Vec<CaseSetup> = Vec::new();
+        // each case's load faces, as they were saved
+        let mut loads: Vec<Vec<Pick>> = Vec::new();
         let mut seconds = None;
         let mut reports: Vec<Report> = Vec::new();
         let mut surfaces: Vec<Surface> = Vec::new();
@@ -225,20 +262,21 @@ impl Stress {
                     (divisions, active, show, exaggerate) = (p(d)?, p(a)?, p(s)? != 0, p(e)? != 0);
                 }
                 "supports" => {
-                    supports = rest.split_whitespace().map(|w| w.parse::<usize>().map_err(|_| bad("supports"))).collect::<Result<_, _>>()?
+                    supports =
+                        rest.split_whitespace().map(|w| Pick::read(w, version).ok_or_else(|| bad("supports"))).collect::<Result<_, _>>()?
                 }
                 "case" => {
                     let mut w = rest.splitn(5, ' ');
                     let force = num(w.next()).ok_or_else(|| bad("case"))?;
                     let direction = w.next().and_then(|d| d.parse::<usize>().ok()).ok_or_else(|| bad("case"))?;
                     let gravity = w.next() == Some("1");
-                    let loads = match w.next() {
+                    loads.push(match w.next() {
                         Some("-") => vec![],
-                        Some(l) => l.split(',').map(|f| f.parse::<usize>().map_err(|_| bad("case"))).collect::<Result<_, _>>()?,
+                        Some(l) => l.split(',').map(|f| Pick::read(f, version).ok_or_else(|| bad("case"))).collect::<Result<_, _>>()?,
                         None => return Err(bad("case")),
-                    };
+                    });
                     let name = w.next().ok_or_else(|| bad("case"))?.to_string();
-                    cases.push(CaseSetup { name, loads, force, direction: direction.min(DIRECTIONS.len() - 1), gravity });
+                    cases.push(CaseSetup { name, loads: vec![], force, direction: direction.min(DIRECTIONS.len() - 1), gravity });
                 }
                 "result" => seconds = Some(num(Some(rest.trim())).ok_or_else(|| bad("result"))?),
                 "report" => {
@@ -301,12 +339,18 @@ impl Stress {
         let mut s = Stress::at(model, &place, instance)?;
         let same = saved_part == s.part_hash;
         let faces = s.mesh.faces.len();
+        let at = s.faces_by_id();
+        // a face by its identity wherever its number went, one by its number only on the shape it was picked on
+        let find = |p: &Pick| match *p {
+            Pick::Id(id) => at.get(&id).copied(),
+            Pick::Number(f) => (same && f < faces).then_some(f),
+        };
+        s.supports = supports.iter().filter_map(find).collect();
+        for (c, l) in cases.iter_mut().zip(&loads) {
+            c.loads = l.iter().filter_map(find).collect();
+        }
         if cases.is_empty() {
             cases.push(CaseSetup::new(1));
-        }
-        s.supports = if same { supports.into_iter().filter(|f| *f < faces).collect() } else { vec![] };
-        for c in &mut cases {
-            c.loads = if same { c.loads.iter().copied().filter(|f| *f < faces).collect() } else { vec![] };
         }
         s.active = active.min(cases.len() - 1);
         s.cases = cases;

@@ -110,6 +110,13 @@ impl Xform {
     }
 }
 
+/// A placed copy's identity: it stays with the copy while its number in its context changes (an edit that erases or adds
+/// others), through moves, Mirror and Explode (a group inside the one exploded keeps its own). A copy made of it is new. 0
+/// means none yet; [`Scene::identify`] gives such copies new ones. Not saved: a model read from a file gets new ones.
+pub type InstanceId = u64;
+
+static NEXT_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A placed copy of a definition.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Instance {
@@ -120,6 +127,8 @@ pub struct Instance {
     pub hidden: bool,
     /// The layer it is on (an index into `Scene::layers`); a layer switched off hides it like Hide does.
     pub layer: u16,
+    /// Its identity (see [`InstanceId`]).
+    pub id: InstanceId,
 }
 
 /// Loose geometry and the instances placed among it: the model's top level, or the inside of a definition.
@@ -756,15 +765,16 @@ impl Scene {
     }
 
     /// The identity of each face of a part made of `pieces`, in the order their [`Piece::placed_whole`] meshes put the faces
-    /// in, hidden ones too, as the Stress Test reads a part (0 for a face that has none, or that a copy of its component
-    /// already placed: an identity is only given once).
+    /// in, hidden ones too, as the Stress Test reads a part: 0 for a face that has none, and for one whose identity another
+    /// face of the part has too (a face of a group or component placed more than once in it), so an identity names one face
+    /// of the part, or none (which of the copies is placed first changes when one is erased).
     pub fn part_face_ids(pieces: &[Piece]) -> Vec<crate::FaceId> {
-        let mut seen = std::collections::HashSet::new();
-        pieces
-            .iter()
-            .flat_map(|p| (0..p.mesh.faces.len()).map(|f| p.mesh.face_id(f)))
-            .map(|id| if id != 0 && seen.insert(id) { id } else { 0 })
-            .collect()
+        let ids: Vec<crate::FaceId> = pieces.iter().flat_map(|p| (0..p.mesh.faces.len()).map(|f| p.mesh.face_id(f))).collect();
+        let mut count: HashMap<crate::FaceId, usize> = HashMap::new();
+        for &id in &ids {
+            *count.entry(id).or_default() += 1;
+        }
+        ids.into_iter().map(|id| if count[&id] == 1 { id } else { 0 }).collect()
     }
 
     /// [`Scene::parts`] piece by piece: each part is its pieces' [`Piece::placed`] meshes one after the other, in this order.
@@ -846,6 +856,32 @@ impl Scene {
                     if i.def > d {
                         i.def -= 1;
                     }
+                }
+            }
+        }
+    }
+
+    /// Gives what has no identity yet a new one: every face and vertex of every context's mesh (see [`crate::FaceId`],
+    /// [`crate::mesh::VertexId`]) and every placed copy (see [`InstanceId`]); a copy whose identity another before it in its
+    /// context has gets a new one too.
+    pub fn identify(&mut self) {
+        for c in std::iter::once(&mut self.root).chain(self.defs.iter_mut().map(|d| &mut d.ctx)) {
+            let m = &mut c.mesh;
+            for f in 0..m.faces.len() {
+                if m.face_id(f) == 0 {
+                    m.set_face_id(f, crate::mesh::fresh_face_id());
+                }
+            }
+            for v in 0..m.positions.len() as u32 {
+                if m.vertex_id(v) == 0 {
+                    m.set_vertex_id(v, crate::mesh::fresh_vertex_id());
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            for i in &mut c.instances {
+                if i.id == 0 || !seen.insert(i.id) {
+                    i.id = NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    seen.insert(i.id);
                 }
             }
         }
@@ -940,7 +976,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: unit, instances: vec![] },
         });
-        let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]), hidden: false, layer: 0 };
+        let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]), hidden: false, layer: 0, id: 0 };
         s.defs.push(Definition {
             name: "Box".into(),
             component: false,
@@ -950,7 +986,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: Mesh::new(), instances: vec![inner, inner] },
         });
-        s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0 });
+        s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
         let flat = s.flatten();
         assert_eq!(flat.faces.len(), 2);
         assert!(close(flat.positions[0], [5.0, 0.0, 1.0]));
@@ -981,7 +1017,7 @@ mod tests {
             part: None,
             ctx: Context { mesh: Mesh::new(), instances },
         };
-        let inst = |def: usize, layer: u16| Instance { def, xf: Xform::IDENTITY, hidden: false, layer };
+        let inst = |def: usize, layer: u16| Instance { def, xf: Xform::IDENTITY, hidden: false, layer, id: 0 };
         // the root holds group 0 (on A), which holds group 1 (on Layer0), which holds group 2 (on B)
         s.defs.push(def(vec![inst(1, 0)]));
         s.defs.push(def(vec![inst(2, 2)]));
@@ -1004,6 +1040,43 @@ mod tests {
         assert_eq!([&[][..], &[0], &[0, 0]].map(|p| s.path_off(p)), [false, true, true]);
     }
 
+    /// DAE-50 with DAE-91: a part's face identities are in the order of its whole pieces, as the Stress Test reads it (a
+    /// hidden face too, in its place), and a face whose identity several copies in the part share (a component placed twice
+    /// in it) has none, while a copy on its own has its own.
+    #[test]
+    fn a_part_s_face_identities_follow_its_whole_pieces_and_name_no_face_copies_share() {
+        let triangles = |ids: &[crate::FaceId]| {
+            let mut m = Mesh::new();
+            for (k, &id) in ids.iter().enumerate() {
+                let x = k as f64;
+                let v = [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]].map(|p| m.add_vertex(p));
+                m.add_face(v.to_vec());
+                m.set_face_id(k, id);
+            }
+            m
+        };
+        let def = |name: &str, mesh: Mesh, instances: Vec<Instance>| Definition {
+            name: name.into(),
+            component: true,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh, instances },
+        };
+        let leaf = |x: f64| Instance { def: 0, xf: Xform::translation([x, 0.0, 1.0]), hidden: false, layer: 0, id: 0 };
+        let mut own = triangles(&[1, 2]);
+        own.set_hidden(0, true);
+        let mut s = Scene::default();
+        s.defs.push(def("Leaf", triangles(&[7]), Vec::new()));
+        s.defs.push(def("Part", own, vec![leaf(0.0), leaf(5.0)]));
+        s.root.instances.push(Instance { def: 1, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        let ids = |s: &Scene| Scene::part_face_ids(&s.part_pieces(&[]).0[0].1);
+        assert_eq!(ids(&s), [1, 2, 0, 0], "the hidden face in its place; the leaf's face is on both copies");
+        s.defs[1].ctx.instances.pop();
+        assert_eq!(ids(&s), [1, 2, 7], "one copy left: its face is its own");
+    }
+
     #[test]
     fn copies_nested_inside_copies_are_refused_past_the_budget() {
         // a definition holding two copies of the next, `levels` deep, the last a lone vertex: 2^levels - 1 copies placed
@@ -1015,7 +1088,7 @@ mod tests {
                 if last {
                     mesh.add_vertex([0.0; 3]);
                 }
-                let inst = Instance { def: k + 1, xf: Xform::translation([1.0, 0.0, 0.0]), hidden, layer: 0 };
+                let inst = Instance { def: k + 1, xf: Xform::translation([1.0, 0.0, 0.0]), hidden, layer: 0, id: 0 };
                 s.defs.push(Definition {
                     name: format!("Level{k}"),
                     component: true,
@@ -1026,7 +1099,7 @@ mod tests {
                     ctx: Context { mesh, instances: if last { Vec::new() } else { vec![inst, inst] } },
                 });
             }
-            s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0 });
+            s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
             s
         };
         assert_eq!(chain(10, false).check_placed(), Ok(()));
