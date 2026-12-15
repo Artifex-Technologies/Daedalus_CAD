@@ -875,7 +875,9 @@ impl Tools {
     }
 
     /// Selects what `ids` names that is still in the model, wherever its number went: Push/Pull, Mirror, undo and redo keep a
-    /// selected face, edge, group or component selected while it exists, in the group or component that was open.
+    /// selected face, edge, group or component selected while it exists, in the group or component that was open. `ids` is
+    /// the selection as it was right before the last change: an edge that change left known by other ends is followed to
+    /// them (see [`Model::edges_after`]).
     pub fn reselect(&mut self, model: &Model, ids: &SelectionIds) {
         if ids.open != model.open_path() {
             return;
@@ -883,7 +885,7 @@ impl Tools {
         let mesh = model.mesh();
         self.selected = mesh.face_indices(&ids.faces).into_iter().flatten().collect();
         self.selected.sort_unstable();
-        self.edges = mesh.edge_indices(&ids.edges).into_iter().flatten().collect();
+        self.edges = mesh.edge_indices(&model.edges_after(&ids.edges)).into_iter().flatten().collect();
         self.edges.sort_unstable();
         self.edges.dedup();
         let at: std::collections::HashMap<InstanceId, usize> =
@@ -1974,9 +1976,11 @@ impl Tools {
                 if d == 0.0 {
                     return Err("a push of 0 changes nothing; type another distance".into());
                 }
-                // the selection as it is now, found again once the push is taken back and made again
-                let keep = self.selected_ids(model);
+                // the selection as it is now, found again once the push is taken back and made again: its edges as the
+                // undo leaves them known, which the new push then follows
+                let mut keep = self.selected_ids(model);
                 model.undo();
+                keep.edges = model.edges_after(&keep.edges);
                 if let Err(e) = self.push_keeping(model, face, d, &keep) {
                     // the refused distance leaves the push as it was (a failed edit leaves the redo step in place)
                     model.redo();
@@ -3544,6 +3548,58 @@ mod tests {
         assert_eq!(t.mirror_selection(&mut m, [2.0, 0.0, 0.0], [1.0, 0.0, 0.0], false), Ok(1));
         assert_eq!(t.edges.len(), 1, "still selected");
         assert!(t.edges[0].iter().all(|&v| x(&m, v) == 3.0), "where it was flipped to");
+    }
+
+    /// DAE-98: a line flipped in place onto a corner already there stays selected, though the welded corner keeps its own
+    /// identity (the line is known by other ends afterwards), and so it does through undo and redo, as the viewer does them.
+    #[test]
+    fn a_line_mirrored_onto_a_corner_already_there_stays_selected_through_undo_and_redo() {
+        let mut m = Model::new();
+        m.add_line([3.0, 0.0, 0.0], [4.0, 0.0, 0.0]).unwrap();
+        m.add_line([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        let x = |m: &Model, v: u32| m.mesh().positions[v as usize][0];
+        let up = m.mesh().lines.iter().copied().find(|&[a, b]| x(&m, a) == 1.0 && x(&m, b) == 1.0).unwrap();
+        let mut t = Tools::default();
+        t.select_edge(up, false, false);
+        assert_eq!(t.mirror_selection(&mut m, [2.0, 0.0, 0.0], [1.0, 0.0, 0.0], false), Ok(1));
+        assert_eq!(t.edges.len(), 1, "still selected");
+        assert!(t.edges[0].iter().all(|&v| x(&m, v) == 3.0), "where it was flipped to, on the corner there");
+        for (undo, at) in [(true, 1.0), (false, 3.0)] {
+            let keep = t.selected_ids(&m);
+            assert!(if undo { m.undo() } else { m.redo() });
+            t.model_changed();
+            t.reselect(&m, &keep);
+            assert_eq!(t.edges.len(), 1, "still selected (undo: {undo})");
+            assert!(t.edges[0].iter().all(|&v| x(&m, v) == at), "at x = {at}");
+        }
+    }
+
+    /// DAE-98: a box's side pushed onto another box has its corners welded onto the corners there: a selected edge of the side
+    /// stays selected on the edge the boxes share. A distance typed then takes the push back and makes it again: the edge is
+    /// followed back across the undo first, so it stays selected where the new push leaves it.
+    #[test]
+    fn a_selected_edge_a_push_welds_stays_selected_also_when_the_distance_is_typed_again() {
+        let mut m = Model::new();
+        for x in [0.0, 2.0] {
+            let f = m.add_rectangle([x, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+            m.push_pull(f, 1.0).unwrap();
+        }
+        let p = |m: &Model, v: u32| m.mesh().positions[v as usize];
+        // an edge along y on top at `x`
+        let on_top = |m: &Model, e: [u32; 2], x: f64| e.iter().all(|&v| (p(m, v)[0] - x).abs() < 1e-9 && p(m, v)[2] == 1.0);
+        let edge = m.mesh().to_mesh().edges().into_iter().map(|(a, b)| [a, b]).find(|&e| on_top(&m, e, 1.0)).unwrap();
+        let side = (0..m.mesh().face_count()).find(|&f| m.mesh().face_vertices(f).iter().all(|&v| p(&m, v)[0] == 1.0)).unwrap();
+        let mut t = Tools::default();
+        t.set_tool(Tool::PushPull);
+        t.select_edge(edge, false, false);
+        t.push(&mut m, side, 1.0).unwrap();
+        assert!(t.edges.len() == 1 && on_top(&m, t.edges[0], 2.0), "on the edge the boxes share");
+        t.type_entry(&mut m, "0.5").unwrap();
+        assert!((m.mesh().signed_volume() - 2.5).abs() < 1e-9, "the push made again, short of the other box");
+        // the shared edge was the other box's too, and an undo gives back both (see `Model::edges_after`)
+        assert_eq!(t.edges.len(), 2);
+        assert!(t.edges.iter().any(|&e| on_top(&m, e, 1.5)), "where the new push leaves it");
+        assert!(t.edges.iter().any(|&e| on_top(&m, e, 2.0)), "and the other box's");
     }
 
     #[test]
