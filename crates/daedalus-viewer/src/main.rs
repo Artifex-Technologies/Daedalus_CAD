@@ -1,6 +1,7 @@
 mod boxsel;
 mod camera;
 mod cursors;
+mod edgepick;
 mod filedlg;
 mod frame;
 mod icons;
@@ -8,9 +9,11 @@ mod layersui;
 mod pieces;
 #[cfg(target_os = "linux")]
 mod portal;
+mod printui;
 mod render;
 mod settings;
 mod sheetui;
+mod slicer;
 mod stressui;
 mod text3d;
 mod theme;
@@ -27,7 +30,7 @@ use glam::DVec3;
 use render::{FaceStyle, LineVertex, Renderer, Style, UiFrame};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tools::{on_text, Cursor, Guide, Hit, Snap, Tool, Tools, AXIS_COLORS, LABEL_FONT, SCREEN_TEXT_FONT};
+use tools::{on_text, Cursor, Guide, Hit, Pointer, Snap, TextAt, TextRef, Tool, Tools, AXIS_COLORS, LABEL_FONT, SCREEN_TEXT_FONT};
 use ui::{UiAction, UiView};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -104,6 +107,9 @@ struct State {
     /// The Stress Test panel is open, and the test under way (its part, picks, settings and last result).
     stress_open: bool,
     stress: Option<stressui::Stress>,
+    /// The 3D Print panel is open, and its settings and last check.
+    print_open: bool,
+    print: printui::Print,
     /// The Outliner is open; its rows, for the model state they were read at.
     outliner_open: bool,
     /// The Layers and Scenes panels are open; the name typed in them, the scene last gone to.
@@ -289,6 +295,8 @@ impl State {
             sheet_open: false,
             stress_open: false,
             stress: None,
+            print_open: false,
+            print: printui::Print::default(),
             sheet_tab: 0,
             flange_defaults: (20.0, 90.0, 0, false, false),
             fold_defaults: (false, 90.0, 10.0, 0, false),
@@ -459,6 +467,10 @@ impl State {
                     });
                 }
             }
+        }
+        // the 3D Print panel checks the new document
+        if self.print_open {
+            self.check_print();
         }
         // an import is a new, unsaved document; an opened file (with its study) or an empty one is unchanged
         self.saved = if mesh.positions.is_empty() || self.path.is_some() { self.state_key() } else { (u64::MAX, 0, 0) };
@@ -703,6 +715,9 @@ impl State {
                         Purpose::FlatDxf => {
                             path.set_extension("dxf");
                         }
+                        Purpose::CalculixDeck => {
+                            path.set_extension("inp");
+                        }
                         _ => {}
                     }
                 }
@@ -775,6 +790,20 @@ impl State {
                     Ok(()) => format!("Exported the flat pattern to {}.", short(&path)),
                     Err(e) => format!("Not exported: {e}."),
                 });
+            }
+            Purpose::CalculixDeck => {
+                // written on the stress test's own thread (a fine grid's deck takes seconds); render() says when it is done
+                let state = self.model.state();
+                let started = match &mut self.stress {
+                    Some(s) if s.state == state => s.export_calculix(path),
+                    Some(_) => Err("the model changed; click the part again to read it as it is now".into()),
+                    None => Err("pick a part in Stress Test first".into()),
+                };
+                self.message = Some(match started {
+                    Ok(()) => "Stress Test: writing the CalculiX input deck…".into(),
+                    Err(e) => format!("Not exported: {e}."),
+                });
+                self.window.request_redraw();
             }
         }
     }
@@ -880,14 +909,9 @@ impl State {
             let mut stress = self.stress.as_mut();
             for (i, placed) in &parts.inside {
                 // the part under a stress test: painted with its supports and loads, or drawn as the result
-                if let Some((sm, st)) = stress.as_mut().filter(|s| s.is_part(open, *i) && moving.is_none()).and_then(|s| s.display(state)) {
-                    let base = self.display.positions.len() as u32;
-                    tris.extend(st.iter().map(|ts| ts.iter().map(|tri| tri.map(|v| v + base)).collect::<Vec<_>>()));
-                    edges.extend(sm.visible_edges().into_iter().map(|(a, b)| (a + base, b + base)));
-                    // its colours are what it shows: Colour by Layer leaves them
-                    shown.extend(std::iter::repeat_n(None, sm.faces.len()));
-                    self.display.append(sm);
-                    self.owners.extend(std::iter::repeat_n(*i, sm.faces.len()));
+                if let Some(drawn) = stress.as_mut().filter(|s| s.is_part(open, *i) && moving.is_none()).and_then(|s| s.display(state)) {
+                    self.owners.extend(std::iter::repeat_n(*i, drawn.0.faces.len()));
+                    pieces::append_stress(&mut self.display, tris, edges, &mut shown, drawn);
                     continue;
                 }
                 let mut place = |xf: Option<&daedalus_core::scene::Xform>, owners: &mut Vec<usize>, display: &mut Mesh, lit_now: bool| {
@@ -949,15 +973,14 @@ impl State {
         // the ones before, so the lists add up in order: what `self.display.visible_edges()` gives, without sorting it all)
         self.sync_textures();
         let tiles: Vec<[f64; 2]> = self.model.textures().iter().map(|t| t.size).collect();
-        let by_layer: Vec<Option<[u8; 3]>> = if self.color_by_layer {
-            let layers = self.model.layers();
-            let color = |l: u16| layers.get(l as usize).map_or(daedalus_core::scene::layer_color(l as usize), |x| x.color);
-            shown.iter().map(|l| l.map(color)).collect()
-        } else {
-            Vec::new()
-        };
+        // 3D Print: the overhangs and thin walls painted on a copy of what is drawn (Colour by Layer steps aside while
+        // they are shown, or it would hide them)
+        let painted = if self.print_open { self.print.painted(&self.display, (self.doc, self.model.state())) } else { None };
+        // each face's layer colour with Colour by Layer (and no print check painted), None without it (a drawing of
+        // lines alone has an empty list)
+        let by_layer = (self.color_by_layer && painted.is_none()).then(|| pieces::layer_colours(&shown, self.model.layers()));
         self.gpu.set_scene(
-            &self.display,
+            painted.as_ref().unwrap_or(&self.display),
             &self.tris,
             &self.edges,
             &highlight,
@@ -965,7 +988,7 @@ impl State {
             &self.flagged,
             (self.faded_from, self.faded_vertex),
             &tiles,
-            &by_layer,
+            by_layer.as_deref(),
         );
         self.shown_highlight = highlight;
         self.window.request_redraw();
@@ -1092,7 +1115,7 @@ impl State {
             }
             let pa = self.camera.project(DVec3::from(self.display.positions[a as usize]), w, h)?;
             let pb = self.camera.project(DVec3::from(self.display.positions[b as usize]), w, h)?;
-            let d = segment_distance(self.cursor, pa, pb);
+            let d = edgepick::segment_distance(self.cursor, pa, pb);
             (d <= SNAP_RADIUS * 0.6).then_some((i, d))
         });
         let line = line.min_by(|x, y| x.1.total_cmp(&y.1)).map(|(i, _)| i);
@@ -1127,50 +1150,37 @@ impl State {
             })
     }
 
-    /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
-    /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
-    /// How far along the edge `a`-`b` (0 at `a`, 1 at `b`) the mouse is: where the pick ray passes nearest to it.
-    fn edge_click_param(&self, a: u32, b: u32) -> f64 {
-        let (w, h) = self.size();
-        let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
-        let (pa, pb) = (DVec3::from(self.display.positions[a as usize]), DVec3::from(self.display.positions[b as usize]));
-        let (e, r) = (pb - pa, pa - origin);
-        let (ee, de, dr, er) = (e.dot(e), dir.dot(e), dir.dot(r), e.dot(r));
-        let denom = ee * dir.dot(dir) - de * de;
-        if denom.abs() < 1e-18 {
-            return 0.5;
-        }
-        ((de * dr - dir.dot(dir) * er) / denom).clamp(0.0, 1.0)
+    /// What a left press where the mouse is would be for.
+    fn left_press(&self) -> LeftPress {
+        LeftPress::new(self.label_edit.is_some(), self.readonly.is_none(), self.label_at())
     }
 
-    fn edge_at(&self) -> Option<[u32; 2]> {
-        let (w, h) = self.size();
-        let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
-        let face_t = self.display.pick_triangles(&self.tris, origin.into(), dir.into()).map(|(_, t)| t);
-        let mut best: Option<([u32; 2], f32)> = None;
-        for &(a, b) in &self.edges {
-            if a >= self.active_vertices || b >= self.active_vertices {
-                continue;
-            }
-            let (pa, pb) = (DVec3::from(self.display.positions[a as usize]), DVec3::from(self.display.positions[b as usize]));
-            let (Some(sa), Some(sb)) = (self.camera.project(pa, w, h), self.camera.project(pb, w, h)) else { continue };
-            let d = segment_distance(self.cursor, sa, sb);
-            if d > EDGE_PICK_RADIUS * self.window.scale_factor() as f32 || best.is_some_and(|(_, bd)| d >= bd) {
-                continue;
-            }
-            // the point of the edge under the mouse must not be hidden by a face nearer the eye (its own faces are at the
-            // same depth, so they do not hide it)
-            let (dx, dy) = (sb.0 - sa.0, sb.1 - sa.1);
-            let l2 = dx * dx + dy * dy;
-            let s = if l2 > 0.0 { (((self.cursor.0 - sa.0) * dx + (self.cursor.1 - sa.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            let q = pa + (pb - pa) * s as f64;
-            let depth = (q - origin).dot(dir);
-            if face_t.is_some_and(|t| depth > t * 1.001 + 1e-3 * (1.0 + depth.abs())) {
-                continue;
-            }
-            best = Some(([a.min(b), a.max(b)], d));
+    /// The mouse, for moving text: where it is, the view's size, and the camera.
+    fn pointer(&self) -> Pointer {
+        Pointer { at: self.cursor, view: self.size(), camera: self.camera }
+    }
+
+    /// The screen as the edge pick sees it: the display, its triangles and the edges drawn.
+    fn screen(&self) -> edgepick::Screen<'_> {
+        edgepick::Screen {
+            camera: &self.camera,
+            size: self.size(),
+            mesh: &self.display,
+            tris: &self.tris,
+            edges: &self.edges,
+            active_vertices: self.active_vertices,
         }
-        best.map(|(e, _)| e)
+    }
+
+    /// How far along the edge `a`-`b` (0 at `a`, 1 at `b`) the mouse is: where the pick ray passes nearest to it.
+    fn edge_click_param(&self, a: u32, b: u32) -> f64 {
+        self.screen().along(self.cursor, a, b)
+    }
+
+    /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
+    /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
+    fn edge_at(&self) -> Option<[u32; 2]> {
+        self.screen().edge_at(self.cursor, EDGE_PICK_RADIUS * self.window.scale_factor() as f32)
     }
 
     /// What Entity Info shows about the selection (worked out again only when the model or the selection changed).
@@ -1829,6 +1839,12 @@ impl State {
         }
         let c = self.resolve_cursor();
         self.last_cursor = Some(c);
+        // the text a press here would offer the tool: Move lights it, not the face or group behind it
+        let text = match self.left_press() {
+            LeftPress::Tool(text) => text,
+            LeftPress::FinishTyping => None,
+        };
+        self.tools.hover_text(text);
         // a push just refused shows the model as it is (the last preview would look like it could be made)
         if self.tools.hover_preview(&self.model, &c) || self.highlight_changed() {
             self.refresh();
@@ -2524,6 +2540,30 @@ impl State {
         self.refresh();
     }
 
+    /// 3D Print: checks the model as it prints (what is shown, every group and component in place).
+    fn check_print(&mut self) {
+        self.print.check(self.document().flatten(), (self.doc, self.model.state()));
+    }
+
+    /// 3D Print's Open in OrcaSlicer: the model as 3MF, in millimetres, written into Daedalus's cache folder (named after the
+    /// document) and opened there.
+    fn open_in_slicer(&mut self) {
+        let Some(slicer) = self.print.slicer().cloned() else { return };
+        let folder = crate::slicer::folder();
+        let stem =
+            self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
+        let file = folder.join(format!("{stem}.3mf"));
+        let opts = daedalus_io::threemf::WriteOptions { units: daedalus_core::units::Units::Millimetres, name: short(&file) };
+        let opened = daedalus_io::threemf::write(&self.document(), &opts)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, bytes)).map_err(|e| e.to_string()))
+            .and_then(|()| slicer.open(&file));
+        self.message = Some(match opened {
+            Ok(()) => format!("Opening {} in OrcaSlicer.", short(&file)),
+            Err(e) => format!("Not opened in OrcaSlicer: {e}."),
+        });
+    }
+
     /// The geometry being edited, without the groups and what lies outside.
     fn display_active(&self) -> Mesh {
         match &self.readonly {
@@ -2901,19 +2941,28 @@ impl State {
                 }
                 self.refresh();
             }
-            UiAction::StressRun => {
+            UiAction::StressRun | UiAction::StressCalculix => {
                 let state = self.model.state();
+                let calculix = action == UiAction::StressCalculix;
                 if let Some(s) = &mut self.stress {
                     if s.state != state {
                         self.message = Some("Stress Test: the model changed; click the part again to read it as it is now.".into());
                     } else {
-                        match s.run(state) {
-                            Ok(()) => self.message = Some("Stress Test: solving…".into()),
-                            Err(e) => self.message = Some(format!("Stress Test: {e}.")),
-                        }
+                        let started = if calculix { s.run_calculix(state) } else { s.run(state) };
+                        self.message = Some(match started {
+                            Ok(()) if calculix => "Stress Test: CalculiX is solving…".into(),
+                            Ok(()) => "Stress Test: solving…".into(),
+                            Err(e) => format!("Stress Test: {e}."),
+                        });
                     }
                 }
                 self.window.request_redraw();
+            }
+            UiAction::StressExportCalculix => {
+                if let Some(s) = &self.stress {
+                    let name = format!("{} CalculiX.inp", s.name().replace('#', " "));
+                    self.choose(Purpose::CalculixDeck, &name);
+                }
             }
             UiAction::StressShow(show, exaggerate) => {
                 if let Some(s) = &mut self.stress {
@@ -2930,6 +2979,23 @@ impl State {
                     self.refresh();
                 }
             }
+            UiAction::PrintPanel => {
+                self.print_open = !self.print_open;
+                if self.print_open {
+                    self.print.find_slicer();
+                    self.check_print();
+                }
+                self.refresh();
+            }
+            UiAction::PrintSet(s) => {
+                self.print.set(s);
+                self.refresh();
+            }
+            UiAction::PrintCheck => {
+                self.check_print();
+                self.refresh();
+            }
+            UiAction::OpenInSlicer => self.open_in_slicer(),
             UiAction::SheetTab(t) => self.sheet_tab = t,
             UiAction::ConvertSheet(t, k, r, preset) => self.convert_sheet(t, k, r, preset),
             UiAction::ConvertReset => {
@@ -3001,8 +3067,8 @@ impl State {
             Key::Named(NamedKey::Escape) => {
                 if !self.typed.is_empty() {
                     self.typed.clear();
-                } else if self.tools.holds_screen_text() {
-                    // the screen text being moved goes back (the rest of a drag that held it does nothing)
+                } else if self.tools.holds_text() {
+                    // the text being moved goes back (the rest of a drag that held it does nothing)
                     self.tools.cancel();
                 } else if self.tools.tool == Tool::Select && !self.tools.has_selection() && self.model.open_depth() > 0 {
                     // nothing left to cancel: Esc closes the open group
@@ -3082,11 +3148,16 @@ impl State {
             }
         }
         out.extend_from_slice(&self.cut_lines);
-        // text leaders, from the point to the text
-        for l in &self.model.notes().labels {
-            if l.point != l.at {
+        // text leaders, from the point to the words (where the mouse has them while they are moved)
+        let held = self.tools.held_text_at(self.pointer());
+        for (i, l) in self.model.notes().labels.iter().enumerate() {
+            let at = match held {
+                Some((j, TextAt::Model(at))) if j == i => at,
+                _ => l.at,
+            };
+            if l.point != at {
                 out.push(LineVertex::at(l.point, [0.15, 0.15, 0.18, 1.0]));
-                out.push(LineVertex::at(l.at, [0.15, 0.15, 0.18, 1.0]));
+                out.push(LineVertex::at(at, [0.15, 0.15, 0.18, 1.0]));
             }
         }
         // dimensions, in dark grey
@@ -3135,17 +3206,17 @@ impl State {
     }
 
     fn render(&mut self) {
-        // the stress test's solver runs on its own thread: its result is taken here, and the window redraws while it works
-        let mut stress_done = false;
+        // the stress test's solver (or an export for CalculiX) runs on its own thread: what it leaves is taken here, and the
+        // window redraws while it works
+        let mut stress_done = None;
         if let Some(s) = &mut self.stress {
-            if s.poll() {
-                stress_done = true;
-            } else if s.running() {
+            stress_done = s.poll();
+            if stress_done.is_none() && s.running() {
                 self.window.request_redraw();
             }
         }
-        if stress_done {
-            self.message = Some("Stress Test: done.".into());
+        if let Some(said) = stress_done {
+            self.message = Some(said);
             self.refresh();
         }
         let ctx = self.egui_ctx.clone();
@@ -3168,7 +3239,7 @@ impl State {
             | Tool::Protractor
             | Tool::Text
             | Tool::Axes
-                if !self.over_ui && !self.tools.holds_screen_text() =>
+                if !self.over_ui && !self.tools.holds_text() =>
             {
                 self.last_cursor
                     .and_then(|c| self.tools.marker(&c))
@@ -3182,8 +3253,8 @@ impl State {
         let dc = if self.attributes_open || self.options_open { self.dc_view() } else { None };
         let sheet = if self.sheet_open || self.context_at.is_some() { self.sheet_view() } else { None };
         let face_for_part = self.readonly.is_none() && self.tools.selected.len() == 1 && self.tools.instances.is_empty();
-        // screen text being moved is drawn where the mouse has it
-        let held = self.tools.held_screen_text(self.cursor, (w, h));
+        // text being moved is drawn where the mouse has it, and lit as what Move would take is
+        let (held, lit) = (self.tools.held_text_at(self.pointer()), self.tools.lit_text());
         let view = UiView {
             tool: self.tools.tool,
             units: self.tools.units,
@@ -3240,6 +3311,8 @@ impl State {
             table_note: self.bend_table_note.clone(),
             stress_open: self.stress_open,
             stress: self.stress.as_ref().map(|s| s.view(&self.model)),
+            print_open: self.print_open,
+            print: self.print_open.then(|| self.print.view((self.doc, self.model.state()))),
             converting: self.tools.sheet.convert.as_ref().and_then(|(i, fixed, bends)| {
                 let def = self.model.instances().get(*i)?.def;
                 Some((self.model.definition(def)?.name.clone(), fixed.is_some(), bends.len()))
@@ -3263,8 +3336,13 @@ impl State {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| self.label_edit.as_ref().is_none_or(|e| e.0 != TextRef::Model(*i)))
-                .filter_map(|(_, l)| {
-                    self.camera.project(DVec3::from(l.at), w, h).map(|(x, y)| (egui::pos2(x / ppp, y / ppp), l.text.clone()))
+                .filter_map(|(i, l)| {
+                    let at = match held {
+                        Some((j, TextAt::Model(at))) if j == i => at,
+                        _ => l.at,
+                    };
+                    let lit = lit == Some(TextRef::Model(i));
+                    self.camera.project(DVec3::from(at), w, h).map(|(x, y)| (egui::pos2(x / ppp, y / ppp), l.text.clone(), lit))
                 })
                 .collect(),
             screen_texts: self
@@ -3275,8 +3353,11 @@ impl State {
                 .enumerate()
                 .filter(|(i, _)| self.label_edit.as_ref().is_none_or(|e| e.0 != TextRef::Screen(*i)))
                 .map(|(i, t)| {
-                    let at = held.filter(|h| h.0 == i).map_or([t.x, t.y], |h| h.1);
-                    (screen_text_pos(at, w, h, ppp), t.text.clone())
+                    let at = match held {
+                        Some((j, TextAt::Screen(at))) if j == i => at,
+                        _ => [t.x, t.y],
+                    };
+                    (screen_text_pos(at, w, h, ppp), t.text.clone(), lit == Some(TextRef::Screen(i)))
                 })
                 .collect(),
             can_go_back: !self.views.is_empty(),
@@ -3293,14 +3374,13 @@ impl State {
             )
         });
         // Select: the box being dragged (dashed when it goes right to left: a crossing box)
-        let select_rect =
-            (self.left_down && self.tools.tool == Tool::Select && self.dragged() && !self.tools.screen_text_pressed()).then(|| {
-                let r = egui::Rect::from_two_pos(
-                    egui::pos2(self.press_at.0 / ppp, self.press_at.1 / ppp),
-                    egui::pos2(self.cursor.0 / ppp, self.cursor.1 / ppp),
-                );
-                (r, boxsel::is_crossing(self.press_at, self.cursor))
-            });
+        let select_rect = (self.left_down && self.tools.tool == Tool::Select && self.dragged() && !self.tools.text_pressed()).then(|| {
+            let r = egui::Rect::from_two_pos(
+                egui::pos2(self.press_at.0 / ppp, self.press_at.1 / ppp),
+                egui::pos2(self.cursor.0 / ppp, self.cursor.1 / ppp),
+            );
+            (r, boxsel::is_crossing(self.press_at, self.cursor))
+        });
         let raw = self.egui_state.take_egui_input(&self.window);
         let mut actions = Vec::new();
         // the file dialog and the "save changes?" question are drawn over the chrome; taken out while drawn
@@ -3820,25 +3900,15 @@ fn continues_a_value(c: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn text_emptied_before_another_is_typed_into_keeps_the_other_s_number_right() {
-        use TextRef::{Model, Screen};
-        assert_eq!(Model(3).after_taking_out(Some(Model(1))), Some(Model(2)));
-        assert_eq!(Model(1).after_taking_out(Some(Model(3))), Some(Model(1)));
-        assert_eq!(Screen(2).after_taking_out(Some(Model(0))), Some(Screen(2)), "the other list is not moved");
-        assert_eq!(Screen(2).after_taking_out(Some(Screen(2))), None, "the text itself was taken out");
-        assert_eq!(Model(0).after_taking_out(None), Some(Model(0)));
-    }
-
-    #[test]
     fn a_click_away_from_words_being_typed_only_finishes_them() {
         use TextRef::{Model, Screen};
         let press = LeftPress::new;
         assert_eq!(press(true, true, None), LeftPress::FinishTyping, "the Text tool on bare ground makes no more text");
         assert_eq!(press(true, true, Some(Screen(1))), LeftPress::FinishTyping, "nor does Select or Move take hold of text");
         assert_eq!(press(false, true, None), LeftPress::Tool(None));
-        assert_eq!(press(false, true, Some(Screen(1))), LeftPress::Tool(Some(1)), "screen text is offered to the tool");
-        assert_eq!(press(false, true, Some(Model(0))), LeftPress::Tool(None), "text with a leader is not moved");
-        assert_eq!(press(false, false, Some(Screen(1))), LeftPress::Tool(None), "nor is a read-only model's");
+        assert_eq!(press(false, true, Some(Screen(1))), LeftPress::Tool(Some(Screen(1))), "screen text is offered to the tool");
+        assert_eq!(press(false, true, Some(Model(0))), LeftPress::Tool(Some(Model(0))), "and so is text with a leader");
+        assert_eq!(press(false, false, Some(Model(0))), LeftPress::Tool(None), "but not a read-only model's");
     }
 
     #[test]
@@ -4086,44 +4156,23 @@ enum AppEvent {
     Picked(Purpose, portal::Answer),
 }
 
-/// A text note of the model: pointing at a place in it, or fixed to the view (screen text); its number in the notes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum TextRef {
-    Model(usize),
-    Screen(usize),
-}
-
-impl TextRef {
-    /// The same text once text `gone` was taken out of the notes: one number lower when it came after it in the same
-    /// list, nothing when it was that text.
-    fn after_taking_out(self, gone: Option<TextRef>) -> Option<TextRef> {
-        match (gone, self) {
-            (Some(g), _) if g == self => None,
-            (Some(TextRef::Model(g)), TextRef::Model(j)) if g < j => Some(TextRef::Model(j - 1)),
-            (Some(TextRef::Screen(g)), TextRef::Screen(j)) if g < j => Some(TextRef::Screen(j - 1)),
-            _ => Some(self),
-        }
-    }
-}
-
 /// What a left press on the view is for, before the tool has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LeftPress {
     /// Words are being typed into text: the press finishes them and is nothing else (a click away from them, as in
     /// SketchUp; the Text tool's click on bare ground would make more text).
     FinishTyping,
-    /// The tool's, with the screen text under the mouse (its number) when the model can be changed, for Select and Move to
-    /// take hold of.
-    Tool(Option<usize>),
+    /// The tool's, with the text under the mouse when the model can be changed, for Select and Move to take hold of.
+    Tool(Option<TextRef>),
 }
 
 impl LeftPress {
     /// `typing`: words are being typed into text; `writable`: the model can be changed; `under`: the text under the mouse.
     fn new(typing: bool, writable: bool, under: Option<TextRef>) -> LeftPress {
-        match under {
-            _ if typing => LeftPress::FinishTyping,
-            Some(TextRef::Screen(i)) if writable => LeftPress::Tool(Some(i)),
-            _ => LeftPress::Tool(None),
+        if typing {
+            LeftPress::FinishTyping
+        } else {
+            LeftPress::Tool(under.filter(|_| writable))
         }
     }
 }
@@ -4241,7 +4290,7 @@ impl ApplicationHandler<AppEvent> for App {
                 match button {
                     MouseButton::Left => {
                         if down {
-                            match LeftPress::new(s.label_edit.is_some(), s.readonly.is_none(), s.label_at()) {
+                            match s.left_press() {
                                 LeftPress::FinishTyping => {
                                     let _ = s.finish_label();
                                 }
@@ -4252,15 +4301,16 @@ impl ApplicationHandler<AppEvent> for App {
                                         let c = s.resolve_cursor();
                                         s.tools.freehand_press(&c);
                                     }
-                                    // Select and Move take hold of the screen text under the mouse, to drag it (Move carries
-                                    // it after a click too); text Move carries is put down by this press
-                                    s.tools.press_screen_text(&s.model, text, s.cursor);
+                                    // Select and Move take hold of the text under the mouse, to drag it (Move carries it
+                                    // after a click too); text Move carries is put down by this press
+                                    let pointer = s.pointer();
+                                    s.tools.press_text(&s.model, text, pointer);
                                 }
                             }
-                        } else if s.left_down && s.tools.screen_text_pressed() {
+                        } else if s.left_down && s.tools.text_pressed() {
                             s.left_down = false;
-                            let (moved, view) = (s.dragged(), s.size());
-                            if s.tools.release_screen_text(&mut s.model, s.cursor, view, moved) {
+                            let (moved, pointer) = (s.dragged(), s.pointer());
+                            if s.tools.release_text(&mut s.model, pointer, moved) {
                                 s.window.request_redraw();
                             } else {
                                 s.click();
@@ -4330,8 +4380,8 @@ impl ApplicationHandler<AppEvent> for App {
                     s.camera.pan(dx, dy);
                 } else if s.left_down && tool == Tool::Zoom {
                     s.camera.zoom(-dy * 0.05, None);
-                } else if s.left_down && (tool == Tool::ZoomWindow || tool == Tool::Select || s.tools.holds_screen_text()) {
-                    // the rectangle, or the screen text being dragged, is drawn in render()
+                } else if s.left_down && (tool == Tool::ZoomWindow || tool == Tool::Select || s.tools.holds_text()) {
+                    // the rectangle, or the text being dragged, is drawn in render()
                 } else if s.left_down && tool == Tool::LookAround {
                     s.camera.look_around(-dx, dy);
                 } else if s.left_down && tool == Tool::Walk {
@@ -4382,15 +4432,6 @@ fn main() {
     let event_loop = EventLoop::<AppEvent>::with_user_event().build().expect("event loop");
     let mut app = App { proxy: event_loop.create_proxy(), scene, path, title, state: None };
     event_loop.run_app(&mut app).expect("run app");
-}
-
-/// Distance in pixels from point `p` to the segment `a`-`b` on screen.
-fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
-    ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt()
 }
 
 /// The point of segment ab nearest p.

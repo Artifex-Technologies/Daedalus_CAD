@@ -1,15 +1,20 @@
 //! What Push/Pull leaves behind when a face is moved onto other geometry, tidied the way SketchUp does: the walls that shrink
 //! to nothing go, a face that lands on the opposite face of the solid takes it away, a face that lands in the opening it came
-//! out of fills that opening, an edge that lands along another edge joins it, and where faces land on each other back to back
-//! the part they share goes from both. Works on an interchange [`Mesh`] whose face was just moved by translating its vertices.
+//! out of fills that opening, an edge that lands along another edge joins it, where faces land on each other back to back
+//! the part they share goes from both, and a face stretched over its own edge (a block's foot pushed past the edge of the slab
+//! it stands on) is cut there, the part past the edge facing the other way. Works on an interchange [`Mesh`] whose face was
+//! just moved by translating its vertices.
 
-use crate::{Mesh, TopologyError};
+use crate::{FaceId, Mesh, TopologyError};
 use std::collections::{HashMap, HashSet};
 
 type V3 = [f64; 3];
 
 /// A face's loops: its outline, then its holes.
 type Piece = (Vec<u32>, Vec<Vec<u32>>);
+
+/// Directed edges that bound faces, as (from, to).
+type Border = Vec<(u32, u32)>;
 
 fn dist(a: V3, b: V3) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
@@ -21,6 +26,10 @@ fn sub(a: V3, b: V3) -> V3 {
 
 fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// Whether `a` and `b` are the same loop run in opposite directions, from any starting corner.
@@ -52,11 +61,12 @@ fn remove(m: &mut Mesh, f: usize, track: &mut Option<usize>) {
 }
 
 /// Welds each of `moved` onto the vertex it now coincides with, drops what collapsed, cancels back-to-back faces, fills the
-/// openings that were closed, puts the corners that came to lie along edges into them, takes apart faces that came to lie on
-/// each other back to back, traces again the faces whose own loops came to share an edge, and removes the vertices no longer
-/// used. Returns where `face` went (None when it vanished); [`TopologyError::NoValidSolid`] when faces that landed on each
-/// other cannot be taken apart into faces.
-pub(crate) fn settle(m: &mut Mesh, moved: &[u32], face: usize) -> Result<Option<usize>, TopologyError> {
+/// openings that were closed, puts the corners that came to lie along edges into them, traces again the faces stretched over
+/// their own edges (`facing`: the normals the faces round the moved corners had before, by identity), takes apart faces that
+/// came to lie on each other back to back, traces again the faces whose own loops came to share an edge, and removes the
+/// vertices no longer used. Returns where `face` went (None when it vanished); [`TopologyError::NoValidSolid`] when faces that
+/// landed on each other cannot be taken apart into faces, or a face would overlap itself.
+pub(crate) fn settle(m: &mut Mesh, moved: &[u32], face: usize, facing: &HashMap<FaceId, V3>) -> Result<Option<usize>, TopologyError> {
     let tol = m.tolerance();
     let is_moved: HashSet<u32> = moved.iter().copied().collect();
     let mut weld: HashMap<u32, u32> = HashMap::new();
@@ -74,6 +84,7 @@ pub(crate) fn settle(m: &mut Mesh, moved: &[u32], face: usize) -> Result<Option<
     // the moved corners where they are now
     let landed: HashSet<u32> = moved.iter().map(|v| weld.get(v).copied().unwrap_or(*v)).collect();
     split_at_corners(m, &landed, tol);
+    unfold(m, &landed, facing, &mut track, tol)?;
     take_apart(m, &landed, &mut track, tol)?;
     retrace(m, &landed);
     compact(m);
@@ -92,6 +103,7 @@ fn collapse_welded(m: &mut Mesh, weld: &HashMap<u32, u32>, track: &mut Option<us
     m.seams = m.seams.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
     m.hidden_edges = m.hidden_edges.iter().map(|l| l.map(map)).filter(|l| l[0] != l[1]).collect();
     m.edge_layers = m.edge_layers.iter().map(|&(l, n)| (l.map(map), n)).filter(|(l, _)| l[0] != l[1]).collect();
+    m.edge_colors = m.edge_colors.iter().map(|&(l, c)| (l.map(map), c)).filter(|(l, _)| l[0] != l[1]).collect();
     for hs in m.holes.iter_mut() {
         hs.retain(|h| h.len() >= 3);
     }
@@ -229,6 +241,7 @@ fn split_at_corners(m: &mut Mesh, landed: &HashSet<u32>, tol: f64) {
 
 /// Splits the edges of faces `p` and `q` (lying in one plane) where a corner of the other lies along them or an edge of the
 /// other crosses them: every edge of either then lies wholly inside the other, wholly outside it, or along an edge of it.
+/// A face with itself (`p` = `q`) is split where its own loops touch or cross.
 fn cut_each_other(m: &mut Mesh, p: usize, q: usize, tol: f64) {
     let undirected = |f: usize| crate::mesh::sorted_pairs(directed_edges(m, f).into_iter().map(|(a, b)| [a, b]));
     let (ep, eq) = (undirected(p), undirected(q));
@@ -238,11 +251,14 @@ fn cut_each_other(m: &mut Mesh, p: usize, q: usize, tol: f64) {
     for &e in &ep {
         corners_on(m, e, cq.iter().copied(), tol, &mut cuts);
     }
-    for &e in &eq {
-        corners_on(m, e, cp.iter().copied(), tol, &mut cuts);
+    if p != q {
+        for &e in &eq {
+            corners_on(m, e, cp.iter().copied(), tol, &mut cuts);
+        }
     }
-    for &(a, b) in &ep {
-        for &(c, d) in &eq {
+    for (i, &(a, b)) in ep.iter().enumerate() {
+        // a face with itself: each pair of its edges once
+        for &(c, d) in &eq[if p == q { i + 1 } else { 0 }..] {
             if a == c || a == d || b == c || b == d {
                 continue;
             }
@@ -312,6 +328,166 @@ fn put_pieces(m: &mut Mesh, f: usize, pieces: &[Piece]) {
         m.set_layer(g, layer);
         m.set_hidden(g, hidden);
     }
+}
+
+/// Faces a push stretched over their own edges, traced again ([`untangle`]): a slab's top when the wall of a block on it is
+/// pushed past the slab's edge (the opening the block's foot makes in it then reaches past its outline), or the slab's side
+/// is pushed in under the block. Only faces with a moved corner (of `landed`) are looked at, and of those only the tangled
+/// ones ([`tangled`]); `facing` gives the normals they had before the push, by identity (a face whose loops now run mostly or
+/// wholly the other way round still faces as it did, and the part turned round is a new face).
+fn unfold(
+    m: &mut Mesh,
+    landed: &HashSet<u32>,
+    facing: &HashMap<FaceId, V3>,
+    track: &mut Option<usize>,
+    tol: f64,
+) -> Result<(), TopologyError> {
+    // the faces untangling adds come after these, and are whole
+    let mut end = m.faces.len();
+    let mut f = 0;
+    while f < end {
+        let n = if m.loops(f).flatten().any(|v| landed.contains(v)) {
+            facing.get(&m.face_id(f)).copied().or_else(|| plane(m, &m.faces[f]).map(|p| p.0))
+        } else {
+            None
+        };
+        if let Some(n) = n.filter(|&n| tangled(m, f, landed, n, tol)) {
+            if !untangle(m, f, n, track, tol)? {
+                end -= 1;
+                continue;
+            }
+        }
+        f += 1;
+    }
+    Ok(())
+}
+
+/// Whether face `f` (in the plane with normal `n`) has loops that cross where a corner moved (of `landed`), a corner twice in a
+/// loop (an edge run out and straight back, a pinch, or a wall that shrank to a line through three corners or more, its middle
+/// corners cut into its edge back), its outline run the other way round about `n` (the whole face turned round), an opening
+/// reaching outside its outline, or two openings one reaching into the other, where one of them moved.
+fn tangled(m: &Mesh, f: usize, landed: &HashSet<u32>, n: V3, tol: f64) -> bool {
+    let at = |v: u32| m.positions[v as usize];
+    let edges = crate::mesh::sorted_pairs(directed_edges(m, f).into_iter().map(|(a, b)| [a, b]));
+    let crossing = |(a, b): (u32, u32), (c, d): (u32, u32)| {
+        a != c && a != d && b != c && b != d && crate::imprint::crossing(at(a), at(b), at(c), at(d), tol).is_some()
+    };
+    if edges.iter().filter(|(a, b)| landed.contains(a) || landed.contains(b)).any(|&e| edges.iter().any(|&g| crossing(e, g))) {
+        return true;
+    }
+    let twice = |r: &Vec<u32>| r.iter().collect::<HashSet<_>>().len() < r.len();
+    let (outline, holes) = (&m.faces[f], m.holes_of(f));
+    if m.loops(f).any(twice) || area_about(m, outline, n) < 0.0 {
+        return true;
+    }
+    // whether an edge of `inner` lies inside `outer` (`inside`), or outside it. With no crossings left each edge of one loop
+    // lies wholly inside the other, wholly outside it or along an edge of it (split_at_corners put the corners lying along
+    // edges into them; two loops may still meet at a corner they share), so its middle tells which; one along an edge of
+    // `outer` is neither
+    let any_edge = |inner: &[u32], outer: &[u32], inside: bool| {
+        let ring: Vec<V3> = outer.iter().map(|&v| at(v)).collect();
+        let along: HashSet<(u32, u32)> =
+            crate::mesh::sorted_pairs((0..outer.len()).map(|i| [outer[i], outer[(i + 1) % outer.len()]])).into_iter().collect();
+        (0..inner.len()).map(|i| (inner[i], inner[(i + 1) % inner.len()])).any(|(a, b)| {
+            let mid = [0, 1, 2].map(|k| (at(a)[k] + at(b)[k]) / 2.0);
+            !along.contains(&(a.min(b), a.max(b))) && crate::halfedge::point_in_ring(&ring, mid, n) == inside
+        })
+    };
+    let moved = |r: &[u32]| r.iter().any(|v| landed.contains(v));
+    holes.iter().any(|h| (moved(outline) || moved(h)) && any_edge(h, outline, false))
+        || holes
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| moved(h))
+            .any(|(i, h)| holes.iter().enumerate().any(|(j, g)| i != j && (any_edge(g, h, true) || any_edge(h, g, true))))
+}
+
+/// The edges that bound face `f` (its loops already cut where they cross) when it is traced again by winding number about
+/// `n`: how many times its loops go round each part of its plane, the outline's and the openings' counted apart. Those of
+/// the parts gone round once, and those of the parts gone round once the other way (which face the other way); an edge with
+/// the same winding either side goes. None when the outline goes round a part more than once either way, the openings more
+/// than once (one inside another) or the outline's way, or the two together more than once.
+fn by_winding(m: &Mesh, f: usize, n: V3) -> Option<(Border, Border)> {
+    // the plane in 2D, counter-clockwise about n
+    let axis = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let u = cross(n, axis);
+    let u = u.map(|c| c / dot(u, u).sqrt());
+    let v = cross(n, u);
+    let flat = |i: u32| {
+        let p = m.positions[i as usize];
+        [dot(p, u), dot(p, v)]
+    };
+    // each directed edge, whether it is the outline's (0) or an opening's (1), and where its ends lie in the plane
+    let edges: Vec<_> = m
+        .loops(f)
+        .enumerate()
+        .flat_map(|(k, r)| (0..r.len()).map(move |i| (r[i], r[(i + 1) % r.len()], usize::from(k > 0))))
+        .map(|(a, b, k)| (a, b, k, flat(a), flat(b)))
+        .collect();
+    let (mut front, mut back) = (Vec::new(), Vec::new());
+    let mut seen = HashSet::new();
+    for &(a, b, _, pa, pb) in &edges {
+        if !seen.insert((a.min(b), a.max(b))) {
+            continue;
+        }
+        // the windings on its right: a ray from its middle out to the right, over every other edge (one crossing it upward
+        // counts one, downward minus one; an end on the ray counts as lying just below it). From there to its left they step
+        // up by how many more times the outline and the openings run a->b than b->a
+        let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0];
+        let ray = [pb[1] - pa[1], pa[0] - pb[0]];
+        let along = |p: [f64; 2]| ray[0] * (p[0] - mid[0]) + ray[1] * (p[1] - mid[1]);
+        let across = |p: [f64; 2]| ray[0] * (p[1] - mid[1]) - ray[1] * (p[0] - mid[0]);
+        let (mut right, mut step) = ([0i32; 2], [0i32; 2]);
+        for &(c, d, k, pc, pd) in &edges {
+            if (c, d) == (a, b) {
+                step[k] += 1;
+            } else if (c, d) == (b, a) {
+                step[k] -= 1;
+            } else {
+                let (yc, yd) = (across(pc), across(pd));
+                if (yc <= 0.0) != (yd <= 0.0) && along(pc) + (along(pd) - along(pc)) * yc / (yc - yd) > 0.0 {
+                    right[k] += if yd > yc { 1 } else { -1 };
+                }
+            }
+        }
+        let left = [right[0] + step[0], right[1] + step[1]];
+        if right[0].abs() > 1 || left[0].abs() > 1 || !(-1..=0).contains(&right[1]) || !(-1..=0).contains(&left[1]) {
+            return None;
+        }
+        match (right[0] + right[1], left[0] + left[1]) {
+            (r, l) if r == l => {}
+            (0, 1) => front.push((a, b)),
+            (1, 0) => front.push((b, a)),
+            (-1, 0) => back.push((a, b)),
+            (0, -1) => back.push((b, a)),
+            _ => return None,
+        }
+    }
+    Some((front, back))
+}
+
+/// Face `f`, its loops cut where they cross, traced again by winding number about `n` ([`by_winding`]): the parts its loops
+/// go round once stay face `f` (the largest in its place, the others new faces painted as it is), and the parts they go
+/// round once the other way become new faces facing the other way (the bottom of a block's foot past the slab's edge),
+/// unpainted as the walls a push builds are. Returns whether face `f` is still there; [`TopologyError::NoValidSolid`] when it
+/// would overlap itself.
+fn untangle(m: &mut Mesh, f: usize, n: V3, track: &mut Option<usize>, tol: f64) -> Result<bool, TopologyError> {
+    cut_each_other(m, f, f, tol);
+    let (front, back) = by_winding(m, f, n).ok_or(TopologyError::NoValidSolid)?;
+    let front = regions(m, &front, n).ok_or(TopologyError::NoValidSolid)?;
+    let back = regions(m, &back, n.map(|c| -c)).ok_or(TopologyError::NoValidSolid)?;
+    let kept = !front.is_empty();
+    if kept {
+        put_pieces(m, f, &front);
+    } else {
+        remove(m, f, track);
+    }
+    for (outline, holes) in back {
+        m.faces.push(outline);
+        let g = m.faces.len() - 1;
+        m.set_holes(g, holes);
+    }
+    Ok(kept)
 }
 
 /// Pairs of faces (p, q) that may lie on each other back to back: p has a moved corner (of `landed`), q lies in p's plane
@@ -442,7 +618,8 @@ fn retrace(m: &mut Mesh, landed: &HashSet<u32>) {
     }
 }
 
-/// Drops the vertices no face, hole or line uses, numbering the rest in their old order (each keeps its identity).
+/// Drops the vertices no face, hole or line uses, numbering the rest in their old order (each keeps its identity); an edge's
+/// colour goes with its ends.
 pub(crate) fn compact(m: &mut Mesh) {
     let mut used = vec![false; m.positions.len()];
     for &v in m
@@ -457,6 +634,7 @@ pub(crate) fn compact(m: &mut Mesh) {
     {
         used[v as usize] = true;
     }
+    m.edge_colors.retain(|&([a, b], _)| used[a as usize] && used[b as usize]);
     let mut renumber = vec![u32::MAX; m.positions.len()];
     let mut kept = Vec::new();
     let mut ids = Vec::new();
@@ -479,6 +657,9 @@ pub(crate) fn compact(m: &mut Mesh) {
         *l = l.map(|v| renumber[v as usize]);
     }
     for (l, _) in &mut m.edge_layers {
+        *l = l.map(|v| renumber[v as usize]);
+    }
+    for (l, _) in &mut m.edge_colors {
         *l = l.map(|v| renumber[v as usize]);
     }
 }

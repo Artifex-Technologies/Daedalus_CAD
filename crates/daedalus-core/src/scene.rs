@@ -565,6 +565,13 @@ impl Scene {
         self.place(inst, parent, 0, Around::default(), &HashMap::new(), &mut |p| out.append(&p.placed_whole()));
     }
 
+    /// [`Scene::flatten_instance`] piece by piece: each piece's [`Piece::placed`] mesh, one after the other, is that mesh.
+    pub fn instance_pieces(&self, inst: &Instance, parent: &Xform) -> Vec<Piece<'_>> {
+        let mut out = Vec::new();
+        self.place(inst, parent, 0, Around::default(), &HashMap::new(), &mut |p| out.push(p));
+        out
+    }
+
     /// Definition `def`'s own content (its geometry and what is placed in it), in its own coordinates.
     pub fn flatten_contents(&self, def: usize, out: &mut Mesh) {
         self.walk_def(def, &Xform::IDENTITY, 0, Around::default(), &HashMap::new(), &mut |p| out.append(&p.placed()));
@@ -757,18 +764,12 @@ impl Scene {
         (inside.iter().map(|(i, pieces)| (*i, joined(pieces))).collect(), joined(&outside))
     }
 
-    /// The identity of each face of a part made of `pieces`, in the order [`Scene::parts`] puts the faces in: 0 for a face
-    /// that has none, and for one whose identity another face of the part has too (a face of a group or component placed
-    /// more than once in it), so an identity names one face of the part, or none (which of the copies is placed first
-    /// changes when one is erased).
+    /// The identity of each face of a part made of `pieces`, in the order their [`Piece::placed_whole`] meshes put the faces
+    /// in, hidden ones too, as the Stress Test reads a part: 0 for a face that has none, and for one whose identity another
+    /// face of the part has too (a face of a group or component placed more than once in it), so an identity names one face
+    /// of the part, or none (which of the copies is placed first changes when one is erased).
     pub fn part_face_ids(pieces: &[Piece]) -> Vec<crate::FaceId> {
-        let ids: Vec<crate::FaceId> = pieces
-            .iter()
-            .flat_map(|p| {
-                let placed = p.placed();
-                (0..placed.faces.len()).map(|f| placed.face_id(f)).collect::<Vec<_>>()
-            })
-            .collect();
+        let ids: Vec<crate::FaceId> = pieces.iter().flat_map(|p| (0..p.mesh.faces.len()).map(|f| p.mesh.face_id(f))).collect();
         let mut count: HashMap<crate::FaceId, usize> = HashMap::new();
         for &id in &ids {
             *count.entry(id).or_default() += 1;
@@ -1028,12 +1029,52 @@ mod tests {
         let (inside, outside) = s.part_pieces(&[0, 0]);
         assert_eq!(outside.iter().map(|p| p.layer).collect::<Vec<_>>(), [0, 1], "the loose geometry, then group 0's");
         assert_eq!(inside[0].1.iter().map(|p| p.layer).collect::<Vec<_>>(), [2]);
+        // DAE-91: one instance piece by piece, as the model has it, and as if it were on Layer0
+        let layers = |inst: &Instance| s.instance_pieces(inst, &Xform::IDENTITY).iter().map(|p| p.layer).collect::<Vec<_>>();
+        assert_eq!((layers(&s.root.instances[0]), layers(&inst(0, 0))), (vec![1, 1, 2], vec![0, 0, 2]));
         assert_eq!([&[][..], &[0], &[0, 0], &[0, 0, 0]].map(|p| s.layer_around(p)), [0, 1, 1, 2]);
         assert!(![&[][..], &[0], &[0, 0], &[0, 0, 0]].iter().any(|p| s.path_off(p)), "every layer on");
         s.layers[2].visible = false;
         assert_eq!([&[][..], &[0], &[0, 0], &[0, 0, 0]].map(|p| s.path_off(p)), [false, false, false, true]);
         s.layers[1].visible = false;
         assert_eq!([&[][..], &[0], &[0, 0]].map(|p| s.path_off(p)), [false, true, true]);
+    }
+
+    /// DAE-50 with DAE-91: a part's face identities are in the order of its whole pieces, as the Stress Test reads it (a
+    /// hidden face too, in its place), and a face whose identity several copies in the part share (a component placed twice
+    /// in it) has none, while a copy on its own has its own.
+    #[test]
+    fn a_part_s_face_identities_follow_its_whole_pieces_and_name_no_face_copies_share() {
+        let triangles = |ids: &[crate::FaceId]| {
+            let mut m = Mesh::new();
+            for (k, &id) in ids.iter().enumerate() {
+                let x = k as f64;
+                let v = [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]].map(|p| m.add_vertex(p));
+                m.add_face(v.to_vec());
+                m.set_face_id(k, id);
+            }
+            m
+        };
+        let def = |name: &str, mesh: Mesh, instances: Vec<Instance>| Definition {
+            name: name.into(),
+            component: true,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh, instances },
+        };
+        let leaf = |x: f64| Instance { def: 0, xf: Xform::translation([x, 0.0, 1.0]), hidden: false, layer: 0, id: 0 };
+        let mut own = triangles(&[1, 2]);
+        own.set_hidden(0, true);
+        let mut s = Scene::default();
+        s.defs.push(def("Leaf", triangles(&[7]), Vec::new()));
+        s.defs.push(def("Part", own, vec![leaf(0.0), leaf(5.0)]));
+        s.root.instances.push(Instance { def: 1, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        let ids = |s: &Scene| Scene::part_face_ids(&s.part_pieces(&[]).0[0].1);
+        assert_eq!(ids(&s), [1, 2, 0, 0], "the hidden face in its place; the leaf's face is on both copies");
+        s.defs[1].ctx.instances.pop();
+        assert_eq!(ids(&s), [1, 2, 7], "one copy left: its face is its own");
     }
 
     #[test]

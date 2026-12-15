@@ -100,7 +100,8 @@ enum Cut {
 
 /// Trim: of the loose line `a`-`b` (the click `t` along it, 0 at `a`), takes the stretch between the nearest crossings
 /// either side of the click away (to the line's end where there is no crossing that side). The edges crossed stay, joined
-/// to what is left of the line. Fails when nothing crosses the line.
+/// to what is left of the line, which keeps the colour, layer and Hide flag of the line at its end. Fails when nothing
+/// crosses the line.
 pub fn trim_line(m: &mut Mesh, a: u32, b: u32, t: f64) -> Result<(), String> {
     let run = run_of(m, a, b, t)?;
     let tol = m.tolerance() * 10.0;
@@ -148,7 +149,9 @@ pub fn trim_line(m: &mut Mesh, a: u32, b: u32, t: f64) -> Result<(), String> {
             .into_iter()
             .flatten()
             .collect();
-    let mut made: Vec<[u32; 2]> = Vec::new();
+    // each piece is the line at its end of the run, cut back: (the piece, that line)
+    let mut made: Vec<([u32; 2], [u32; 2])> = Vec::new();
+    let n = run.chain.len();
     for (end, cut) in &keep {
         let to = match cut {
             Cut::Corner(v) => *v,
@@ -158,10 +161,16 @@ pub fn trim_line(m: &mut Mesh, a: u32, b: u32, t: f64) -> Result<(), String> {
                 w
             }
         };
-        made.push([*end, to]);
+        made.push(([*end, to], if *end == first { [first, run.chain[1]] } else { [run.chain[n - 2], last] }));
     }
     m.lines.retain(|&[x, y]| !own.contains(&key(x, y)));
-    m.lines.extend(made);
+    // and keeps its colour, layer and Hide flag
+    for ([a, b], [x, y]) in made {
+        m.set_edge_color(a, b, m.edge_color(x, y));
+        m.set_edge_layer(a, b, m.edge_layer(x, y));
+        m.set_edge_hidden(a, b, m.edge_hide_flag(x, y));
+        m.lines.push([a, b]);
+    }
     Ok(())
 }
 
@@ -393,5 +402,35 @@ mod tests {
         assert!(model.trim_line(a, b, 0.5).is_err(), "that piece is gone");
         assert!(model.undo());
         assert_eq!(model.mesh().to_mesh().lines.len(), before);
+    }
+
+    /// DAE-90 with DAE-50: what Trim leaves of a line is that line, cut back: both pieces keep its colour, layer and Hide
+    /// flag, and stay on its layer (Layer0 too) with another layer current. The lines crossing it are not split where they
+    /// cross, as in a drawing read from a file.
+    #[test]
+    fn trim_leaves_both_pieces_of_a_line_its_colour_layer_and_hide_flag() {
+        use crate::scene::{Layer, Scene};
+        let red = [200, 30, 30];
+        for layer in [0, 1] {
+            let mut scene = Scene::default();
+            scene.layers.extend([Layer::new("A", true, 1), Layer::new("C", true, 2)]);
+            let lines = [([0.0, 0.0, 0.0], [4.0, 0.0, 0.0]), ([1.0, -1.0, 0.0], [1.0, 1.0, 0.0]), ([3.0, -1.0, 0.0], [3.0, 1.0, 0.0])];
+            scene.root.mesh = mesh_of(&lines);
+            scene.root.mesh.set_edge_color(0, 1, Some(red));
+            scene.root.mesh.set_edge_layer(0, 1, layer);
+            scene.root.mesh.set_edge_hidden(0, 1, true);
+            let mut model = Model::from_scene(scene).unwrap();
+            model.set_current_layer(2);
+            model.trim_line(0, 1, 0.5).unwrap();
+            let m = model.mesh().to_mesh();
+            let left: Vec<[u32; 2]> =
+                m.lines.iter().copied().filter(|&[a, b]| m.positions[a as usize][1] == 0.0 && m.positions[b as usize][1] == 0.0).collect();
+            assert_eq!(left.len(), 2, "what is left of the line: {:?}", segments(&m));
+            for [a, b] in left {
+                let ends = [m.positions[a as usize], m.positions[b as usize]];
+                let what = (m.edge_color(a, b), m.edge_layer(a, b), m.edge_hide_flag(a, b));
+                assert_eq!(what, (Some(red), layer, true), "{ends:?} (the line on layer {layer})");
+            }
+        }
     }
 }

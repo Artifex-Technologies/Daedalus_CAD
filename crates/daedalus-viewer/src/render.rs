@@ -119,7 +119,7 @@ pub struct Style {
 /// `tiles`: each texture's tile size (width, height, metres), by number; a face painted with one gets its place on it, the
 /// tiles lined up with the face (across: level in the face; up: square to that in it).
 /// `by_layer`: with View > Colour by Layer, each face's colour (its layer's), drawn instead of its paint or texture (none
-/// for a face that keeps its own, as the Stress Test's colours); empty when it is off.
+/// for a face that keeps its own, as the Stress Test's colours); `None` when it is off.
 fn face_vertices(
     mesh: &Mesh,
     tris: &[Vec<[u32; 3]>],
@@ -127,7 +127,7 @@ fn face_vertices(
     flagged: &[usize],
     faded_from: usize,
     tiles: &[[f64; 2]],
-    by_layer: &[Option<[u8; 3]>],
+    by_layer: Option<&[Option<[u8; 3]>]>,
 ) -> Vec<Vertex> {
     let mut out = Vec::new();
     for (fi, face) in mesh.faces.iter().enumerate() {
@@ -143,7 +143,7 @@ fn face_vertices(
         } else {
             0.0
         };
-        let layer_color = by_layer.get(fi).copied().flatten().map(|c| c.map(|x| x as f32 / 255.0));
+        let layer_color = by_layer.and_then(|l| l.get(fi)).copied().flatten().map(|c| c.map(|x| x as f32 / 255.0));
         let paint = mesh.color_of(fi).filter(|_| layer_color.is_none());
         let color = layer_color.unwrap_or_else(|| paint.map_or(DEFAULT_FACE, |c| c.rgb.map(|x| x as f32 / 255.0)));
         // the texture's axes on this face: across level (or along x when it lies flat), up square to that
@@ -180,13 +180,29 @@ fn face_vertices(
 const FADED_EDGE: [f32; 4] = [0.62, 0.63, 0.66, 1.0];
 
 /// Selected edges: SketchUp's selection blue, a little deeper than the selected faces' tint so a thin line still shows it.
-const SELECTED_EDGE: [f32; 4] = [0.05, 0.33, 0.95, 1.0];
+pub const SELECTED_EDGE: [f32; 4] = [0.05, 0.33, 0.95, 1.0];
 
 /// `edges`: the mesh's edges to draw (`Mesh::visible_edges`). `selected`: edges drawn in the selection colour, as vertex
-/// pairs (lower number first), sorted.
-fn edge_vertices(mesh: &Mesh, edges: &[(u32, u32)], faded_vertex: u32, selected: &[[u32; 2]]) -> Vec<LineVertex> {
+/// pairs (lower number first), sorted. `by_layer`: as [`face_vertices`] takes it; an edge with a colour of its own (a line
+/// read from a drawing) is drawn in it only when that is `None`, as View > Colour by Layer shows the layers' colours, not
+/// paint, even in a drawing of lines alone.
+fn edge_vertices(
+    mesh: &Mesh,
+    edges: &[(u32, u32)],
+    faded_vertex: u32,
+    selected: &[[u32; 2]],
+    by_layer: Option<&[Option<[u8; 3]>]>,
+) -> Vec<LineVertex> {
     // hidden edges, shown with View > Hidden Geometry, are drawn faded
     let hidden: std::collections::HashSet<(u32, u32)> = mesh.hidden_edges.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
+    // each edge's own colour, the first given (as `Mesh::edge_color` finds it)
+    let mut own: std::collections::HashMap<(u32, u32), [f32; 4]> = std::collections::HashMap::new();
+    if by_layer.is_none() {
+        for &([a, b], c) in &mesh.edge_colors {
+            let [r, g, blue] = c.map(|x| x as f32 / 255.0);
+            own.entry((a.min(b), a.max(b))).or_insert([r, g, blue, 1.0]);
+        }
+    }
     edges
         .iter()
         .flat_map(|&(a, b)| {
@@ -195,7 +211,7 @@ fn edge_vertices(mesh: &Mesh, edges: &[(u32, u32)], faded_vertex: u32, selected:
             } else if selected.binary_search(&[a.min(b), a.max(b)]).is_ok() {
                 SELECTED_EDGE
             } else {
-                EDGE_COLOR
+                own.get(&(a.min(b), a.max(b))).copied().unwrap_or(EDGE_COLOR)
             };
             [(a, color), (b, color)]
         })
@@ -531,8 +547,8 @@ impl Renderer {
     /// `tris`: each face's triangles (`Mesh::face_triangles`), and `edges` its edges to draw (`Mesh::visible_edges`), kept
     /// by the caller so a highlight change does not work them out again.
     /// `selected_edges`: edges drawn in the selection colour (vertex pairs, lower number first, sorted).
-    /// `tiles`: each texture's tile size, by number, and `by_layer` each face's layer colour with Colour by Layer (see
-    /// `face_vertices`).
+    /// `tiles`: each texture's tile size, by number, and `by_layer` each face's layer colour with Colour by Layer, `None`
+    /// without it (see `face_vertices`).
     #[allow(clippy::too_many_arguments)]
     pub fn set_scene(
         &mut self,
@@ -544,10 +560,10 @@ impl Renderer {
         flagged: &[usize],
         faded: (usize, u32),
         tiles: &[[f64; 2]],
-        by_layer: &[Option<[u8; 3]>],
+        by_layer: Option<&[Option<[u8; 3]>]>,
     ) {
         let faces = face_vertices(mesh, tris, selected, flagged, faded.0, tiles, by_layer);
-        let edges = edge_vertices(mesh, edges, faded.1, selected_edges);
+        let edges = edge_vertices(mesh, edges, faded.1, selected_edges, by_layer);
         self.faces = (self.buffer(bytemuck::cast_slice(&faces)), faces.len() as u32);
         self.edges = (self.buffer(bytemuck::cast_slice(&edges)), edges.len() as u32);
     }
@@ -766,13 +782,39 @@ mod shader_tests {
         m.add_face(vec![1, 4, 5, 2]);
         m.set_color(0, Some(daedalus_core::Paint { rgb: [255, 0, 0], texture: Some(0) }));
         let tris = m.face_triangles();
-        let colors = |by_layer: &[Option<[u8; 3]>]| {
+        let colors = |by_layer: Option<&[Option<[u8; 3]>]>| {
             let v = super::face_vertices(&m, &tris, &[], &[], 2, &[[1.0, 1.0]], by_layer);
             assert_eq!(v.len(), 12, "two triangles a face");
             (v[0].color, v[0].layer, v[6].color)
         };
-        assert_eq!(colors(&[]), ([1.0, 0.0, 0.0], 0.0, super::DEFAULT_FACE), "paint and texture, and the default");
-        assert_eq!(colors(&[Some([0, 255, 0]), Some([0, 0, 255])]), ([0.0, 1.0, 0.0], -1.0, [0.0, 0.0, 1.0]), "the layers' colours");
-        assert_eq!(colors(&[None, Some([0, 0, 255])]), ([1.0, 0.0, 0.0], 0.0, [0.0, 0.0, 1.0]), "the first keeps its paint");
+        assert_eq!(colors(None), ([1.0, 0.0, 0.0], 0.0, super::DEFAULT_FACE), "paint and texture, and the default");
+        assert_eq!(colors(Some(&[Some([0, 255, 0]), Some([0, 0, 255])])), ([0.0, 1.0, 0.0], -1.0, [0.0, 0.0, 1.0]), "the layers' colours");
+        assert_eq!(colors(Some(&[None, Some([0, 0, 255])])), ([1.0, 0.0, 0.0], 0.0, [0.0, 0.0, 1.0]), "the first keeps its paint");
+    }
+
+    /// DAE-90: a line with a colour of its own is drawn in it, but faded outside an open group, in the selection colour when
+    /// selected, and in the edge colour with Colour by Layer, in a drawing of lines alone too (which gives no face a layer
+    /// colour).
+    #[test]
+    fn a_line_is_drawn_in_its_own_colour() {
+        let mut m = daedalus_core::Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.lines.extend([[0, 1], [1, 2], [2, 3]]);
+        for (a, b) in [(1, 0), (1, 2), (2, 3)] {
+            m.set_edge_color(a, b, Some([255, 0, 0]));
+        }
+        let edges = [(0, 1), (1, 2), (2, 3)];
+        let colors = |selected: &[[u32; 2]], by_layer: Option<&[Option<[u8; 3]>]>| {
+            let v = super::edge_vertices(&m, &edges, 2, selected, by_layer);
+            [v[0].color, v[2].color, v[4].color]
+        };
+        let red = [1.0, 0.0, 0.0, 1.0];
+        assert_eq!(colors(&[], None), [red, red, super::FADED_EDGE], "the last line lies outside the open group");
+        assert_eq!(colors(&[[1, 2]], None), [red, super::SELECTED_EDGE, super::FADED_EDGE]);
+        let by_layer = [super::EDGE_COLOR, super::EDGE_COLOR, super::FADED_EDGE];
+        assert_eq!(colors(&[], Some(&[])), by_layer, "Colour by Layer, no faces");
+        assert_eq!(colors(&[], Some(&[Some([0, 255, 0])])), by_layer, "Colour by Layer");
     }
 }

@@ -269,6 +269,12 @@ pub fn merge_coplanar_touching(mesh: &Mesh, tol: f64, touched: &[bool]) -> (Mesh
         .map(|&(l, n)| (l.map(|v| renumber[v as usize]), n))
         .filter(|(l, _)| l[0] != u32::MAX && l[1] != u32::MAX)
         .collect();
+    out.edge_colors = mesh
+        .edge_colors
+        .iter()
+        .map(|&(l, c)| (l.map(|v| renumber[v as usize]), c))
+        .filter(|(l, _)| l[0] != u32::MAX && l[1] != u32::MAX)
+        .collect();
     out.holes = holes.into_iter().map(|hs| hs.into_iter().map(|h| h.iter().map(|&v| renumber[v as usize]).collect()).collect()).collect();
     out.seams = mesh.seams.iter().map(|l| l.map(|v| renumber[v as usize])).filter(|l| l[0] != u32::MAX && l[1] != u32::MAX).collect();
     out.hidden_edges =

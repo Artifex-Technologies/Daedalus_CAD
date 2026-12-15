@@ -2,7 +2,8 @@
 //!
 //! Each format implements [`MeshImporter`] and/or [`MeshExporter`]. `.ddls` (native.rs; `.daedalus` before it) is Daedalus's
 //! own; STEP (step.rs) holds a whole model too, groups and components as an assembly. formats.rs says where Save writes and
-//! what each format leaves out. Formats with
+//! what each format leaves out. Scans: a PLY file with faces opens as a mesh (ply.rs); its points, and those of an XYZ or PTS
+//! file (xyz.rs), are read as a point cloud by [`read_point_cloud`]. Formats with
 //! licensing or SDK constraints (DWG, SKP, FBX) belong in their own optional
 //! modules or crates so they can be feature-gated.
 
@@ -20,10 +21,13 @@ pub mod gltf;
 pub mod image_io;
 pub mod native;
 pub mod obj;
+pub mod ply;
 pub mod skp;
 pub mod step;
 pub mod stl;
+pub mod threemf;
 mod weld;
+pub mod xyz;
 
 #[derive(Debug)]
 pub enum IoError {
@@ -102,13 +106,26 @@ pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
         // its texture images are looked for beside it
         return finite_mesh(dae::read(&std::fs::read(path)?, path.parent())?.mesh);
     }
-    #[cfg_attr(not(feature = "fbx"), allow(unused_mut))]
-    let mut importers: Vec<&dyn MeshImporter> = vec![&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &step::Step];
     #[cfg(feature = "fbx")]
-    importers.push(&fbx::Fbx);
+    if ext == "fbx" {
+        // the texture images it does not hold itself are looked for beside it
+        return finite_mesh(fbx::read(&std::fs::read(path)?, path.parent())?.mesh);
+    }
+    let importers: [&dyn MeshImporter; 6] = [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &step::Step, &ply::Ply];
     let importer =
         importers.iter().find(|i| i.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
     finite_mesh(importer.import(&std::fs::read(path)?)?)
+}
+
+/// Reads a scan as a point cloud, choosing the reader from the file extension: every vertex of a PLY file (with its colour
+/// and normal; its faces are left out), or the points of an XYZ or PTS file.
+pub fn read_point_cloud(path: &Path) -> Result<daedalus_core::scan::PointCloud, IoError> {
+    match extension(path).as_deref() {
+        Some("ply") => ply::read_points(&std::fs::read(path)?),
+        Some("xyz" | "pts") => xyz::read_points(&std::fs::read(path)?),
+        Some(e) => Err(IoError::Unsupported(format!(".{e} is not a point cloud Daedalus reads"))),
+        None => Err(IoError::Unsupported("no file extension".into())),
+    }
 }
 
 /// Opens a model: a `.ddls` or `.daedalus` file whole (groups, components, notes), a STEP file whole (its assembly as groups
@@ -214,7 +231,8 @@ fn open_any(path: &Path, up: UpAxis) -> Result<Opened, IoError> {
         }
         #[cfg(feature = "fbx")]
         Some("fbx") => {
-            let r = fbx::read(&std::fs::read(path)?)?;
+            // the texture images it does not hold itself are looked for beside it
+            let r = fbx::read(&std::fs::read(path)?, path.parent())?;
             let mut mesh = r.mesh;
             match (up, r.basis) {
                 (UpAxis::File, Some(b)) => mesh = fbx::turned(&mesh, &b),
@@ -231,8 +249,9 @@ fn open_any(path: &Path, up: UpAxis) -> Result<Opened, IoError> {
     Ok(Opened::whole(Scene::from_mesh(mesh), None))
 }
 
-/// Saves a model: whole to a `.ddls` (or `.daedalus`) file; to STEP as an assembly, in millimetres; to DXF with groups and
-/// components as blocks (see [`dxf::write_scene`]); to OBJ, STL, DAE or GLB its geometry with every instance put in place.
+/// Saves a model: whole to a `.ddls` (or `.daedalus`) file; to STEP as an assembly with its layers, in millimetres; to DXF with groups and
+/// components as blocks (see [`dxf::write_scene`]); to 3MF with each group and component at the top as an object (see
+/// [`threemf::write`]); to OBJ, STL, DAE or GLB its geometry with every instance put in place.
 /// [`save_scene_with`] takes the units and says what was left out.
 pub fn save_scene(scene: &daedalus_core::scene::Scene, path: &Path) -> Result<(), IoError> {
     save_scene_with(scene, path, &SaveOptions::default()).map(|_| ())
@@ -241,8 +260,8 @@ pub fn save_scene(scene: &daedalus_core::scene::Scene, path: &Path) -> Result<()
 /// How [`save_scene_with`] saves.
 #[derive(Debug, Clone, Copy)]
 pub struct SaveOptions {
-    /// The units lengths are shown in: a STEP file is written in them (feet and inches as inches), a DXF file in them with
-    /// its `$INSUNITS` line (feet and inches as feet), a `.ddls` file records them.
+    /// The units lengths are shown in: a STEP or 3MF file is written in them (feet and inches as inches), a DXF file in them
+    /// with its `$INSUNITS` line (feet and inches as feet), a `.ddls` file records them.
     pub units: daedalus_core::units::Units,
     /// Which way is up in an OBJ or STL file written: a model opened Y-up is turned back so the file is as it was.
     pub up: UpAxis,
@@ -260,14 +279,20 @@ impl Default for SaveOptions {
 pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &SaveOptions) -> Result<Vec<String>, IoError> {
     use formats::Format;
     finite_write(scene)?;
-    // only a .ddls keeps what is hidden; every other format is written without it (DXF leaves it out itself: it keeps what is on
-    // a layer that is off, on that layer)
+    // only a .ddls keeps what Hide hides; every other format is written without it (DXF leaves it out itself). DXF and STEP
+    // keep what is on a layer that is off, on that layer still off; the others leave it out too
     let shown;
-    let scene = if scene.has_hidden() && !matches!(Format::of(path), Some(Format::Native | Format::Dxf)) {
-        shown = scene.without_hidden();
-        &shown
-    } else {
-        scene
+    let scene = match Format::of(path) {
+        Some(Format::Native | Format::Dxf) => scene,
+        _ if !scene.has_hidden() => scene,
+        Some(Format::Step) => {
+            shown = without_hide(scene);
+            &shown
+        }
+        _ => {
+            shown = scene.without_hidden();
+            &shown
+        }
     };
     match Format::of(path) {
         Some(Format::Native) => {
@@ -285,6 +310,11 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
             std::fs::write(path, written.text)?;
             Ok(written.left_out)
         }
+        Some(Format::ThreeMf) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            std::fs::write(path, threemf::write(scene, &threemf::WriteOptions { units: opts.units, name })?)?;
+            Ok(formats::left_out(Format::ThreeMf, scene))
+        }
         Some(f) => {
             let lost = formats::left_out(f, scene);
             let mut mesh = scene.flatten();
@@ -301,11 +331,27 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
     }
 }
 
+/// `scene` without what Hide hides: what is on a layer that is off stays, on that layer, still off.
+fn without_hide(scene: &daedalus_core::scene::Scene) -> daedalus_core::scene::Scene {
+    let mut kept = every_layer_on(scene).without_hidden();
+    kept.layers.clone_from(&scene.layers);
+    kept.sync_layers();
+    kept
+}
+
+/// A copy of `scene` with every layer switched on.
+pub(crate) fn every_layer_on(scene: &daedalus_core::scene::Scene) -> daedalus_core::scene::Scene {
+    let mut on = scene.clone();
+    on.layers.iter_mut().for_each(|l| l.visible = true);
+    on.sync_layers();
+    on
+}
+
 /// Exports a mesh, choosing the exporter from the file extension.
 pub fn export_mesh(mesh: &Mesh, path: &Path) -> Result<(), IoError> {
     let ext = extension(path).ok_or_else(|| IoError::Unsupported("no file extension".into()))?;
-    let exporters: [&dyn MeshExporter; 8] =
-        [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &gltf::Gltf, &gltf::GltfText, &step::Step];
+    let exporters: [&dyn MeshExporter; 9] =
+        [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &gltf::Gltf, &gltf::GltfText, &step::Step, &threemf::ThreeMf];
     let exporter =
         exporters.iter().find(|e| e.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
     if !mesh.positions.iter().flatten().all(|v| v.is_finite()) {
@@ -473,6 +519,34 @@ mod tests {
         let (again, units) = open_scene_units(&path).unwrap();
         assert_eq!(units, Some(Units::FeetInches));
         assert!((len(&again) - 0.254).abs() < 1e-9);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scans_open_by_their_ending() {
+        let dir = std::env::temp_dir().join(format!("daedalus-scans-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n";
+        let points = "0 0 0\n1 0 0\n0 1 0\n";
+        let files = [
+            ("mesh.PLY", format!("{header}element face 1\nproperty list uchar int vertex_indices\nend_header\n{points}3 0 1 2\n")),
+            ("points.ply", format!("{header}end_header\n{points}")),
+            ("points.xyz", points.to_string()),
+            ("points.pts", format!("3\n{}", points.replace('\n', " 0 255 0 0\n"))),
+        ];
+        for (name, text) in &files {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let cloud = read_point_cloud(&path).unwrap();
+            assert_eq!(cloud.positions, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "{name}");
+        }
+        assert_eq!(read_point_cloud(&dir.join("points.pts")).unwrap().colours, Some(vec![[255, 0, 0]; 3]));
+        // a PLY with faces opens as a model; one of points only, and XYZ and PTS, do not
+        let (scene, _) = open_scene_units(&dir.join("mesh.PLY")).unwrap();
+        assert_eq!(scene.root.mesh.faces, vec![vec![0, 1, 2]]);
+        assert!(open_scene(&dir.join("points.ply")).unwrap_err().to_string().contains("point cloud"));
+        assert!(import_mesh(&dir.join("points.xyz")).is_err());
+        assert!(read_point_cloud(&dir.join("model.stl")).unwrap_err().to_string().contains("not a point cloud"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

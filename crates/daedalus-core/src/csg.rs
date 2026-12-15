@@ -7,8 +7,9 @@
 //! left are welded back together, edges that end part-way along another are split there (T-junctions), and pieces lying in
 //! one plane are merged back into whole faces.
 //!
-//! A piece keeps the paint, Hide flag and layer of the face it came from, and an edge lying along a hidden edge or one on a
-//! layer takes its flag and layer, so what was hidden stays hidden. Everything is f64, with a tolerance from the solids' size.
+//! A piece keeps the paint, Hide flag and layer of the face it came from, and an edge lying along a hidden edge, one on a
+//! layer or one with a colour takes its flag, layer and colour, so what was hidden stays hidden. Everything is f64, with a
+//! tolerance from the solids' size.
 
 use crate::{Mesh, Paint};
 
@@ -58,22 +59,29 @@ struct Poly {
     layer: u16,
 }
 
-/// An edge of a solid that is hidden or on a layer: the result's edges lying along it take its Hide flag and layer.
+/// An edge of a solid that is hidden, on a layer or of a colour: the result's edges lying along it take its Hide flag, layer
+/// and colour.
 struct Marked {
     from: V,
     to: V,
     hidden: bool,
     layer: u16,
+    color: Option<[u8; 3]>,
 }
 
-/// The edges of `m` that are hidden or on a layer.
+/// The edges of `m` that are hidden, on a layer or of a colour.
 fn marked(m: &Mesh) -> Vec<Marked> {
-    if m.hidden_edges.is_empty() && m.edge_layers.is_empty() {
+    if m.hidden_edges.is_empty() && m.edge_layers.is_empty() && m.edge_colors.is_empty() {
         return Vec::new();
     }
     let there: std::collections::HashSet<(u32, u32)> = m.edges().into_iter().collect();
-    let mut ends: Vec<(u32, u32)> =
-        m.hidden_edges.iter().chain(m.edge_layers.iter().map(|(e, _)| e)).map(|&[a, b]| (a.min(b), a.max(b))).collect();
+    let mut ends: Vec<(u32, u32)> = m
+        .hidden_edges
+        .iter()
+        .chain(m.edge_layers.iter().map(|(e, _)| e))
+        .chain(m.edge_colors.iter().map(|(e, _)| e))
+        .map(|&[a, b]| (a.min(b), a.max(b)))
+        .collect();
     ends.sort_unstable();
     ends.dedup();
     ends.into_iter()
@@ -83,8 +91,9 @@ fn marked(m: &Mesh) -> Vec<Marked> {
             to: m.positions[b as usize],
             hidden: m.edge_hide_flag(a, b),
             layer: m.edge_layer(a, b),
+            color: m.edge_color(a, b),
         })
-        .filter(|e| e.hidden || e.layer != 0)
+        .filter(|e| e.hidden || e.layer != 0 || e.color.is_some())
         .collect()
 }
 
@@ -388,7 +397,8 @@ fn assemble(polys: Vec<Poly>, eps: f64) -> Mesh {
     merged
 }
 
-/// Each edge of `m` lying along one of `marked` (both its ends within `eps` of it) takes that one's Hide flag and layer.
+/// Each edge of `m` lying along one of `marked` (both its ends within `eps` of it) takes that one's Hide flag, layer and
+/// colour.
 fn mark_edges(m: &mut Mesh, marked: &[Marked], eps: f64) {
     if marked.is_empty() {
         return;
@@ -407,6 +417,9 @@ fn mark_edges(m: &mut Mesh, marked: &[Marked], eps: f64) {
             }
             if e.layer != 0 {
                 m.set_edge_layer(a, b, e.layer);
+            }
+            if e.color.is_some() {
+                m.set_edge_color(a, b, e.color);
             }
         }
     }
@@ -578,8 +591,9 @@ mod tests {
     }
 
     #[test]
-    fn hide_flags_and_layers_follow_the_pieces_and_the_edges() {
-        // a's side at x = 0 hidden, and an upright edge of it; b's side at x = 3 on layer 2, and its top edge on layer 5
+    fn hide_flags_layers_and_edge_colours_follow_the_pieces_and_the_edges() {
+        // a's side at x = 0 hidden, and an upright edge of it; b's side at x = 3 on layer 2, and its top edge on layer 5 and
+        // red (DAE-90)
         let on = |m: &Mesh, f: usize, x: f64| m.faces[f].iter().all(|&v| (m.positions[v as usize][0] - x).abs() < 1e-9);
         let mut a = cuboid([0.0; 3], [2.0, 2.0, 2.0]);
         let side = (0..6).find(|&f| on(&a, f, 0.0)).unwrap();
@@ -589,6 +603,7 @@ mod tests {
         let far = (0..6).find(|&f| on(&b, f, 3.0)).unwrap();
         b.set_layer(far, 2);
         b.set_edge_layer(5, 7, 5);
+        b.set_edge_color(5, 7, Some([255, 0, 0]));
         let u = boolean(&a, &b, Op::Union);
         assert_eq!(u.faces.len(), 6, "the shown faces merged whole");
         let hidden: Vec<usize> = (0..6).filter(|&f| u.hide_flag(f)).collect();
@@ -605,6 +620,8 @@ mod tests {
         let (b0, b1) = edge([3.0, 0.0, 2.0], [3.0, 2.0, 2.0]);
         assert_eq!(u.edge_layer(b0, b1), 5);
         assert_eq!(u.edges().into_iter().filter(|&(p, q)| u.edge_layer(p, q) != 0).count(), 1);
+        assert_eq!(u.edge_color(b0, b1), Some([255, 0, 0]));
+        assert_eq!(u.edge_colors.len(), 1, "no other edge coloured");
     }
 
     #[test]

@@ -4,8 +4,8 @@
 //! - a model is saved in the format it was opened in when Daedalus writes that format: STEP, the native `.ddls` (a
 //!   `.daedalus` file keeps its own name), OBJ, STL, DAE, DXF; Save writes it in place, with no dialog;
 //! - a new model asks where, STEP chosen to start with (`.ddls` keeps everything);
-//! - a model opened from a format Daedalus does not write (SketchUp's `.skp`, a `.dskp`) asks too, starting beside it with its
-//!   name and `.step`: the file it came from is never written over. Once saved, Save goes to the file chosen;
+//! - a model opened from a format Daedalus does not write (SketchUp's `.skp`, a `.dskp`, a PLY scan) asks too, starting beside
+//!   it with its name and `.step`: the file it came from is never written over. Once saved, Save goes to the file chosen;
 //! - so does a file Daedalus read only in part (a STEP file with curved faces, a DAE file with skins, animation or textures),
 //!   so what it did not read stays in that file.
 //!
@@ -27,11 +27,14 @@ pub enum Format {
     Dxf,
     /// glTF 2.0, binary (`.glb`) or text (`.gltf`, buffer embedded): write only.
     Gltf,
+    /// 3MF, for 3D printing (`threemf.rs`): write only.
+    ThreeMf,
 }
 
 impl Format {
     /// What the Save dialog offers, in its order: STEP first, the format new models start in.
-    pub const SAVE: [Format; 7] = [Format::Step, Format::Native, Format::Obj, Format::Stl, Format::Dae, Format::Dxf, Format::Gltf];
+    pub const SAVE: [Format; 8] =
+        [Format::Step, Format::Native, Format::Obj, Format::Stl, Format::Dae, Format::Dxf, Format::Gltf, Format::ThreeMf];
 
     /// The format a file is in, by its ending; None for one Daedalus does not write (`.skp`, `.dskp`).
     pub fn of(path: &Path) -> Option<Format> {
@@ -49,6 +52,7 @@ impl Format {
             Format::Dae => &["dae"],
             Format::Dxf => &["dxf"],
             Format::Gltf => &["glb", "gltf"],
+            Format::ThreeMf => &["3mf"],
         }
     }
 
@@ -67,6 +71,7 @@ impl Format {
             Format::Dae => "COLLADA (.dae)",
             Format::Dxf => "DXF (.dxf)",
             Format::Gltf => "glTF (.glb binary, .gltf text)",
+            Format::ThreeMf => "3MF (.3mf): for 3D printing",
         }
     }
 }
@@ -122,11 +127,16 @@ pub fn left_out(format: Format, scene: &Scene) -> Vec<String> {
     }
 }
 
-/// OBJ, STL, DAE and GLB as Daedalus writes them: the model as one mesh of faces, in metres.
+/// OBJ, STL, DAE and GLB as Daedalus writes them: the model as one mesh of faces, in metres. 3MF: each group and component
+/// at the top an object, with its unit and colours.
 fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     let mut out = Vec::new();
     let flat = scene.flatten();
-    if !scene.root.instances.is_empty() {
+    if format == Format::ThreeMf {
+        if scene.root.instances.iter().any(|i| scene.defs.get(i.def).is_some_and(|d| !d.ctx.instances.is_empty())) {
+            out.push("groups and components inside others (each written into the one at the top that holds it)".into());
+        }
+    } else if !scene.root.instances.is_empty() {
         out.push("groups and components (all written as one mesh)".into());
     }
     let n = &scene.notes;
@@ -153,7 +163,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if n.stress.is_some() {
         out.push("the Stress Test study and its results".into());
     }
-    if format != Format::Gltf && flat.colors.iter().any(|c| c.is_some()) {
+    if !matches!(format, Format::Gltf | Format::ThreeMf) && flat.colors.iter().any(|c| c.is_some()) {
         out.push("colours".into());
     }
     if !scene.textures.is_empty() {
@@ -163,15 +173,32 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
         out.push(count(flat.lines.len(), "loose line", "loose lines"));
     }
     let edges: std::collections::HashSet<(u32, u32)> = flat.edges().into_iter().collect();
+    // none of these holds a line's or an edge's own colour: glTF writes its lines in one, the others leave the lines out
+    // (named above), so only their face edges' colours are lost besides
+    let coloured = if format == Format::Gltf {
+        flat.colored_edge_count()
+    } else {
+        flat.edge_colors
+            .iter()
+            .map(|&([a, b], _)| (a.min(b), a.max(b)))
+            .filter(|e| edges.contains(e))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
+    if coloured > 0 {
+        let (one, many) = if format == Format::Gltf { ("line or edge", "lines and edges") } else { ("face edge", "face edges") };
+        out.push(format!("the colours of {}", count(coloured, one, many)));
+    }
     let soft: std::collections::HashSet<(u32, u32)> =
         flat.seams.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|e| edges.contains(e)).collect();
-    if !soft.is_empty() && format != Format::Gltf {
+    // glTF shades along soft edges; 3MF has no edges, only triangles
+    if !soft.is_empty() && !matches!(format, Format::Gltf | Format::ThreeMf) {
         out.push(format!("{} (every edge is drawn)", count(soft.len(), "soft edge", "soft edges")));
     }
     // OBJ and COLLADA keep faces of any shape but no holes; STL and glTF only triangles
     let holed = (0..flat.faces.len()).filter(|&f| !flat.holes_of(f).is_empty()).count();
     match format {
-        Format::Stl | Format::Gltf => {
+        Format::Stl | Format::Gltf | Format::ThreeMf => {
             let shaped = (0..flat.faces.len()).filter(|&f| flat.faces[f].len() > 3 || !flat.holes_of(f).is_empty()).count();
             if shaped > 0 {
                 out.push(format!("the faces' shapes ({} written as triangles)", count(shaped, "face", "faces")));
@@ -188,8 +215,8 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     if parts > 0 {
         out.push(format!("{} (as their faces)", count(parts, "sheet-metal part", "sheet-metal parts")));
     }
-    // COLLADA says its unit; the others hold bare numbers, which Daedalus writes in metres
-    if !matches!(format, Format::Dae | Format::Gltf) && !flat.faces.is_empty() {
+    // COLLADA and 3MF say their unit; the others hold bare numbers, which Daedalus writes in metres
+    if !matches!(format, Format::Dae | Format::Gltf | Format::ThreeMf) && !flat.faces.is_empty() {
         out.push("the length unit (the file holds plain numbers, in metres)".into());
     }
     out
@@ -233,6 +260,12 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_is_saved_beside_itself_as_step() {
+        assert_eq!(save_target(Some(Path::new("/m/vase.ply")), true, false), ask(Some("/m"), "vase.step", Format::Step));
+        assert_eq!(Format::of(Path::new("vase.PLY")), None, "Daedalus does not write PLY");
+    }
+
+    #[test]
     fn a_file_read_in_part_is_not_written_over() {
         assert_eq!(save_target(Some(Path::new("/m/bracket.step")), false, false), ask(Some("/m"), "bracket (Daedalus).step", Format::Step));
         assert_eq!(save_target(Some(Path::new("/m/bracket.stp")), false, true), ask(Some("/m"), "bracket (Daedalus).step", Format::Step));
@@ -253,7 +286,8 @@ mod tests {
         assert_eq!(Format::of(Path::new("a.daedalus")), Some(Format::Native));
         assert_eq!(Format::of(Path::new("a.skp")), None);
         assert_eq!(Format::of(Path::new("a")), None);
-        assert_eq!(Format::SAVE.map(Format::extension), ["step", "ddls", "obj", "stl", "dae", "dxf", "glb"]);
+        assert_eq!(Format::SAVE.map(Format::extension), ["step", "ddls", "obj", "stl", "dae", "dxf", "glb", "3mf"]);
+        assert_eq!(Format::of(Path::new("part.3MF")), Some(Format::ThreeMf));
     }
 
     fn square() -> Mesh {
@@ -266,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn layers_and_scenes_are_left_out_of_every_format_but_ddls_and_dxf_keeps_the_layers() {
+    fn layers_are_left_out_of_every_format_but_ddls_dxf_and_step_and_scenes_of_all_but_ddls() {
         use daedalus_core::scene::{Layer, Page, PageCamera};
         let mut s = Scene::from_mesh(square());
         s.layers.push(Layer::new("A", true, 1));
@@ -283,16 +317,16 @@ mod tests {
         assert!(obj.iter().any(|l| l.starts_with("layers (2 layers")) && obj.contains(&"1 scene".to_string()), "{obj:?}");
         let dxf = left_out(Format::Dxf, &s);
         assert!(!dxf.iter().any(|l| l.starts_with("layers")) && dxf.contains(&"1 scene".to_string()), "{dxf:?}");
-        // DAE-46: STEP says so too
+        // DAE-91: STEP keeps the layers too
         let step = left_out(Format::Step, &s);
-        assert!(step.iter().any(|l| l.starts_with("layers (2 layers")) && step.contains(&"1 scene".to_string()), "{step:?}");
+        assert_eq!(step, ["1 scene"]);
         assert!(left_out(Format::Step, &Scene::from_mesh(square())).is_empty(), "no layers, no scenes: nothing said");
     }
 
-    /// DAE-46: a STEP file holds no layers of the model: on saving, what is on a layer that is off is left out (as what
-    /// Hide hides is), and the message says only that the layers are written together.
+    /// DAE-91: a STEP file keeps what is on a layer that is off, on that layer made invisible (DAE-46 left it out, as what
+    /// Hide hides still is), and the save names nothing.
     #[test]
-    fn a_step_file_leaves_out_what_is_on_a_layer_that_is_off() {
+    fn a_step_file_keeps_what_is_on_a_layer_that_is_off() {
         use daedalus_core::scene::Layer;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("daedalus-step-layers-{}-{stamp}", std::process::id()));
@@ -307,13 +341,20 @@ mod tests {
         s.layers.push(Layer::new("A", true, 1));
         s.root.mesh.set_layer(1, 1);
         let p = dir.join("m.step");
-        for (on, faces) in [(true, 2), (false, 1)] {
+        for on in [true, false] {
             s.layers[1].visible = on;
             s.sync_layers();
             let said = crate::save_scene_with(&s, &p, &crate::SaveOptions::default()).unwrap();
-            assert_eq!(said, ["layers (2 layers, everything is written together)"], "A on: {on}");
-            assert_eq!(crate::open_scene(&p).unwrap().root.mesh.faces.len(), faces, "A on: {on}");
+            assert!(said.is_empty(), "A on: {on}: {said:?}");
+            let back = crate::open_scene(&p).unwrap();
+            assert_eq!((back.root.mesh.faces.len(), back.layers[1].visible), (2, on));
+            assert_eq!(back.root.mesh.face_layers.iter().filter(|&&l| l == 1).count(), 1, "A on: {on}");
         }
+        // what Hide hides is still left out
+        s.root.mesh.set_hidden(0, true);
+        crate::save_scene_with(&s, &p, &crate::SaveOptions::default()).unwrap();
+        let back = crate::open_scene(&p).unwrap();
+        assert_eq!((back.root.mesh.faces.len(), back.root.mesh.layer_of(0), back.layers[1].visible), (1, 1, false));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -366,6 +407,8 @@ mod tests {
             vec!["groups and components (all written as one mesh)", "1 guide", "the faces' shapes (1 face written as triangles)"]
         );
         assert!(left_out(Format::Obj, &s).iter().all(|l| !l.contains("triangles")), "OBJ keeps a square a square");
+        // 3MF keeps the group as an object, the colours and the unit, and writes triangles
+        assert_eq!(left_out(Format::ThreeMf, &s), vec!["1 guide", "1 loose line", "the faces' shapes (1 face written as triangles)"]);
         assert_eq!(left_out(Format::Step, &s), vec!["1 guide".to_string()], "STEP keeps the rest");
         // screen text is a note of a .ddls: no other format holds it
         s.notes.screen_texts.push(daedalus_core::scene::ScreenText { x: 0.5, y: 0.5, text: "T".into() });
@@ -378,6 +421,52 @@ mod tests {
         let study = "the Stress Test study and its results".to_string();
         assert!(left_out(Format::Stl, &s).contains(&study) && left_out(Format::Step, &s).contains(&study));
         assert!(left_out(Format::Native, &s).is_empty());
+        s.notes.stress = None;
+        // a line's colour (DAE-90) is kept by .ddls and DXF only; OBJ, STL and DAE leave the line out, named once
+        s.defs[0].ctx.mesh.set_edge_color(1, v, Some([0, 0, 255]));
+        let colours = |f: Format, s: &Scene| left_out(f, s).into_iter().filter(|l| l.contains("colours of")).collect::<Vec<_>>();
+        for f in [Format::Obj, Format::Stl, Format::Dae, Format::Native, Format::Dxf] {
+            assert!(colours(f, &s).is_empty(), "{f:?}");
+        }
+        for f in [Format::Gltf, Format::Step] {
+            assert_eq!(colours(f, &s), ["the colours of 1 line or edge"], "{f:?}");
+        }
+        // and a face edge's colour by .ddls alone
+        s.defs[0].ctx.mesh.set_edge_color(0, 1, Some([0, 255, 0]));
+        for f in [Format::Obj, Format::Stl, Format::Dae] {
+            assert_eq!(colours(f, &s), ["the colours of 1 face edge"], "{f:?}");
+        }
+        for f in [Format::Gltf, Format::Step] {
+            assert_eq!(colours(f, &s), ["the colours of 2 lines and edges"], "{f:?}");
+        }
+        assert_eq!(colours(Format::Dxf, &s), ["the colours of 1 face edge (only a loose line is written with its colour)"]);
+        assert!(left_out(Format::Native, &s).is_empty());
+    }
+
+    #[test]
+    fn a_3mf_file_writes_a_group_inside_a_group_into_the_one_at_the_top() {
+        let def = |name: &str, mesh: Mesh, instances: Vec<Instance>| Definition {
+            name: name.into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh, instances },
+        };
+        let mut s = Scene::default();
+        s.defs.push(def("Inner", square(), Vec::new()));
+        s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+        assert_eq!(left_out(Format::ThreeMf, &s), vec!["the faces' shapes (1 face written as triangles)"]);
+        s.defs.push(def("Outer", Mesh::new(), vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 }]));
+        s.root.instances[0].def = 1;
+        assert_eq!(
+            left_out(Format::ThreeMf, &s),
+            vec![
+                "groups and components inside others (each written into the one at the top that holds it)",
+                "the faces' shapes (1 face written as triangles)"
+            ]
+        );
     }
 
     #[test]
@@ -398,9 +487,11 @@ mod tests {
         std::fs::write(&old, crate::native::write_scene(&s)).unwrap();
         assert_eq!(crate::open_scene(&old).unwrap(), s);
         assert!(save(&old).unwrap().is_empty());
-        // STEP and STL say what they cannot hold
+        // STEP, STL and 3MF say what they cannot hold
         assert_eq!(save(&dir.join("m.step")).unwrap(), vec!["1 guide".to_string()]);
         assert!(save(&dir.join("m.stl")).unwrap().contains(&"1 guide".to_string()));
+        assert_eq!(save(&dir.join("m.3mf")).unwrap(), vec!["1 guide", "the faces' shapes (1 face written as triangles)"]);
+        assert_eq!(&std::fs::read(dir.join("m.3mf")).unwrap()[..4], b"PK\x03\x04", "a 3MF file is a ZIP package");
         // a SketchUp file is refused and left as it was
         let skp = dir.join("m.skp");
         std::fs::write(&skp, b"SketchUp model").unwrap();

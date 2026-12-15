@@ -1,11 +1,11 @@
 use crate::formats::count;
-use crate::{IoError, MeshExporter, MeshImporter};
+use crate::{image_io, IoError, MeshExporter, MeshImporter};
 use daedalus_core::scene::{MAX_PLACED_COPIES, MAX_PLACED_VERTICES};
 use daedalus_core::{mesh::Paint, Mesh};
 use roxmltree::{Document, Node};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// COLLADA (.dae). Reads `triangles`, `polylist` and `polygons` primitives; the visual scene's nodes place each geometry
 /// (`matrix`, `translate`, `rotate`, `scale`, `lookat` and `skew`, nested nodes and `instance_node`); a face takes the
@@ -25,9 +25,6 @@ pub struct Read {
     /// What was passed over on the way ("1 lookat that points nowhere ...").
     pub notes: Vec<String>,
 }
-
-/// The largest image file a texture's average colour is taken from.
-const MAX_IMAGE_BYTES: u64 = 128 << 20;
 
 type M4 = [[f64; 4]; 4];
 
@@ -342,39 +339,10 @@ fn percent_decoded(uri: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The file an image's URI names when it lies in `folder` or a folder inside it: a relative path, percent escapes decoded,
-/// either slash. An absolute path, a drive or scheme (`C:`, `file:`) or a `..` is not followed: a file read for a model
-/// stays beside it.
+/// The file an image's URI names when it lies in `folder` or a folder inside it: a relative path, percent escapes decoded
+/// (see [`image_io::texture_path`]).
 fn image_path(folder: &Path, uri: &str) -> Option<PathBuf> {
-    let decoded = percent_decoded(uri.trim())?.replace('\\', "/");
-    if decoded.is_empty() || decoded.contains(':') {
-        return None;
-    }
-    let rel = Path::new(&decoded);
-    rel.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)).then(|| folder.join(rel))
-}
-
-/// The colour an image averages to, each pixel weighed by how opaque it is; None when the file is not a regular file of at
-/// most `MAX_IMAGE_BYTES`, not an image Daedalus reads (PNG, JPEG, TIFF, BMP), or wholly transparent.
-fn average_colour(path: &Path) -> Option<Paint> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
-        return None;
-    }
-    let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?.into_rgba8();
-    let mut sum = [0u64; 4];
-    for p in image.pixels() {
-        let a = u64::from(p[3]);
-        for k in 0..3 {
-            sum[k] += u64::from(p[k]) * a;
-        }
-        sum[3] += a;
-    }
-    if sum[3] == 0 {
-        return None;
-    }
-    let c = |s: u64| (s as f64 / sum[3] as f64).round() as u8;
-    Some(Paint::from([c(sum[0]), c(sum[1]), c(sum[2])]))
+    image_io::texture_path(folder, &percent_decoded(uri.trim())?)
 }
 
 /// What the file holds that is not read as it says, counted while reading.
@@ -618,14 +586,12 @@ impl<'a, 'b> Scene<'a, 'b, '_> {
 
     /// The average colour of the image file `uri` names beside the model, read once for each file.
     fn image_paint(&mut self, uri: &str) -> Option<Paint> {
-        let folder = self.folder.map(|f| if f.as_os_str().is_empty() { Path::new(".") } else { f })?;
+        let folder = self.folder?;
         let path = image_path(folder, uri)?;
         if let Some(p) = self.images.get(&path) {
             return *p;
         }
-        // nor is a link in the folder that leads out of it
-        let inside = |p: &Path| Some(std::fs::canonicalize(p).ok()?.starts_with(std::fs::canonicalize(folder).ok()?));
-        let paint = if inside(&path) == Some(true) { average_colour(&path) } else { None };
+        let paint = image_io::texture_file_colour(folder, &path);
         self.images.insert(path, paint);
         paint
     }
@@ -1345,6 +1311,9 @@ mod tests {
         let dir = Path::new("models");
         assert_eq!(image_path(dir, "a%20b/c.png"), Some(dir.join("a b/c.png")));
         assert_eq!(image_path(dir, r".\c.png"), Some(dir.join("./c.png")));
+        // the space around the URI is not part of it; a space escaped at either end of the name is
+        assert_eq!(image_path(dir, " %20lead.png\n"), Some(dir.join(" lead.png")));
+        assert_eq!(image_path(dir, "trail.png%20"), Some(dir.join("trail.png ")));
         for outside in ["../c.png", "a/../../c.png", "/c.png", "C:/c.png", "file:///c.png", "", "%zz.png"] {
             assert_eq!(image_path(dir, outside), None, "{outside}");
         }

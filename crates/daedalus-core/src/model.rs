@@ -657,22 +657,18 @@ impl Model {
     /// After an edit: what it made (`makes`; an edit that only moves what is there makes nothing) is put on the current
     /// layer, and every mesh is told which layers are off. What it made is found by identity in the context open (faces by
     /// theirs, edges and loose lines by their ends', groups by theirs): what was there before the edit is not new, however its
-    /// number moved, and nor is a piece of an edge or line the edit cut (both its ends lie on one that is gone; the corner
-    /// where it was cut is new). A new thing the edit already put on a layer (the half of a face split by a line, on its
+    /// number moved, and nor is a piece of an edge or line the edit cut (both its ends lie on one that is gone, where it was
+    /// or between where its ends are now when a push moved them; the corner where it was cut is new), nor a piece of a face
+    /// the edit cut along edges that were there (each edge of it was there, whole or in pieces, and it lies in a face that
+    /// was there, facing its way). A new thing the edit already put on a layer (the half of a face split by a line, on its
     /// face's layer) stays there.
     fn settle_layers(&mut self, before: &Snapshot, makes: bool) {
         let cur = self.current_layer();
         if makes && cur != 0 && self.open == before.open {
             // faces: the new ones still on Layer0
             let old: std::collections::HashSet<crate::FaceId> = before.mesh.face_ids().iter().copied().collect();
-            let new: Vec<usize> =
+            let mut new: Vec<usize> =
                 (0..self.mesh.face_count()).filter(|&f| !old.contains(&self.mesh.face_id(f)) && self.mesh.layer_of(f) == 0).collect();
-            // edges: those of the new faces and the loose lines that are new, still on Layer0
-            let ring_edges = new.iter().flat_map(|&f| {
-                let ring = self.mesh.face_vertices(f);
-                (0..ring.len()).map(move |i| [ring[i], ring[(i + 1) % ring.len()]]).collect::<Vec<_>>()
-            });
-            let mut edges: Vec<[u32; 2]> = ring_edges.chain(self.mesh.lines.iter().copied()).collect();
             // an edge is known by its ends' identities (one without is known by none)
             let edge_key = |m: &Mesh, (a, b): (u32, u32)| {
                 let (x, y) = (m.vertex_id(a), m.vertex_id(b));
@@ -681,22 +677,68 @@ impl Model {
             let was = before.mesh.to_mesh();
             let there: std::collections::HashSet<[crate::VertexId; 2]> =
                 was.all_edges().into_iter().filter_map(|e| edge_key(&was, e)).collect();
+            let not_there = |&[a, b]: &[u32; 2]| !there.contains(&self.mesh.edge_id([a, b]));
+            // edges: the loose lines that are new, and the edges of the new faces, still on Layer0
             let layers = &self.mesh.edge_layers;
-            edges.retain(|&[a, b]| !there.contains(&self.mesh.edge_id([a, b])) && crate::mesh::edge_layer_of(layers, a, b) == 0);
-            if !edges.is_empty() {
-                // the pieces of the edges and lines the edit cut (by a line drawn across one or from its middle)
+            let on_layer0 = |&[a, b]: &[u32; 2]| crate::mesh::edge_layer_of(layers, a, b) == 0;
+            let mut edges: Vec<[u32; 2]> = self.mesh.lines.iter().copied().filter(|e| not_there(e) && on_layer0(e)).collect();
+            if !new.is_empty() || !edges.is_empty() {
+                // the pieces of the edges and lines the edit cut (by a line drawn across one or from its middle, or where a
+                // push stretched one across another, as a block's foot pushed past the slab's edge): each piece lies on the
+                // edge where it was, or where its ends are now when both are still there (a push moved one)
                 let now = self.mesh.to_mesh();
                 let kept: std::collections::HashSet<[crate::VertexId; 2]> =
                     now.all_edges().into_iter().filter_map(|e| edge_key(&now, e)).collect();
+                let at: std::collections::HashMap<crate::VertexId, [f64; 3]> =
+                    (0..now.positions.len()).map(|v| (now.vertex_id(v as u32), now.positions[v])).collect();
                 let gone: Vec<[[f64; 3]; 2]> = was
                     .all_edges()
                     .into_iter()
-                    .filter(|&e| edge_key(&was, e).is_some_and(|k| !kept.contains(&k)))
-                    .map(|(a, b)| [was.positions[a as usize], was.positions[b as usize]])
+                    .filter_map(|e| Some((e, edge_key(&was, e).filter(|k| !kept.contains(k))?)))
+                    .flat_map(|((a, b), [x, y])| {
+                        let then = [was.positions[a as usize], was.positions[b as usize]];
+                        let moved = at.get(&x).zip(at.get(&y)).map(|(&p, &q)| [p, q]).filter(|&ends| ends != then);
+                        std::iter::once(then).chain(moved)
+                    })
                     .collect();
                 let tol = now.tolerance() * 10.0;
                 let on = |v: u32, [p, q]: [[f64; 3]; 2]| crate::imprint::on_segment(now.positions[v as usize], p, q, tol).is_some();
-                edges.retain(|&[a, b]| !gone.iter().any(|&g| on(a, g) && on(b, g)));
+                let piece = |&[a, b]: &[u32; 2]| gone.iter().any(|&g| on(a, g) && on(b, g));
+                // the pieces of the faces the edit cut along edges that were there (the slab's top a block's foot pushed
+                // right across it cuts in two): each edge of one was there, whole or in pieces, and it lies in a face that
+                // was there, facing its way. A piece cut off by a new edge (a line drawn across a face, the foot of the
+                // walls a push builds) is made by it
+                let cut_only = |f: usize| {
+                    now.loops(f).all(|r| {
+                        (0..r.len()).all(|i| {
+                            let e = [r[i], r[(i + 1) % r.len()]];
+                            !not_there(&e) || piece(&e)
+                        })
+                    })
+                };
+                let in_a_face_there = |f: usize| {
+                    let Some((n, _)) = crate::imprint::face_plane(&now, &now.faces[f]) else { return false };
+                    // a point inside it: the middle of its largest triangle
+                    let p = |v: u32| now.positions[v as usize];
+                    let size = |t: &[u32; 3]| {
+                        let c = crate::inspect::cross(crate::imprint::sub(p(t[1]), p(t[0])), crate::imprint::sub(p(t[2]), p(t[0])));
+                        crate::inspect::dot(c, c)
+                    };
+                    let Some(t) = now.triangulate_face(f).into_iter().max_by(|s, t| size(s).total_cmp(&size(t))) else { return false };
+                    let mid = [0, 1, 2].map(|k| (p(t[0])[k] + p(t[1])[k] + p(t[2])[k]) / 3.0);
+                    (0..was.faces.len()).any(|g| {
+                        let facing =
+                            crate::imprint::face_plane(&was, &was.faces[g]).is_some_and(|(m, _)| crate::inspect::dot(n, m) > 1.0 - 1e-6);
+                        facing && crate::imprint::on_face(&was, g, mid, tol)
+                    })
+                };
+                new.retain(|&f| !(cut_only(f) && in_a_face_there(f)));
+                let rings = new.iter().flat_map(|&f| {
+                    let ring = &now.faces[f];
+                    (0..ring.len()).map(move |i| [ring[i], ring[(i + 1) % ring.len()]])
+                });
+                edges.extend(rings.filter(|e| not_there(e) && on_layer0(e)));
+                edges.retain(|e| !piece(e));
             }
             for f in new {
                 crate::mesh::set_face_layer(&mut self.mesh.face_layers, f, cur);
@@ -1312,7 +1354,7 @@ impl Model {
                 if let Some(&bad) = faces.iter().find(|&&f| f >= mesh.faces.len()) {
                     return Err(TopologyError::FaceOutOfRange(bad));
                 }
-                // the lines taken go with the faces, keeping their Hide flag and layer
+                // the lines taken go with the faces, keeping their Hide flag, layer and colour
                 let mut kept = mesh.clone();
                 kept.lines.retain(|l| !taken(l));
                 let (rest, mut part) = kept.extract(faces);
@@ -1326,6 +1368,7 @@ impl Model {
                 };
                 loose.hidden_edges = mesh.hidden_edges.iter().copied().filter(is_line).collect();
                 loose.edge_layers = mesh.edge_layers.iter().copied().filter(|(e, _)| is_line(e)).collect();
+                loose.edge_colors = mesh.edge_colors.iter().copied().filter(|(e, _)| is_line(e)).collect();
                 loose.compact();
                 part.append_moved(&loose, None);
                 let flipped = part.transformed(&t);
@@ -1574,8 +1617,8 @@ impl Model {
 
     /// Hide on a selection of the open context: `faces`, `edges` (vertex pairs) and `instances` (groups and components) are
     /// hidden, as one undo step. Hidden things are not drawn, picked, snapped to or exported; they are saved, and the Solid
-    /// Tools still count a hidden face or edge as part of the solid it is in, as SketchUp's do (the Stress Test works on what
-    /// is shown). Returns how many things were hidden.
+    /// Tools (and the Stress Test) still count a hidden face or edge as part of the solid it is in, as SketchUp's do. Returns
+    /// how many things were hidden.
     pub fn hide(&mut self, faces: &[usize], edges: &[[u32; 2]], instances: &[usize]) -> Result<usize, TopologyError> {
         self.set_hidden(faces, edges, instances, true)
     }
@@ -4045,6 +4088,85 @@ mod tests {
         assert_eq!(mesh.edge_layer(a, b), l as u16);
     }
 
+    /// DAE-90: a line's colour stays with it through the edits that keep it: a line drawn across it splits it into two of its
+    /// colour, Flip takes it along, undo brings back what was, and grouping a face at its end (the vertices numbered anew)
+    /// leaves it outside in its colour.
+    #[test]
+    fn a_line_keeps_its_colour_through_edits() {
+        let red = [200, 30, 30];
+        let mut mesh = Mesh::new();
+        mesh.add_vertex([0.0; 3]);
+        mesh.add_vertex([2.0, 0.0, 0.0]);
+        mesh.lines.push([0, 1]);
+        mesh.set_edge_color(0, 1, Some(red));
+        let mut m = Model::from_scene(Scene::from_mesh(mesh)).unwrap();
+        // the lines of each colour, by their ends
+        let coloured = |m: &Model, c: Option<[u8; 3]>| {
+            let mesh = m.mesh().to_mesh();
+            let mut out: Vec<[[f64; 3]; 2]> = mesh
+                .lines
+                .iter()
+                .filter(|l| mesh.edge_color(l[0], l[1]) == c)
+                .map(|&[a, b]| {
+                    let mut e = [a, b].map(|v| mesh.positions[v as usize].map(|x| x + 0.0));
+                    e.sort_by(|p, q| p.partial_cmp(q).unwrap());
+                    e
+                })
+                .collect();
+            out.sort_by(|p, q| p.partial_cmp(q).unwrap());
+            out
+        };
+        m.add_line([1.0, -1.0, 0.0], [1.0, 1.0, 0.0]).unwrap();
+        assert_eq!(coloured(&m, Some(red)), [[[0.0; 3], [1.0, 0.0, 0.0]], [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]], "split in two");
+        assert_eq!(coloured(&m, None).len(), 2, "the line drawn across, split in two too, has none");
+        let mesh = m.mesh().to_mesh();
+        let right = *mesh.lines.iter().find(|l| l.iter().any(|&v| mesh.positions[v as usize] == [2.0, 0.0, 0.0])).unwrap();
+        m.mirror(&[], &[right], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(coloured(&m, Some(red)), [[[-2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], [[0.0; 3], [1.0, 0.0, 0.0]]], "flipped");
+        assert!(m.undo());
+        assert!(m.undo());
+        assert_eq!(coloured(&m, Some(red)), [[[0.0; 3], [2.0, 0.0, 0.0]]], "as it was");
+        // a square drawn on the line's end, grouped: the line stays outside it with its colour
+        let f = m.add_rectangle([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.make_group(&[f], &[], false).unwrap();
+        assert_eq!(coloured(&m, Some(red)), [[[0.0; 3], [2.0, 0.0, 0.0]]]);
+    }
+
+    /// DAE-90: an erased line takes its colour, layer and Hide flag with it: the model keeps none of them for an edge that is
+    /// gone, and a line drawn there again has none. A line lying on a face's edge leaves the edge its own.
+    #[test]
+    fn an_erased_line_takes_its_colour_layer_and_hide_flag_with_it() {
+        let mut mesh = Mesh::new();
+        mesh.add_vertex([0.0; 3]);
+        mesh.add_vertex([2.0, 0.0, 0.0]);
+        mesh.lines.push([0, 1]);
+        mesh.set_edge_color(0, 1, Some([200, 30, 30]));
+        let mut m = Model::from_scene(Scene::from_mesh(mesh)).unwrap();
+        let l = m.add_layer("A").unwrap();
+        m.assign_layer(&[], &[[0, 1]], &[], l).unwrap();
+        m.hide(&[], &[[0, 1]], &[]).unwrap();
+        m.erase_line(0).unwrap();
+        let kept = m.document().root.mesh;
+        assert!(kept.edge_colors.is_empty() && kept.edge_layers.is_empty() && kept.hidden_edges.is_empty(), "{kept:?}");
+        m.add_line([0.0; 3], [2.0, 0.0, 0.0]).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let [a, b] = mesh.lines[0];
+        assert_eq!((mesh.edge_color(a, b), mesh.edge_layer(a, b), mesh.edge_hide_flag(a, b)), (None, 0, false));
+        // a line lying on a square's edge
+        let mut square = Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] {
+            square.add_vertex(p);
+        }
+        square.add_face(vec![0, 1, 2, 3]);
+        square.lines.push([1, 0]);
+        square.set_edge_color(0, 1, Some([0, 0, 255]));
+        let mut m = Model::from_scene(Scene::from_mesh(square)).unwrap();
+        m.erase_line(0).unwrap();
+        let mesh = m.mesh().to_mesh();
+        assert!(mesh.lines.is_empty());
+        assert_eq!(mesh.edge_color(0, 1), Some([0, 0, 255]), "the square's edge keeps its colour");
+    }
+
     #[test]
     fn a_face_edge_mirrors_with_its_face_and_not_alone() {
         // the square's edges picked with it go with it; picked without it, nothing moves and the square stays as it is
@@ -4621,6 +4743,21 @@ mod tests {
         assert!(m.mesh().is_closed());
         assert!(m.undo());
         assert_eq!(m.mesh().face_count(), faces);
+        // a painted block rounded at a corner: the strips and the corner's ball are painted too, and it is one step
+        let red = crate::Paint::from([200, 40, 40]);
+        m.paint(&(0..faces).collect::<Vec<_>>(), Some(red)).unwrap();
+        let corner = [at([0.0, 0.0, 1.0]), at([1.0, 0.0, 1.0]), at([1.0, 0.0, 0.0]), at([1.0, 1.0, 1.0])];
+        let three = [[corner[1], corner[0]], [corner[1], corner[2]], [corner[1], corner[3]]];
+        m.fillet(&three, 0.2, 4).unwrap();
+        let rounded = m.mesh().to_mesh();
+        assert_eq!(rounded.faces.len(), faces + 3 * 4 + 4 * 4);
+        assert!(crate::inspect::inspect(&rounded, 1e-9).is_solid());
+        assert!((0..rounded.faces.len()).all(|f| rounded.color_of(f) == Some(red)));
+        assert!(m.undo());
+        assert_eq!(m.mesh().face_count(), faces);
+        // two of them meet in a mitre
+        m.chamfer(&three[..2], 0.2).unwrap();
+        assert!((m.mesh().signed_volume() - (1.0 - (0.04 - 0.008 / 3.0))).abs() < 1e-12);
     }
 
     /// DAE-50: a loose line cut in two, by a line drawn across it or from its middle, is the same line in two pieces: both
@@ -4917,5 +5054,133 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), mesh.faces.len(), "each face of the union its own");
+    }
+
+    /// DAE-50 with DAE-90: a coloured loose line brought out of a group by Explode, then flipped in place by Mirror away from
+    /// the line it shares a corner with, is the same line all along: its colour goes with it, and so do its ends' identities
+    /// (it is found again, as the selection finds it). A mirror copy is a new line of the same colour, and the line it was
+    /// copied from is still itself.
+    #[test]
+    fn a_coloured_line_keeps_its_colour_and_identity_through_explode_and_mirror() {
+        let red = [200, 30, 30];
+        let mut inside = Mesh::new();
+        for p in [[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]] {
+            inside.add_vertex(p);
+        }
+        inside.lines = vec![[0, 1], [1, 2]];
+        inside.set_edge_color(0, 1, Some(red));
+        let mut s = Scene::default();
+        s.defs.push(Definition {
+            name: "Group#1".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            ctx: Context { mesh: inside, instances: Vec::new() },
+        });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
+        let mut m = Model::from_scene(s).unwrap();
+        let d = &m.definition(0).unwrap().ctx.mesh;
+        let id = [d.vertex_id(0).min(d.vertex_id(1)), d.vertex_id(0).max(d.vertex_id(1))];
+        // the line with those ends' identities: its ends along x, and its colour
+        let line = |m: &Model| {
+            let [a, b] = m.mesh().edge_indices(&[id])[0].expect("the same line");
+            let mesh = m.mesh().to_mesh();
+            let mut ends = [a, b].map(|v| mesh.positions[v as usize]);
+            ends.sort_by(|p, q| p[0].total_cmp(&q[0]));
+            (ends, mesh.edge_color(a, b))
+        };
+        m.explode(0).unwrap();
+        assert_eq!(line(&m), ([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]], Some(red)), "brought out");
+        assert_eq!(m.mesh().to_mesh().edge_colors.len(), 1, "the other line has no colour");
+        let picked = m.mesh().edge_indices(&[id])[0].unwrap();
+        m.mirror(&[], &[picked], &[], [0.0; 3], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(line(&m), ([[-3.0, 0.0, 0.0], [-2.0, 0.0, 0.0]], Some(red)), "flipped in place");
+        let mesh = m.mesh().to_mesh();
+        assert_eq!((mesh.lines.len(), mesh.edge_colors.len()), (2, 1), "the other line stays behind with no colour");
+        let picked = m.mesh().edge_indices(&[id])[0].unwrap();
+        m.mirror(&[], &[picked], &[], [0.0; 3], [1.0, 0.0, 0.0], true).unwrap();
+        assert_eq!(line(&m), ([[-3.0, 0.0, 0.0], [-2.0, 0.0, 0.0]], Some(red)), "the line copied is still itself");
+        let mesh = m.mesh().to_mesh();
+        let copy = *mesh.lines.iter().find(|l| l.iter().any(|&v| mesh.positions[v as usize] == [2.0, 0.0, 0.0])).expect("the copy");
+        assert_eq!(mesh.edge_color(copy[0], copy[1]), Some(red), "the copy has its colour");
+        assert_ne!(m.mesh().edge_id(copy), id, "and is a new line");
+    }
+
+    /// DAE-50 with DAE-90: a coloured line cut in two, by a line drawn across it or from its middle with another layer current,
+    /// is the same line in two pieces: both keep its colour and its layer (Layer0 too), and only the line drawn, which has no
+    /// colour, goes on the current layer.
+    #[test]
+    fn a_coloured_line_cut_in_two_keeps_its_colour_and_its_layer_on_both_halves() {
+        let red = [200, 30, 30];
+        for (on_a, from) in [(true, -1.0), (false, -1.0), (true, 0.0)] {
+            let mut mesh = Mesh::new();
+            mesh.add_vertex([0.0; 3]);
+            mesh.add_vertex([2.0, 0.0, 0.0]);
+            mesh.lines.push([0, 1]);
+            mesh.set_edge_color(0, 1, Some(red));
+            let mut m = Model::from_scene(Scene::from_mesh(mesh)).unwrap();
+            let a = m.add_layer("A").unwrap();
+            let c = m.add_layer("C").unwrap();
+            if on_a {
+                m.assign_layer(&[], &[[0, 1]], &[], a).unwrap();
+            }
+            let layer = if on_a { a as u16 } else { 0 };
+            m.set_current_layer(c);
+            m.add_line([1.0, from, 0.0], [1.0, 1.0, 0.0]).unwrap();
+            let mesh = m.mesh().to_mesh();
+            assert_eq!(mesh.lines.len(), if from < 0.0 { 4 } else { 3 }, "two halves of each line cut");
+            for &[x, y] in &mesh.lines {
+                let ends = [x, y].map(|v| mesh.positions[v as usize]);
+                let want = if ends.iter().all(|p| p[1] == 0.0) { (Some(red), layer) } else { (None, c as u16) };
+                assert_eq!((mesh.edge_color(x, y), mesh.edge_layer(x, y)), want, "{ends:?} (drawn from {from})");
+            }
+        }
+    }
+
+    /// DAE-50 with DAE-15: the strips a fillet makes and the ball closing the corner where three of them meet are new faces,
+    /// and the corners it adds new corners: the fillet gives none of them an identity that is there already (the model then
+    /// gives each one of its own). The faces rounded keep theirs, each facing as it did, and the box's corners theirs: the
+    /// four no rounded edge reaches where they were, the others moved along their edges or (the one rounded) onto the ball.
+    #[test]
+    fn a_fillet_s_new_faces_and_corners_get_identities_of_their_own() {
+        let mut m = Model::new();
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(f, 1.0).unwrap();
+        let mesh = m.mesh().to_mesh();
+        let at = |p: [f64; 3]| mesh.positions.iter().position(|&q| q == p).unwrap() as u32;
+        let c = at([1.0, 0.0, 1.0]);
+        let edges = [[c, at([0.0, 0.0, 1.0])], [c, at([1.0, 0.0, 0.0])], [c, at([1.0, 1.0, 1.0])]];
+        // what the fillet itself gives back, before the model numbers what is new
+        let out = crate::fillet::round_edges(&mesh, &edges, 0.2, crate::fillet::Round::Fillet { segments: 4 }).unwrap();
+        let once = |ids: Vec<u64>| {
+            let mut given: Vec<u64> = ids.into_iter().filter(|&id| id != 0).collect();
+            let n = given.len();
+            given.sort_unstable();
+            given.dedup();
+            given.len() == n
+        };
+        assert!((0..mesh.faces.len()).all(|f| out.face_id(f) == mesh.face_id(f)), "the faces rounded keep theirs");
+        assert!(once((0..out.faces.len()).map(|f| out.face_id(f)).collect()), "no new face takes one of theirs");
+        assert!((0..mesh.positions.len() as u32).all(|v| out.vertex_id(v) == mesh.vertex_id(v)), "the box's corners keep theirs");
+        assert!(once((0..out.positions.len() as u32).map(|v| out.vertex_id(v)).collect()), "no new corner takes one of theirs");
+        // in the model
+        let facing: Vec<(crate::FaceId, [f64; 3])> = (0..6).map(|f| (m.mesh().face_id(f), m.mesh().face_normal(f))).collect();
+        m.fillet(&edges, 0.2, 4).unwrap();
+        let h = m.mesh();
+        assert_eq!(h.face_count(), 6 + 3 * 4 + 4 * 4);
+        for (id, n) in facing {
+            let f = h.face_index(id).expect("each face rounded is still there");
+            assert!((0..3).all(|i| (h.face_normal(f)[i] - n[i]).abs() < 1e-9), "face {id} faces as it did");
+        }
+        let now = h.to_mesh();
+        for v in 0..mesh.positions.len() as u32 {
+            let id = mesh.vertex_id(v);
+            let w = (0..now.positions.len()).find(|&w| now.vertex_id(w as u32) == id).expect("each corner of the box is still there");
+            if !edges.iter().any(|e| e.contains(&v)) {
+                assert_eq!(now.positions[w], mesh.positions[v as usize], "corner {id} stays where it was");
+            }
+        }
     }
 }
