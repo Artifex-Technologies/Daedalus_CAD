@@ -2,7 +2,7 @@ use crate::weld::Welder;
 use crate::{IoError, MeshExporter, MeshImporter};
 use daedalus_core::scene::{Context, Definition, Dimension, Guide, Instance, Label, Layer, Scene, Xform, LAYER0, MAX_PLACED_COPIES};
 use daedalus_core::units::Units;
-use daedalus_core::Mesh;
+use daedalus_core::{Mesh, Paint};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -10,13 +10,15 @@ mod shapes;
 
 /// DXF, ASCII or binary. Reads `3DFACE`, polyface and polygon meshes, `SOLID` and `TRACE`, `HATCH` boundaries (as faces, with
 /// their islands as holes), `LINE`, `ARC`, `CIRCLE`, `ELLIPSE`, `SPLINE`, `LWPOLYLINE` and `POLYLINE` (2D and 3D, with bulges),
-/// and `BLOCK`s placed by `INSERT` (with scale and rotation, and as a grid of copies) as components; `TEXT`, `MTEXT` and
-/// `ATTRIB` as text, linear and aligned `DIMENSION`s as dimensions (other kinds drawn from their block), `POINT` as a guide
-/// point and `XLINE` and `RAY` as guide lines; the `$INSUNITS` header gives the units. Curves are drawn as straight segments,
-/// which `daedalus_core::curve` takes for one arc or circle again where they are one.
+/// and `BLOCK`s placed by `INSERT` (with scale and rotation, and as a grid of copies) as components (anonymous ones, `*`, as
+/// groups); `TEXT`, `MTEXT` and `ATTRIB` as text, linear and aligned `DIMENSION`s as dimensions (other kinds drawn from their
+/// block), `POINT` as a guide point and `XLINE` and `RAY` as guide lines; the `$INSUNITS` header gives the units, or when it
+/// names none `$MEASUREMENT` (inches or millimetres). Curves are drawn as straight segments, which `daedalus_core::curve` takes
+/// for one arc or circle again where they are one; points closer than [`weld_tolerance`] are one.
 /// Every entity goes on the layer it names (the scene's layers; `0`, or `Layer0` in any case, is Layer0), and an `INSERT` too;
-/// a layer the LAYER table freezes or switches off (negative colour) comes in switched off. Every other entity is named in
-/// [`Read::skipped`]. Faces are joined again across the edges `3DFACE`s and polyface meshes mark invisible ([`join_invisible`]).
+/// a layer the LAYER table freezes or switches off (negative colour) comes in switched off. Faces take the colour of what draws
+/// them (see [`Builder::colour`]). Every other entity is named in [`Read::skipped`]. Faces are joined again across the edges
+/// `3DFACE`s and polyface meshes mark invisible ([`join_invisible`]).
 /// Writes faces, loose arcs, circles and lines, groups and components as blocks, text and dimensions (see [`write_scene`]).
 pub struct Dxf;
 
@@ -27,7 +29,8 @@ pub struct Read {
     pub units: Option<Units>,
     /// What is in the file but was not read, with how many ("3 SPLINE"); empty when all was.
     pub skipped: Vec<String>,
-    /// What was noted on the way: lines on top of lines on another layer, read once.
+    /// What was noted on the way: lines on top of lines on another layer, read once; copies of a block shown in the first
+    /// one's colours; a drawing that names no units.
     pub notes: Vec<String>,
 }
 
@@ -144,16 +147,22 @@ struct Block {
 }
 
 struct File {
-    insunits: i32,
+    /// The header's `$INSUNITS` and `$MEASUREMENT`, when it has them.
+    insunits: Option<i32>,
+    measurement: Option<i32>,
     /// The layers the LAYER table switches off (frozen, or with a negative colour), by lower-case name.
     off: HashSet<String>,
+    /// The colour of each layer the LAYER table names, by lower-case name.
+    colours: HashMap<String, Colour>,
     model: Vec<Ent>,
     blocks: HashMap<String, Block>,
 }
 
-/// Sorts a file's pairs into the `$INSUNITS` header, the LAYER table's switched-off layers, the BLOCKS and the ENTITIES.
+/// Sorts a file's pairs into the units in the header, the LAYER table's switched-off layers and colours, the BLOCKS and the
+/// ENTITIES.
 fn sections(pairs: Pairs) -> File {
-    let mut file = File { insunits: 0, off: HashSet::new(), model: Vec::new(), blocks: HashMap::new() };
+    let mut file =
+        File { insunits: None, measurement: None, off: HashSet::new(), colours: HashMap::new(), model: Vec::new(), blocks: HashMap::new() };
     let mut section = String::new();
     let mut open: Option<String> = None; // the block being read
     let mut i = 0;
@@ -169,13 +178,19 @@ fn sections(pairs: Pairs) -> File {
             continue;
         }
         if section == "HEADER" {
-            if *code == 9 && val == "$INSUNITS" {
-                file.insunits = pairs.get(i).and_then(|p| p.1.parse().ok()).unwrap_or(0);
+            if *code == 9 {
+                let value = pairs.get(i).and_then(|p| p.1.parse().ok());
+                match val.as_str() {
+                    "$INSUNITS" => file.insunits = value,
+                    "$MEASUREMENT" => file.measurement = value,
+                    _ => {}
+                }
             }
             continue;
         }
         if section == "TABLES" {
-            // a layer table entry: frozen (bit 1 of the flags) or off (the colour is negative) is a layer off in the model
+            // a layer table entry: frozen (bit 1 of the flags) or off (the colour is negative) is a layer off in the model; its
+            // colour is its true colour, else its colour number's
             if *code == 0 && val == "LAYER" {
                 let end = pairs[i..].iter().position(|p| p.0 == 0).map_or(pairs.len(), |n| i + n);
                 let entry = Ent { name: val.clone(), data: pairs[i..end].to_vec() };
@@ -184,6 +199,8 @@ fn sections(pairs: Pairs) -> File {
                     if entry.flags() & 1 != 0 || entry.or(62, 0.0) < 0.0 {
                         file.off.insert(name.to_lowercase());
                     }
+                    let number = entry.f(62).filter(|c| c.is_finite()).map_or(7, |c| c.abs() as u32);
+                    file.colours.insert(name.to_lowercase(), true_colour(&entry).or_else(|| aci(number)));
                 }
             }
             continue;
@@ -213,7 +230,7 @@ fn sections(pairs: Pairs) -> File {
     file
 }
 
-/// Metres in one drawing unit, by `$INSUNITS` (0: unitless, taken as metres as Daedalus writes DXF).
+/// Metres in one drawing unit, by `$INSUNITS` (codes it does not know as metres).
 fn unit_metres(code: i32) -> f64 {
     match code {
         1 => 0.0254,
@@ -250,6 +267,85 @@ fn shown_units(code: i32) -> Option<Units> {
     }
 }
 
+/// A face's colour as read: none is the model's default material.
+type Colour = Option<[u8; 3]>;
+
+/// An entity's true colour (group code 420, 0xRRGGBB), when it has one.
+fn true_colour(e: &Ent) -> Option<[u8; 3]> {
+    let v = e.f(420).filter(|v| v.is_finite())? as i64 as u32;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+/// The colour of AutoCAD Colour Index number `n`: 1 to 9 the basic colours; 10 to 249 a wheel of 24 hues 15 degrees apart,
+/// each in five shades from full to dark, every other one half-way to white; 250 to 255 greys.
+fn aci_rgb(n: u32) -> Option<[u8; 3]> {
+    const BASIC: [[u8; 3]; 9] = [
+        [255, 0, 0],
+        [255, 255, 0],
+        [0, 255, 0],
+        [0, 255, 255],
+        [0, 0, 255],
+        [255, 0, 255],
+        [255, 255, 255],
+        [128, 128, 128],
+        [192, 192, 192],
+    ];
+    const SHADES: [u32; 5] = [255, 165, 127, 76, 38];
+    const GREYS: [u8; 6] = [51, 91, 132, 173, 214, 255];
+    match n {
+        1..=9 => Some(BASIC[n as usize - 1]),
+        10..=249 => {
+            let (hue, shade) = ((n - 10) / 10, (n - 10) % 10);
+            // round the wheel from red: one channel full, one rising or falling, a quarter of the way each step
+            let (up, down) = (255 * (hue % 4) / 4, 255 * (4 - hue % 4) / 4);
+            let full = match hue / 4 {
+                0 => [255, up, 0],
+                1 => [down, 255, 0],
+                2 => [0, 255, up],
+                3 => [0, down, 255],
+                4 => [up, 0, 255],
+                _ => [255, 0, down],
+            };
+            let level = SHADES[shade as usize / 2];
+            Some(full.map(|c| {
+                let c = if shade % 2 == 1 { (c + 255) / 2 } else { c };
+                ((c * level + 127) / 255) as u8
+            }))
+        }
+        250..=255 => Some([GREYS[n as usize - 250]; 3]),
+        _ => None,
+    }
+}
+
+/// Colour number `n` as a face colour: 7 (white or black, by the background) is none, as is a number with no colour.
+fn aci(n: u32) -> Colour {
+    if n == 7 {
+        None
+    } else {
+        aci_rgb(n)
+    }
+}
+
+/// The colour number nearest `rgb` (7 aside: it is white or black by the background); a grey, black and white too, takes the
+/// nearest grey (8, 9, 250 to 255), so it keeps no hue: black is 250, not the dark red nearer it.
+fn nearest_aci(rgb: [u8; 3]) -> u32 {
+    let far = |n: u32| aci_rgb(n).map_or(u32::MAX, |c| (0..3).map(|i| (i32::from(c[i]) - i32::from(rgb[i])).pow(2) as u32).sum());
+    let grey = |c: [u8; 3]| c[0] == c[1] && c[1] == c[2];
+    (1..=255).filter(|&n| n != 7 && (!grey(rgb) || aci_rgb(n).is_some_and(grey))).min_by_key(|&n| far(n)).unwrap_or(1)
+}
+
+/// The colours an entity in a block takes from the INSERT that places it.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Inherited {
+    /// BYBLOCK: the INSERT's own colour.
+    block: Colour,
+    /// BYLAYER on layer 0: the colour of the INSERT's layer.
+    layer0: Colour,
+}
+
+/// Which of the [`Inherited`] colours were taken: BYBLOCK's, layer 0's.
+type Took = [bool; 2];
+
 /// An entity's own coordinate system (OCS), from its extrusion direction, by the DXF "arbitrary axis" rule.
 struct Ocs([[f64; 3]; 3]);
 
@@ -285,19 +381,26 @@ impl Ocs {
     }
 }
 
-/// Segments in a full circle: 7.5 degrees each, and at least three to an arc, so a drawn arc is one arc again.
+/// Segments in a full circle: 7.5 degrees each, and at least four to an arc ([`arc_segments`]), so a drawn arc is one arc again.
 const CIRCLE_SEGMENTS: f64 = 48.0;
 
 /// How deep blocks may be placed inside blocks (INSERTs in a BLOCK): a file nested deeper is refused, as reading it would
 /// run out of stack.
 const MAX_BLOCK_DEPTH: usize = 64;
 
+/// How many segments an arc turning `sweep` (radians, either way) is drawn with: one every 7.5 degrees (a sweep over a whole
+/// number of them by no more than rounding leaves, a billionth of one, is that many), and at least four, so it has three
+/// corners between its ends, worked out from its numbers alone, from which the writer finds its circle again ([`circle_of`]).
+fn arc_segments(sweep: f64) -> usize {
+    // more than a whole turn (or not a number) would ask for any number of points: never more than a circle's
+    let turn = sweep.abs().min(std::f64::consts::TAU);
+    ((turn / (std::f64::consts::TAU / CIRCLE_SEGMENTS) - 1e-9).ceil() as usize).max(4)
+}
+
 /// Points along an arc from angle `a0` turning `sweep` (radians, either way, at most one whole turn) round `centre`, ends
 /// included.
 fn arc_points(centre: [f64; 3], r: f64, a0: f64, sweep: f64) -> Vec<[f64; 3]> {
-    // more than a whole turn (or not a number) would ask for any number of points: never more than a circle's
-    let turn = sweep.abs().min(std::f64::consts::TAU);
-    let n = ((turn / (std::f64::consts::TAU / CIRCLE_SEGMENTS)).ceil() as usize).max(3);
+    let n = arc_segments(sweep);
     (0..=n)
         .map(|k| {
             let a = a0 + sweep * k as f64 / n as f64;
@@ -380,11 +483,63 @@ fn finite(p: [f64; 3]) -> bool {
     p.iter().all(|c| c.is_finite())
 }
 
+/// How near two points of one block (or of the model) are taken for one: a billionth of the size of what its lines and faces
+/// span, and at least what rounding leaves at their distance from the origin (a hundred-billionth of it). So the end a reader
+/// works out from an arc's centre, radius and angle is the corner of the line drawn to it, and two arcs end to end share their
+/// end. Only the points they are drawn through count (an arc's and an ellipse's reach round their centre too, in their own
+/// system), not text, blocks placed, directions or a polyline's and hatch's elevation point (0, 0, z), which would stretch it
+/// to the origin.
+fn weld_tolerance(ents: &[Ent]) -> f64 {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for e in ents {
+        if e.or(67, 0.0) == 1.0 {
+            continue; // in paper space: not read
+        }
+        // the code of each point's x (y ten on, z twenty on), and how far round it the entity reaches
+        let (codes, r): (&[i32], f64) = match e.name.as_str() {
+            "LINE" | "SPLINE" | "HATCH" => (&[10, 11], 0.0),
+            "3DFACE" | "SOLID" | "TRACE" => (&[10, 11, 12, 13], 0.0),
+            "ARC" | "CIRCLE" => (&[10], e.or(40, 0.0).abs()),
+            "ELLIPSE" => (&[10], norm(e.point(11))),
+            "LWPOLYLINE" => (&[10], 0.0),
+            // a polyface mesh's face records hold no point
+            "VERTEX" if e.flags() & 128 == 0 || e.flags() & 64 != 0 => (&[10], 0.0),
+            _ => continue,
+        };
+        // a hatch's boundary starts at its count of loops (91), after its elevation point (its ellipse edges' axes, at 11,
+        // count as points); a spline's tangents (12, 13) are not points
+        let from = if e.name == "HATCH" { e.data.iter().position(|d| d.0 == 91).unwrap_or(e.data.len()) } else { 0 };
+        for (code, v) in &e.data[from..] {
+            let Some(axis) = codes.iter().find_map(|&c| [c, c + 10, c + 20].iter().position(|k| k == code)) else { continue };
+            let Ok(x) = v.trim().parse::<f64>() else { continue };
+            if (x - r).is_finite() && (x + r).is_finite() {
+                lo[axis] = lo[axis].min(x - r);
+                hi[axis] = hi[axis].max(x + r);
+            }
+        }
+    }
+    let (mut size, mut reach) = (0.0, 0.0f64);
+    for a in 0..3 {
+        if lo[a] <= hi[a] {
+            size += (hi[a] - lo[a]).powi(2);
+            reach = reach.max(lo[a].abs()).max(hi[a].abs());
+        }
+    }
+    (size.sqrt() * 1e-9).max(reach * 1e-11)
+}
+
 /// Reads blocks and entities into a scene.
 struct Builder<'a> {
     blocks: &'a HashMap<String, Block>,
-    /// A block's definition once built; `None` while it is being built (an INSERT of it inside itself).
-    built: HashMap<String, Option<usize>>,
+    /// The LAYER table's colours, by lower-case name.
+    colours: &'a HashMap<String, Colour>,
+    /// A block's definition once built, with the colours it was built with from its INSERT and which of them it took; `None`
+    /// while it is being built (an INSERT of it inside itself).
+    built: HashMap<String, Option<(usize, Inherited, Took)>>,
+    /// Which colours of its INSERT the block being built has taken so far.
+    took: Took,
+    /// INSERTs of a block that took colours from its first INSERT, with other colours: shown in the first one's.
+    recoloured: usize,
     defs: Vec<Definition>,
     skipped: BTreeMap<String, usize>,
     /// The layers met besides "0", in the order met: layer `i + 1` of the scene.
@@ -466,7 +621,7 @@ impl<'a> Builder<'a> {
 
     /// A DIMENSION: linear ones measured along the line between their points (aligned, or rotated to that line) become
     /// dimensions; any other kind, and one with its own text, is drawn from the block the file draws it with.
-    fn dimension(&mut self, marks: &mut Marks, e: &Ent) -> Result<Option<Instance>, IoError> {
+    fn dimension(&mut self, marks: &mut Marks, e: &Ent, inherited: Inherited) -> Result<Option<Instance>, IoError> {
         const KINDS: [&str; 7] = ["rotated", "aligned", "angular", "diameter", "radius", "angular", "ordinate"];
         let kind = (e.flags() & 7) as usize;
         let (a, b, line) = (e.point(13), e.point(14), e.point(10));
@@ -495,8 +650,50 @@ impl<'a> Builder<'a> {
             self.skip(format!("DIMENSION ({}) without its block", KINDS.get(kind).unwrap_or(&"of no known kind")));
             return Ok(None);
         }
-        let Some(def) = self.definition(&name)? else { return Ok(None) };
+        let Some(def) = self.placed(e, &name, inherited)? else { return Ok(None) };
         Ok(Some(Instance { def, xf: Xform::IDENTITY, hidden: false, layer: 0 }))
+    }
+
+    /// The colour of the layer entity `e` is on, and which inherited colour that took: layer 0's inside a block is the layer
+    /// of the INSERT that places it.
+    fn layer_colour(&self, e: &Ent, inherited: Inherited) -> (Colour, Took) {
+        match e.s(8).map(str::trim).filter(|n| !n.is_empty() && *n != "0") {
+            None => (inherited.layer0, [false, true]),
+            Some(name) => (self.colours.get(&name.to_lowercase()).copied().flatten(), [false; 2]),
+        }
+    }
+
+    /// The colour entity `e` is drawn in, and which inherited colour that took: its true colour (420), else its colour number
+    /// (62): BYLAYER (256, or none given) its layer's, BYBLOCK (0) the INSERT's that places its block.
+    fn colour(&self, e: &Ent, inherited: Inherited) -> (Colour, Took) {
+        if let Some(rgb) = true_colour(e) {
+            return (Some(rgb), [false; 2]);
+        }
+        match e.f(62).filter(|c| c.is_finite()).map_or(256, |c| c as i64) {
+            0 => (inherited.block, [true, false]),
+            256 => self.layer_colour(e, inherited),
+            n => (aci(u32::try_from(n.unsigned_abs()).unwrap_or(0)), [false; 2]),
+        }
+    }
+
+    fn take(&mut self, took: Took) {
+        self.took = [self.took[0] || took[0], self.took[1] || took[1]];
+    }
+
+    /// The definition of block `name` placed by `e` (an INSERT or DIMENSION) in a context that inherits `inherited`: the block
+    /// takes `e`'s colour for BYBLOCK and `e`'s layer's for BYLAYER on layer 0. Where the block took one, the context took
+    /// what `e`'s did.
+    fn placed(&mut self, e: &Ent, name: &str, inherited: Inherited) -> Result<Option<usize>, IoError> {
+        let (block, through_block) = self.colour(e, inherited);
+        let (layer0, through_layer) = self.layer_colour(e, inherited);
+        let Some((def, took)) = self.definition(name, Inherited { block, layer0 })? else { return Ok(None) };
+        if took[0] {
+            self.take(through_block);
+        }
+        if took[1] {
+            self.take(through_layer);
+        }
+        Ok(Some(def))
     }
 
     /// The scene's layer for the layer an entity names (group code 8): "0" (or none), or "Layer0" in any case, is the model's
@@ -515,9 +712,11 @@ impl<'a> Builder<'a> {
         self.layers.len() as u16
     }
 
-    fn context(&mut self, ents: &[Ent]) -> Result<(Context, Marks), IoError> {
+    /// The geometry, blocks placed, text, dimensions and guides of `ents` (a block's, or the model's), in a context that
+    /// takes `inherited` from the INSERT that places it.
+    fn context(&mut self, ents: &[Ent], inherited: Inherited) -> Result<(Context, Marks), IoError> {
         let mut mesh = Mesh::new();
-        let mut w = Welder::default();
+        let mut w = Welder::within(weld_tolerance(ents));
         let mut instances = Vec::new();
         let mut marks = Marks::default();
         // each loose line read so far, by its ends, with its layer
@@ -575,7 +774,7 @@ impl<'a> Builder<'a> {
                         pts.pop(); // the last point is the first
                     }
                     let ocs = Ocs::of(e.normal());
-                    let ids: Vec<u32> = pts.iter().map(|&p| w.vertex(&mut mesh, ocs.world(p))).collect();
+                    let ids: Vec<u32> = pts.iter().map(|&p| w.computed(&mut mesh, ocs.world(p))).collect();
                     chain(&mut mesh, &ids, e.name == "CIRCLE");
                 }
                 "LWPOLYLINE" => {
@@ -626,27 +825,27 @@ impl<'a> Builder<'a> {
                     }
                 }
                 "INSERT" => {
-                    for inst in self.insert(e)? {
+                    for inst in self.insert(e, inherited)? {
                         self.place_marks(&mut marks, inst.def, &inst.xf);
                         instances.push(Instance { layer, ..inst });
                     }
                 }
                 "DIMENSION" => {
-                    if let Some(inst) = self.dimension(&mut marks, e)? {
+                    if let Some(inst) = self.dimension(&mut marks, e, inherited)? {
                         self.place_marks(&mut marks, inst.def, &inst.xf);
                         instances.push(Instance { layer, ..inst });
                     }
                 }
                 "ELLIPSE" => match shapes::ellipse(e) {
                     Some((pts, whole)) => {
-                        let ids: Vec<u32> = pts.iter().map(|&p| w.vertex(&mut mesh, p)).collect();
+                        let ids: Vec<u32> = pts.iter().map(|&p| w.computed(&mut mesh, p)).collect();
                         chain(&mut mesh, &ids, whole);
                     }
                     None => self.skip("ELLIPSE with no size or an angle that is not a finite number".into()),
                 },
                 "SPLINE" => match shapes::spline(e) {
                     Some((pts, closed)) => {
-                        let ids: Vec<u32> = pts.iter().map(|&p| w.vertex(&mut mesh, p)).collect();
+                        let ids: Vec<u32> = pts.iter().map(|&p| w.computed(&mut mesh, p)).collect();
                         chain(&mut mesh, &ids, closed && ids.first() != ids.last());
                     }
                     None => self.skip("SPLINE whose knots, control points or fit points make no curve".into()),
@@ -683,20 +882,34 @@ impl<'a> Builder<'a> {
             }
             self.overlaps += drop_repeated_lines(&mut mesh, lines_before, layer, &mut seen);
             put_on_layer(&mut mesh, faces_before, lines_before, layer);
+            if mesh.faces.len() > faces_before {
+                let (colour, took) = self.colour(e, inherited);
+                self.take(took);
+                for f in faces_before..mesh.faces.len() {
+                    mesh.set_color(f, colour.map(Paint::from));
+                }
+            }
         }
         Ok((Context { mesh, instances }, marks))
     }
 
-    /// The definition of block `name`, built the first time it is needed; `None` (and named in the skipped list) when the
-    /// block is missing or places itself. Blocks nested deeper than [`MAX_BLOCK_DEPTH`] refuse the file.
-    fn definition(&mut self, name: &str) -> Result<Option<usize>, IoError> {
+    /// The definition of block `name` and which of the colours `inherited` it took, built the first time it is needed with
+    /// the colours of that first INSERT (a component's copies share their colours: a later INSERT with others is counted in
+    /// `recoloured`); `None` (and named in the skipped list) when the block is missing or places itself. Blocks nested deeper
+    /// than [`MAX_BLOCK_DEPTH`] refuse the file.
+    fn definition(&mut self, name: &str, inherited: Inherited) -> Result<Option<(usize, Took)>, IoError> {
         let blocks: &'a HashMap<String, Block> = self.blocks;
         let Some(block) = blocks.get(name) else {
             self.skip(format!("INSERT of the missing block {name}"));
             return Ok(None);
         };
         match self.built.get(name) {
-            Some(Some(d)) => Ok(Some(*d)),
+            Some(&Some((d, first, took))) => {
+                if (took[0] && first.block != inherited.block) || (took[1] && first.layer0 != inherited.layer0) {
+                    self.recoloured += 1;
+                }
+                Ok(Some((d, took)))
+            }
             Some(None) => {
                 self.skip(format!("INSERT of block {name} inside itself"));
                 Ok(None)
@@ -707,7 +920,9 @@ impl<'a> Builder<'a> {
                 }
                 self.built.insert(name.to_string(), None);
                 self.depth += 1;
-                let built = self.context(&block.ents);
+                let outer = std::mem::take(&mut self.took);
+                let built = self.context(&block.ents, inherited);
+                let took = std::mem::replace(&mut self.took, outer);
                 self.depth -= 1;
                 let (ctx, marks) = built?;
                 self.defs.push(Definition {
@@ -723,8 +938,8 @@ impl<'a> Builder<'a> {
                 });
                 self.def_marks.push(marks);
                 let d = self.defs.len() - 1;
-                self.built.insert(name.to_string(), Some(d));
-                Ok(Some(d))
+                self.built.insert(name.to_string(), Some((d, inherited, took)));
+                Ok(Some((d, took)))
             }
         }
     }
@@ -732,7 +947,7 @@ impl<'a> Builder<'a> {
     /// An INSERT: its block's definition placed with the insertion point, scale and rotation; with columns and rows (what
     /// AutoCAD calls MINSERT), one copy in each place of the grid, the grid turned with the block. A block that places itself,
     /// or one that is missing, is named in the skipped list; a grid of more copies than a model may hold refuses the file.
-    fn insert(&mut self, e: &Ent) -> Result<Vec<Instance>, IoError> {
+    fn insert(&mut self, e: &Ent, inherited: Inherited) -> Result<Vec<Instance>, IoError> {
         let count = |code: i32| {
             let n = e.or(code, 1.0);
             if n.is_finite() && n >= 1.0 {
@@ -753,7 +968,7 @@ impl<'a> Builder<'a> {
             return Err(IoError::Parse(format!("the DXF places more than the {MAX_PLACED_COPIES} copies of blocks a model may hold")));
         }
         let name = e.s(2).unwrap_or_default().to_string();
-        let Some(def) = self.definition(&name)? else { return Ok(Vec::new()) };
+        let Some(def) = self.placed(e, &name, inherited)? else { return Ok(Vec::new()) };
         let base = self.blocks[&name].base;
         let (sx, sy, sz) = (e.or(41, 1.0), e.or(42, 1.0), e.or(43, 1.0));
         let (sin, cos) = e.or(50, 0.0).to_radians().sin_cos();
@@ -943,13 +1158,20 @@ fn chain(mesh: &mut Mesh, ids: &[u32], closed: bool) {
     }
 }
 
-/// A polyline's segments as loose lines: straight, or arcs where a vertex has a bulge. Points are in the entity's own system.
+/// A polyline's segments as loose lines: straight, or arcs where a vertex has a bulge (the corners between its ends worked
+/// out). Points are in the entity's own system.
 fn trace(mesh: &mut Mesh, w: &mut Welder, pts: &[([f64; 3], f64)], closed: bool, ocs: &Ocs) {
     let segments = if closed { pts.len() } else { pts.len().saturating_sub(1) };
     for k in 0..segments {
         let (p, bulge) = pts[k];
         let q = pts[(k + 1) % pts.len()].0;
-        let ids: Vec<u32> = bulge_points(p, q, bulge).into_iter().map(|c| w.vertex(mesh, ocs.world(c))).collect();
+        let along = bulge_points(p, q, bulge);
+        let last = along.len() - 1;
+        let ids: Vec<u32> = along
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| if i == 0 || i == last { w.vertex(mesh, ocs.world(c)) } else { w.computed(mesh, ocs.world(c)) })
+            .collect();
         chain(mesh, &ids, false);
     }
 }
@@ -1061,7 +1283,10 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     let file = sections(pairs);
     let mut b = Builder {
         blocks: &file.blocks,
+        colours: &file.colours,
         built: HashMap::new(),
+        took: [false; 2],
+        recoloured: 0,
         defs: Vec::new(),
         skipped: BTreeMap::new(),
         layers: Vec::new(),
@@ -1071,7 +1296,9 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
         overlaps: 0,
         copies: 0,
     };
-    let (root, marks) = b.context(&file.model)?;
+    // outside a block, BYBLOCK is white or black (no colour), and layer 0 has its own colour
+    let model = Inherited { block: None, layer0: file.colours.get("0").copied().flatten() };
+    let (root, marks) = b.context(&file.model, model)?;
     let mut scene = Scene { root, defs: b.defs, ..Scene::default() };
     for c in std::iter::once(&mut scene.root).chain(scene.defs.iter_mut().map(|d| &mut d.ctx)) {
         join_invisible(&mut c.mesh);
@@ -1086,7 +1313,14 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
         return Err(IoError::Parse(format!("DXF contains no geometry Daedalus reads{said}")));
     }
     scene.check_placed().map_err(IoError::Parse)?;
-    let k = unit_metres(file.insunits);
+    // a drawing that names no units ($INSUNITS 0) follows $MEASUREMENT: 0 imperial, in inches; 1 metric, in millimetres
+    let insunits = match (file.insunits.filter(|&u| u != 0), file.measurement) {
+        (Some(u), _) => Some(u),
+        (None, Some(0)) => Some(1),
+        (None, Some(1)) => Some(4),
+        _ => None,
+    };
+    let k = insunits.map_or(1.0, unit_metres);
     if k != 1.0 {
         scale_context(&mut scene.root, k);
         for d in &mut scene.defs {
@@ -1107,7 +1341,20 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
             if b.overlaps == 1 { "was" } else { "were" }
         ));
     }
-    Ok(Read { scene, units: shown_units(file.insunits), skipped, notes })
+    if b.recoloured > 0 {
+        notes.push(if b.recoloured == 1 {
+            "1 copy of a block coloured by what places it shows the first copy's colours (a component's copies share them)".into()
+        } else {
+            format!(
+                "{} copies of blocks coloured by what places them show the first copy's colours (a component's copies share them)",
+                b.recoloured
+            )
+        });
+    }
+    if insunits.is_none() {
+        notes.push("the drawing names no units ($INSUNITS or $MEASUREMENT), so its lengths are read as metres".into());
+    }
+    Ok(Read { scene, units: insunits.and_then(shown_units), skipped, notes })
 }
 
 impl MeshImporter for Dxf {
@@ -1159,11 +1406,12 @@ pub fn write(mesh: &Mesh, names: &[String]) -> String {
 ///
 /// - Each face as one `3DFACE` when it is a triangle or a convex quad without holes, else as triangles whose edges inside the
 ///   face are invisible (flag 70), as are soft edges and hidden face edges: other programs draw only the face's outline, and
-///   [`read`] joins the triangles into the face again.
+///   [`read`] joins the triangles into the face again. A painted face's `3DFACE`s carry its colour: the nearest colour number
+///   (62) and the colour itself (420).
 /// - Loose arcs and circles (`daedalus_core::curve`, made of loose lines nothing else meets) as `ARC` and `CIRCLE`, each in the
-///   system of its normal (OCS); the other loose lines as `LINE`s.
-/// - Groups and components as `BLOCK`s placed by `INSERT`s (a group's block opens as a component); one placed with a shear or a
-///   scale a block cannot hold (uneven along axes that are not the block's own) is written as its geometry, in what holds it.
+///   system of its normal (OCS), with their own centre, radius and angles; the other loose lines as `LINE`s.
+/// - Components as named `BLOCK`s, groups as anonymous ones (`*U`), placed by `INSERT`s; one placed with a shear or a scale a
+///   block cannot hold (uneven along axes that are not the block's own) is written as its geometry, in what holds it.
 ///   Dynamic Components are written as drawn now. Whatever is on Layer0 inside one written out that way takes its layer.
 /// - Each entity on its layer, with a layer table; a layer switched off is written off (negative colour), with what is on it.
 /// - What Hide hides (faces, lines, groups and components) is not written, and named in [`Written::left_out`].
@@ -1318,6 +1566,61 @@ fn convex_quad(mesh: &Mesh, q: &[u32]) -> bool {
     (0..4).all(|i| dot(cross(sub(p(i + 1), p(i)), sub(p(i + 2), p(i + 1))), n) > 0.0)
 }
 
+/// The number with the fewest significant digits within `within` of `x` (0 when `x` is that near it, `x` itself when none
+/// shorter is), which takes out the noise rounding leaves: 999.9999999999998 is 1000.
+fn tidy(x: f64, within: f64) -> f64 {
+    if !(x.is_finite() && within.is_finite() && within >= 0.0) {
+        return x;
+    }
+    if x.abs() <= within {
+        return 0.0;
+    }
+    let first = x.abs().log10().floor() as i32; // the place of the first digit
+    for digits in 1..=17 {
+        // decimal places kept; ten to a power up to 22 is exact
+        let places = digits - 1 - first;
+        if !(-22..=22).contains(&places) {
+            continue;
+        }
+        let ten = (0..places.abs()).fold(1.0, |k: f64, _| k * 10.0);
+        let r = if places >= 0 { (x * ten).round() / ten } else { (x / ten).round() * ten };
+        if (r - x).abs() <= within {
+            return r + 0.0;
+        }
+    }
+    x
+}
+
+/// The centre of the circle through three points (None when they lie in a line).
+fn circumcentre(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<[f64; 3]> {
+    let (ab, ac) = (sub(b, a), sub(c, a));
+    let n = cross(ab, ac);
+    let nn = dot(n, n);
+    if !(nn > 0.0 && nn.is_finite()) {
+        return None;
+    }
+    let to = add(scale(cross(n, ab), dot(ac, ac)), scale(cross(ac, n), dot(ab, ab)));
+    Some(add(a, scale(to, 0.5 / nn)))
+}
+
+/// The centre, normal and radius of curve `c`, from three corners spread along it (a third of a circle apart, or an arc's
+/// middle and the corners next to its ends), which rounding moves far less than three side by side. An arc's ends are left
+/// out when it has corners enough: they may be points given for lines that meet it, which a reader keeps where they were
+/// given, not on the circle written. The normal is the one the curve runs counter-clockwise about; the radius the mean
+/// distance of the corners between from the centre.
+fn circle_of(m: &Mesh, c: &daedalus_core::curve::Curve) -> ([f64; 3], [f64; 3], f64) {
+    let n = c.verts.len();
+    let at = |i: usize| m.positions[c.verts[i] as usize];
+    let (lo, hi) = if c.closed || n < 5 { (0, n - 1) } else { (1, n - 2) };
+    let spread = if c.closed { [0, n / 3, 2 * n / 3] } else { [lo, (lo + hi) / 2, hi] };
+    let (a, b, d) = (at(spread[0]), at(spread[1]), at(spread[2]));
+    let Some(centre) = circumcentre(a, b, d) else { return (c.center, c.normal, c.radius) };
+    let turn = cross(sub(b, a), sub(d, b));
+    let normal = scale(turn, 1.0 / norm(turn));
+    let radius = (lo..=hi).map(|i| norm(sub(at(i), centre))).sum::<f64>() / (hi - lo + 1) as f64;
+    (centre, normal, radius)
+}
+
 /// Puts what is on Layer0 (faces and loose lines) on `layer`: the geometry of a group or component written out in what holds
 /// it goes with the instance's layer, as it is hidden with it.
 fn relayer(m: &mut Mesh, layer: u16) {
@@ -1358,6 +1661,7 @@ struct Writer<'a> {
     hidden_instances: usize,
     hidden_geometry: usize,
     written_out: usize,
+    /// Groups written: the number of the last anonymous block (`*U`).
     groups: usize,
     resegmented: usize,
     dims: usize,
@@ -1465,7 +1769,8 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The block of definition `def`, written the first time it is placed (None for one that places itself).
+    /// The block of definition `def`, written the first time it is placed (None for one that places itself): a component's
+    /// named after it, a group's anonymous (`*U`, flag 1), which readers take for one drawing rather than a part to reuse.
     fn block(&mut self, def: usize, depth: usize) -> Option<String> {
         match self.block_of.get(&def) {
             Some(Some(n)) => return Some(n.clone()),
@@ -1475,22 +1780,25 @@ impl<'a> Writer<'a> {
         let scene = self.scene;
         let d = &scene.defs[def];
         self.block_of.insert(def, None);
-        let fallback = if d.component { "Component" } else { "Group" };
-        let base = layer_name(d.name.trim_start_matches('*'));
-        let base = if base == "_" { fallback.to_string() } else { base };
-        let mut name = base.clone();
-        let mut n = 1;
-        while !self.taken.insert(name.to_lowercase()) {
-            n += 1;
-            name = format!("{base}_{n}");
-        }
-        if !d.component {
+        let name = if d.component {
+            let base = layer_name(d.name.trim_start_matches('*'));
+            let base = if base == "_" { "Component".to_string() } else { base };
+            let mut name = base.clone();
+            let mut n = 1;
+            while !self.taken.insert(name.to_lowercase()) {
+                n += 1;
+                name = format!("{base}_{n}");
+            }
+            name
+        } else {
             self.groups += 1;
-        }
+            format!("*U{}", self.groups)
+        };
+        let flags = u8::from(!d.component);
         let mut part = Part::default();
         self.gather(&d.ctx, &Xform::IDENTITY, 0, depth, &mut part);
         let body = self.render(part);
-        let _ = write!(self.blocks, "0\nBLOCK\n8\n0\n2\n{name}\n70\n0\n10\n0\n20\n0\n30\n0\n3\n{name}\n{body}0\nENDBLK\n8\n0\n");
+        let _ = write!(self.blocks, "0\nBLOCK\n8\n0\n2\n{name}\n70\n{flags}\n10\n0\n20\n0\n30\n0\n3\n{name}\n{body}0\nENDBLK\n8\n0\n");
         self.block_of.insert(def, Some(name.clone()));
         Some(name)
     }
@@ -1504,7 +1812,7 @@ impl<'a> Writer<'a> {
             }
         }
         let mut arcs = String::new();
-        let curved = self.arcs(&mut m, &mut arcs);
+        let curved = self.arcs(&m, &mut arcs);
         let mut s = String::new();
         self.faces(&m, &mut s);
         s.push_str(&arcs);
@@ -1530,13 +1838,18 @@ impl<'a> Writer<'a> {
         s
     }
 
-    /// Each face as one `3DFACE`, or as triangles: an edge that is not one of the face's own drawn edges (a diagonal inside it,
-    /// a soft edge, a hidden edge) is invisible.
+    /// Each face as one `3DFACE`, or as triangles, in its colour: an edge that is not one of the face's own drawn edges (a
+    /// diagonal inside it, a soft edge, a hidden edge) is invisible.
     fn faces(&mut self, m: &Mesh, s: &mut String) {
         let key = |a: u32, b: u32| (a.min(b), a.max(b));
         let soft: HashSet<(u32, u32)> = m.seams.iter().chain(&m.hidden_edges).map(|&[a, b]| key(a, b)).collect();
         for f in 0..m.faces.len() {
             let layer = self.layer(m.layer_of(f));
+            // its colour: the nearest colour number for readers that know no other, and the colour itself
+            let colour = m.color_of(f).map_or(String::new(), |p| {
+                let [r, g, b] = p.rgb.map(u32::from);
+                format!("62\n{}\n420\n{}\n", nearest_aci(p.rgb), r << 16 | g << 8 | b)
+            });
             let border: HashSet<(u32, u32)> = m.loops(f).flat_map(|r| (0..r.len()).map(move |i| key(r[i], r[(i + 1) % r.len()]))).collect();
             let ring = &m.faces[f];
             let whole = m.holes_of(f).is_empty() && (ring.len() == 3 || (ring.len() == 4 && convex_quad(m, ring)));
@@ -1554,7 +1867,7 @@ impl<'a> Writer<'a> {
                 if c[2] == c[3] && flags & 8 != 0 {
                     flags |= 4; // the third corner to the (same) fourth
                 }
-                let _ = write!(s, "0\n3DFACE\n8\n{layer}\n");
+                let _ = write!(s, "0\n3DFACE\n8\n{layer}\n{colour}");
                 for (k, &v) in c.iter().enumerate() {
                     point(s, 10 + k as i32, m.positions[v as usize]);
                 }
@@ -1566,34 +1879,36 @@ impl<'a> Writer<'a> {
     }
 
     /// Writes each loose arc and circle (`curve::curve_through` among the loose lines, every corner but an arc's ends met by
-    /// nothing else, all on one layer) as one `ARC` or `CIRCLE` in the system of its normal, and returns its lines. An arc's
-    /// ends are moved (by rounding only) to where a reader puts them, as this file's `ARC` is read, so what meets them still
-    /// meets them after reading.
-    fn arcs(&mut self, m: &mut Mesh, s: &mut String) -> HashSet<(u32, u32)> {
+    /// nothing else, all on one layer) as one `ARC` or `CIRCLE` in the system of its normal, the one pointing up (else north,
+    /// else east), so a flat one needs none; returns its lines. Its centre, normal and radius are found from corners spread
+    /// along it ([`circle_of`]), and each number is written with the fewest digits within what rounding leaves ([`tidy`]):
+    /// 1000, not 999.9999999999998. The start angle and the sweep are measured from the centre as written, so the ends a
+    /// reader works out from them fall on the corners at them (which it welds, [`weld_tolerance`]) and the sweep keeps its
+    /// segments. Opened and saved again, an arc gives the same numbers (but for the last digits of an end it shares with
+    /// another arc, which can move once).
+    fn arcs(&mut self, m: &Mesh, s: &mut String) -> HashSet<(u32, u32)> {
         let mut done: HashSet<(u32, u32)> = HashSet::new();
         if m.lines.len() < 3 {
             return done;
         }
         let bits = |p: [f64; 3]| p.map(f64::to_bits);
-        let pos = |m: &Mesh, v: u32| m.positions[v as usize];
-        let on_face: HashSet<[u64; 3]> = m.faces.iter().chain(m.holes.iter().flatten()).flatten().map(|&v| bits(pos(m, v))).collect();
+        let pos = |v: u32| m.positions[v as usize];
+        let on_face: HashSet<[u64; 3]> = m.faces.iter().chain(m.holes.iter().flatten()).flatten().map(|&v| bits(pos(v))).collect();
         let mut ends: HashMap<[u64; 3], usize> = HashMap::new();
         let mut at: HashMap<u32, Vec<u32>> = HashMap::new();
         for &[a, b] in &m.lines {
-            *ends.entry(bits(pos(m, a))).or_default() += 1;
-            *ends.entry(bits(pos(m, b))).or_default() += 1;
+            *ends.entry(bits(pos(a))).or_default() += 1;
+            *ends.entry(bits(pos(b))).or_default() += 1;
             at.entry(a).or_default().push(b);
             at.entry(b).or_default().push(a);
         }
         let loose = Mesh { positions: m.positions.clone(), lines: m.lines.clone(), ..Mesh::default() };
-        let mut moved: HashMap<[u64; 3], [f64; 3]> = HashMap::new();
-        for i in 0..m.lines.len() {
-            let [a, b] = m.lines[i];
+        for &[a, b] in &m.lines {
             if done.contains(&(a.min(b), a.max(b))) {
                 continue;
             }
             // a quick look first: a line of the same length on from one of its ends
-            let len = |v: u32, w: u32| norm(sub(pos(m, v), pos(m, w)));
+            let len = |v: u32, w: u32| norm(sub(pos(v), pos(w)));
             let l = len(a, b);
             let same = |v: u32, other: u32| at[&v].iter().any(|&w| w != other && (len(v, w) - l).abs() <= l * 1e-6);
             if !(same(a, b) || same(b, a)) {
@@ -1606,52 +1921,59 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let inner = if c.closed { &c.verts[..] } else { &c.verts[1..c.verts.len() - 1] };
-            if inner.iter().any(|&v| ends.get(&bits(pos(m, v))) != Some(&2) || on_face.contains(&bits(pos(m, v)))) {
+            if inner.iter().any(|&v| ends.get(&bits(pos(v))) != Some(&2) || on_face.contains(&bits(pos(v)))) {
                 continue;
             }
-            let (first, last) = (pos(m, c.verts[0]), pos(m, c.verts[c.verts.len() - 1]));
-            if !c.closed && (moved.contains_key(&bits(first)) || moved.contains_key(&bits(last))) {
-                continue; // an end another arc has moved: it could not meet both
-            }
-            // -0.0 made 0.0: written as "-0", it would not weld with what a reader computes from a 0
-            let normal = c.normal.map(|v| v + 0.0);
+            let (centre, n, radius) = circle_of(m, &c);
+            // what rounding leaves in numbers of the arc's size; the tilt that moves its ends that far, and the turn that moves
+            // them four times as far, enough to take in the rounding of its centre
+            let near = norm(centre).max(radius) * 1e-13;
+            let (tilt, turn) = ((near / radius).min(1e-6), (4.0 * near / radius).min(1e-6).to_degrees());
+            // the normal pointing up, else north, else east; the arc runs counter-clockwise about it, from its last corner when
+            // the normal is turned over
+            let up = n[2] > 0.0 || (n[2] == 0.0 && (n[1] > 0.0 || (n[1] == 0.0 && n[0] > 0.0)));
+            let normal = (if up { n } else { scale(n, -1.0) }).map(|v| tidy(v, tilt));
+            let (first, last) = (pos(c.verts[0]), pos(c.verts[c.verts.len() - 1]));
+            let (from, to) = if up { (first, last) } else { (last, first) };
             let ocs = Ocs::of(normal);
-            let centre = ocs.local(c.center);
+            let (centre, radius) = (ocs.local(centre).map(|x| tidy(x, near)), tidy(radius, near));
             let name = self.layer(layer);
             let segments = if c.closed {
                 let _ = write!(s, "0\nCIRCLE\n8\n{name}\n");
                 point(s, 10, centre);
-                let _ = writeln!(s, "40\n{}", c.radius);
+                let _ = writeln!(s, "40\n{radius}");
                 CIRCLE_SEGMENTS as usize
             } else {
+                // degrees from 0 up to 360, without the noise adding leaves
+                let wrap = |a: f64| {
+                    let a = tidy(a.rem_euclid(360.0), 1e-12);
+                    if a >= 360.0 {
+                        0.0
+                    } else {
+                        a
+                    }
+                };
                 let angle = |p: [f64; 3]| {
                     let q = ocs.local(p);
-                    (q[1] - centre[1]).atan2(q[0] - centre[0]).to_degrees().rem_euclid(360.0)
+                    wrap((q[1] - centre[1]).atan2(q[0] - centre[0]).to_degrees())
                 };
-                let (start, end) = (angle(first), angle(last));
-                // the arc as the reader draws it (`Builder::context`), from the very numbers written
-                let (a0, mut a1) = (start.to_radians(), end.to_radians());
-                while a1 <= a0 {
-                    a1 += std::f64::consts::TAU;
-                }
-                let pts = arc_points(centre, c.radius, a0, a1 - a0);
-                moved.insert(bits(first), ocs.world(pts[0]));
-                moved.insert(bits(last), ocs.world(pts[pts.len() - 1]));
+                // the start and the sweep, so a sweep of whole segments stays one; the end from them
+                let (a0, a1) = (angle(from), angle(to));
+                let swept = (a1 - a0).rem_euclid(360.0);
+                let sweep = Some(tidy(swept, turn)).filter(|w| *w > 0.0 && *w < 360.0).unwrap_or(swept);
+                let start = wrap(tidy(a0, turn));
+                let end = wrap(start + sweep);
                 let _ = write!(s, "0\nARC\n8\n{name}\n");
                 point(s, 10, centre);
-                let _ = write!(s, "40\n{}\n50\n{start}\n51\n{end}\n", c.radius);
-                pts.len() - 1
+                let _ = write!(s, "40\n{radius}\n50\n{start}\n51\n{end}\n");
+                // the segments a reader draws it with (`Builder::context`)
+                shapes::sweep(start.to_radians(), end.to_radians()).map_or(0, |(_, sweep)| arc_segments(sweep))
             };
             extrusion(s, normal);
             if segments != c.segments() {
                 self.resegmented += 1;
             }
             done.extend(edges.iter().map(|e| (e[0], e[1])));
-        }
-        for p in &mut m.positions {
-            if let Some(q) = moved.get(&bits(*p)) {
-                *p = *q;
-            }
         }
         done
     }
@@ -1801,9 +2123,6 @@ impl<'a> Writer<'a> {
         if self.hidden_geometry > 0 {
             out.push(format!("{} (not written)", count(self.hidden_geometry, "hidden face or line", "hidden faces and lines")));
         }
-        if self.groups > 0 {
-            out.push(format!("{} (written as blocks, which open as components)", count(self.groups, "group", "groups")));
-        }
         if self.written_out > 0 {
             out.push(format!(
                 "{} placed with a shear or an uneven scale (written as their geometry, in what holds them)",
@@ -1838,10 +2157,6 @@ impl<'a> Writer<'a> {
         }
         if n.stress.is_some() {
             out.push("the Stress Test study and its results".into());
-        }
-        let contexts = || std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx));
-        if contexts().any(|c| c.mesh.colors.iter().any(|c| c.is_some())) {
-            out.push("colours".into());
         }
         if !scene.textures.is_empty() {
             out.push(count(scene.textures.len(), "texture", "textures"));
@@ -1895,7 +2210,8 @@ mod tests {
         let m = &r.scene.root.mesh;
         assert_eq!(m.lines.len(), 1);
         assert_eq!(m.positions[m.lines[0][1] as usize], [3.0, 4.0, 0.0]);
-        assert!(r.skipped.is_empty() && r.notes.is_empty());
+        assert!(r.skipped.is_empty());
+        assert_eq!(r.notes, [NO_UNITS]);
     }
 
     #[test]
@@ -2254,7 +2570,7 @@ mod tests {
         let src = entities("0\nLINE\n11\n1\n0\n3DSOLID\n0\nLEADER\n0\n3DSOLID\n0\nLINE\n8\nWALLS\n11\n2\n0\nLINE\n11\n3\n67\n1\n");
         let r = read(src.as_bytes()).unwrap();
         assert_eq!(r.skipped, vec!["2 3DSOLID", "1 LEADER", "1 LINE in paper space"]);
-        assert!(r.notes.is_empty(), "layers are kept now");
+        assert_eq!(r.notes, [NO_UNITS], "layers are kept now");
         assert_eq!(r.scene.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer0", "WALLS"]);
         // only unsupported entities: refused, saying what
         let e = read(entities("0\nREGION\n").as_bytes()).err().unwrap().to_string();
@@ -2515,8 +2831,9 @@ mod tests {
         a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9)
     }
 
-    /// Groups and components are BLOCKs placed by INSERTs and come back as instances with the same transforms; one an
-    /// INSERT cannot place is written as its geometry; a hidden one is left out and named; one on a layer that is off is kept.
+    /// Groups and components are BLOCKs placed by INSERTs and come back as instances with the same transforms (a group as a
+    /// group); one an INSERT cannot place is written as its geometry; a hidden one is left out and named; one on a layer that
+    /// is off is kept.
     #[test]
     fn components_come_back_as_instances_with_their_transforms() {
         let mut tri = Mesh::new();
@@ -2553,13 +2870,12 @@ mod tests {
             w.left_out,
             [
                 "1 hidden group or component (not written)",
-                "1 group (written as blocks, which open as components)",
                 "2 groups and components placed with a shear or an uneven scale (written as their geometry, in what holds them)"
             ]
         );
         let back = read(w.text.as_bytes()).unwrap().scene;
-        let names: Vec<&str> = back.defs.iter().map(|d| d.name.as_str()).collect();
-        let (chair, leg) = (names.iter().position(|n| *n == "Chair").unwrap(), names.iter().position(|n| *n == "Leg").unwrap());
+        let chair = back.defs.iter().position(|d| d.name == "Chair" && d.component).unwrap();
+        let leg = back.defs.iter().position(|d| !d.component).expect("the leg, a group");
         let placed: Vec<(usize, Xform, u16)> = back.root.instances.iter().map(|i| (i.def, i.xf, i.layer)).collect();
         assert_eq!(placed.len(), 3);
         assert!(placed[0].0 == chair && xf_near(&placed[0].1, &turned), "{:?}", placed[0].1);
@@ -2939,6 +3255,27 @@ mod tests {
         assert_eq!(r.skipped, vec!["1 HATCH whose boundary cannot be read"]);
     }
 
+    /// DAE-85: a HATCH boundary edge that is a spline given by fit points is the cubic through them, along its end tangents
+    /// when it has them: a dome from (0, 0) through (3, 4) to (6, 0), closed by a line, is at (15/16, 21/8) a quarter of the
+    /// way along going up at the start and down at the end, and at (3/2, 11/4) with no bend at its ends.
+    #[test]
+    fn a_hatch_spline_edge_follows_its_fit_points_and_end_tangents() {
+        let fit = "72\n4\n94\n3\n73\n0\n74\n0\n95\n0\n96\n0\n97\n3\n11\n0\n21\n0\n11\n3\n21\n4\n11\n6\n21\n0\n";
+        let line = "72\n1\n10\n6\n20\n0\n11\n0\n21\n0\n";
+        let tangents = "12\n0\n22\n1\n13\n0\n23\n-1\n";
+        for (ends, at) in [(tangents, [15.0 / 16.0, 21.0 / 8.0, 0.0]), ("", [1.5, 2.75, 0.0])] {
+            let src =
+                format!("0\nHATCH\n10\n0\n20\n0\n30\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n1\n93\n2\n{fit}{ends}{line}97\n0\n75\n1\n");
+            let r = read(entities(&src).as_bytes()).unwrap();
+            assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+            let m = r.scene.root.mesh;
+            assert_eq!(m.faces.len(), 1);
+            let ring: Vec<[f64; 3]> = m.faces[0].iter().map(|&i| m.positions[i as usize]).collect();
+            assert!(ring.iter().any(|&p| norm(sub(p, at)) < 1e-9), "{ends:?}: {ring:?}");
+            assert_eq!(ring.len(), 2 * 8 + 1, "eight segments from each point to the next, and the line back");
+        }
+    }
+
     #[test]
     fn a_line_on_top_of_one_on_another_layer_is_read_once_and_noted() {
         let src = "0\nLINE\n8\nA\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n0\nLINE\n8\nB\n10\n1\n20\n0\n30\n0\n11\n0\n21\n0\n31\n0\n\
@@ -2947,7 +3284,7 @@ mod tests {
         let m = &r.scene.root.mesh;
         assert_eq!(m.lines.len(), 1);
         assert_eq!(r.scene.layers[m.edge_layer(m.lines[0][0], m.lines[0][1]) as usize].name, "A", "the first one's layer");
-        assert_eq!(r.notes, vec!["1 line lay on a line on another layer and was read once, on the first one's layer"]);
+        assert_eq!(r.notes, ["1 line lay on a line on another layer and was read once, on the first one's layer", NO_UNITS]);
     }
 
     #[test]
@@ -2978,4 +3315,323 @@ mod tests {
             assert!(back.scene.root.instances.is_empty());
         }
     }
+
+    /// DAE-85: arcs are written with their own centres, radii and angles (no rounding noise, ends not moved), and two arcs end
+    /// to end, and an arc and a line, still meet once read: the reader welds the ends it works out to the corners at them.
+    #[test]
+    fn two_arcs_end_to_end_come_back_as_two_arcs_with_their_own_numbers() {
+        use daedalus_core::curve::curve_through;
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let mut m = Mesh::new();
+        // an S: a quarter round the origin from (1, 0) to (0, 1), then a quarter round (0, 2) on to (-1, 2), 12 segments
+        // each, and a line down from (1, 0)
+        let first = lines_through(&mut m, &arc_corners([0.0; 3], x, y, 1.0, 0.0, FRAC_PI_2, 12), false);
+        let second = arc_corners([0.0, 2.0, 0.0], x, y, 1.0, 1.5 * PI, -FRAC_PI_2, 12);
+        let ids: Vec<u32> = std::iter::once(first[12]).chain(second[1..].iter().map(|&p| m.add_vertex(p))).collect();
+        chain(&mut m, &ids, false);
+        let below = m.add_vertex([1.0, -1.0, 0.0]);
+        m.lines.push([first[0], below]);
+        let w = write_scene(&Scene::from_mesh(m), Units::Metres);
+        assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+        assert_eq!(w.text.matches("0\nLINE\n").count(), 1, "{}", w.text);
+        assert!(w.text.contains("0\nARC\n8\n0\n10\n0\n20\n0\n30\n0\n40\n1\n50\n0\n51\n90\n0\n"), "{}", w.text);
+        assert!(w.text.contains("0\nARC\n8\n0\n10\n0\n20\n2\n30\n0\n40\n1\n50\n180\n51\n270\n0\n"), "{}", w.text);
+        let back = read(w.text.as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(back.lines.len(), 12 + 12 + 1);
+        let (start, joint) = (vertex_near(&back, [1.0, 0.0, 0.0]), vertex_near(&back, [0.0, 1.0, 0.0]));
+        let degree = |v: u32| back.lines.iter().filter(|l| l.contains(&v)).count();
+        assert_eq!((degree(start), degree(joint)), (2, 2), "the line meets the first arc, the arcs meet each other");
+        let down = vertex_near(&back, [1.0, -1.0, 0.0]);
+        for (centre, end) in [([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), ([0.0, 2.0, 0.0], [-1.0, 2.0, 0.0])] {
+            let v = vertex_near(&back, end);
+            let on = back.lines.iter().find(|l| l.contains(&v) && !l.contains(&down)).unwrap();
+            let c = curve_through(&back, on[0], on[1]).expect("an arc");
+            assert!(!c.closed && c.segments() == 12 && (c.radius - 1.0).abs() < 1e-9, "{c:?}");
+            assert!(norm(sub(c.center, centre)) < 1e-9 && (c.sweep - FRAC_PI_2).abs() < 1e-9, "{c:?}");
+            assert!(c.verts.contains(&joint), "each arc ends at the joint");
+        }
+        // an arc read from a file is written back with the file's numbers, its end still on the line at it
+        let src = "0\nARC\n10\n5\n20\n5\n30\n0\n40\n1000\n50\n90\n51\n180\n\
+                   0\nLINE\n10\n5\n20\n1005\n30\n0\n11\n5\n21\n2000\n31\n0\n";
+        let opened = read(entities(src).as_bytes()).unwrap().scene;
+        assert_eq!(opened.root.mesh.positions.len(), 13 + 1, "the arc's corners and the line's far end");
+        let again = write_scene(&opened, Units::Metres).text;
+        assert!(again.contains("0\nARC\n8\n0\n10\n5\n20\n5\n30\n0\n40\n1000\n50\n90\n51\n180\n0\n"), "{again}");
+        assert!(again.contains("0\nLINE\n8\n0\n10\n5\n20\n1005\n30\n0\n11\n5\n21\n2000\n31\n0\n"), "the line as given: {again}");
+        assert_eq!(read(again.as_bytes()).unwrap().scene.root.mesh.positions.len(), 13 + 1);
+    }
+
+    /// DAE-85: an arc about a centre of many digits (a third, in a turned plane) is written with the angles it has, measured
+    /// from the centre as written, so it opens with the segments it had (the sweep came out a whisker wide, a segment more);
+    /// opened and saved again, it gives the very same numbers (they drifted with every save). A short arc opens with four
+    /// segments, so its circle is found again from the corners between its ends, not from the lines' ends at them.
+    #[test]
+    fn arcs_keep_their_numbers_and_segments_through_saves() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let mut m = Mesh::new();
+        // a quarter round (1/3, 2/3) from 90 to 180 degrees, a line on from its start
+        let third = lines_through(&mut m, &arc_corners([1.0 / 3.0, 2.0 / 3.0, 0.0], x, y, 1.0, FRAC_PI_2, FRAC_PI_2, 12), false);
+        let up = m.add_vertex([1.0 / 3.0, 3.0, 0.0]);
+        m.lines.push([third[0], up]);
+        // a quarter round (3, 4, 5) in a plane at 45 degrees
+        lines_through(&mut m, &arc_corners([3.0, 4.0, 5.0], x, [0.0, s, s], 2.0, 0.0, FRAC_PI_2, 12), false);
+        // a Reuleaux triangle: three arcs of 60 degrees end to end, about its corners
+        let r3 = 75f64.sqrt();
+        let a = lines_through(&mut m, &arc_corners([20.0, 0.0, 0.0], x, y, 10.0, 0.0, PI / 3.0, 8), false);
+        let b = arc_corners([30.0, 0.0, 0.0], x, y, 10.0, 2.0 * PI / 3.0, PI / 3.0, 8);
+        let b: Vec<u32> = std::iter::once(a[8]).chain(b[1..].iter().map(|&p| m.add_vertex(p))).collect();
+        chain(&mut m, &b, false);
+        let c = arc_corners([25.0, r3, 0.0], x, y, 10.0, 4.0 * PI / 3.0, PI / 3.0, 8);
+        let c: Vec<u32> = std::iter::once(b[8]).chain(c[1..8].iter().map(|&p| m.add_vertex(p))).chain([a[0]]).collect();
+        chain(&mut m, &c, false);
+        // 20 degrees round (1/3, 2/7) from 0.1 radians, in four segments, with lines on from both ends
+        let short = lines_through(&mut m, &arc_corners([1.0 / 3.0, 2.0 / 7.0, 0.0], x, y, 1.0 / 3.0, 0.1, 20f64.to_radians(), 4), false);
+        let (p, q) = (m.add_vertex([5.0, 5.0, 0.0]), m.add_vertex([-5.0, 5.0, 0.0]));
+        m.lines.push([short[0], p]);
+        m.lines.push([short[4], q]);
+        let lines = m.lines.len();
+        let first = write_scene(&Scene::from_mesh(m), Units::Metres);
+        assert!(first.left_out.is_empty(), "every arc opens with its segments: {:?}", first.left_out);
+        for arc in [
+            "10\n0.3333333333333\n20\n0.6666666666667\n30\n0\n40\n1\n50\n90\n51\n180\n0\n",
+            "10\n3\n20\n6.363961030679\n30\n0.707106781187\n40\n2\n50\n0\n51\n90\n210\n0\n220\n-0.7071067811865\n230\n0.7071067811865\n",
+            "10\n20\n20\n0\n30\n0\n40\n10\n50\n0\n51\n60\n0\n",
+            "10\n30\n20\n0\n30\n0\n40\n10\n50\n120\n51\n180\n0\n",
+            "10\n25\n20\n8.660254037844\n30\n0\n40\n10\n50\n240\n51\n300\n0\n",
+            "10\n0.3333333333333\n20\n0.2857142857143\n30\n0\n40\n0.3333333333333\n50\n5.7295779513\n51\n25.7295779513\n0\n",
+        ] {
+            assert!(first.text.contains(&format!("0\nARC\n8\n0\n{arc}")), "{arc}{}", first.text);
+        }
+        assert_eq!(first.text.matches("0\nLINE\n").count(), 3);
+        let mut text = first.text.clone();
+        for _ in 0..3 {
+            let back = read(text.as_bytes()).unwrap().scene;
+            assert_eq!(back.root.mesh.lines.len(), lines, "the same segments, the lines still meeting the arcs");
+            let again = write_scene(&back, Units::Metres);
+            assert!(again.left_out.is_empty(), "{:?}", again.left_out);
+            assert_eq!(again.text, first.text, "saved again, the same numbers");
+            text = again.text;
+        }
+        // an arc of 20 degrees in a file opens with four segments
+        let m = read(entities("0\nARC\n10\n0\n20\n0\n30\n0\n40\n1\n50\n10\n51\n30\n").as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.lines.len(), 4);
+    }
+
+    /// DAE-85: points closer than a billionth of the drawing's size are one point; points further apart stay two.
+    #[test]
+    fn points_a_rounding_error_apart_are_one_and_points_further_apart_are_two() {
+        // the arc's end at 90 degrees works out as (6e-17, 1); the line starts at (0, 1)
+        let src = "0\nARC\n10\n0\n20\n0\n30\n0\n40\n1\n50\n0\n51\n90\n0\nLINE\n10\n0\n20\n1\n30\n0\n11\n-1\n21\n1\n31\n0\n\
+                   0\nLINE\n10\n0\n20\n0\n30\n0\n11\n0.000001\n21\n0\n31\n0\n";
+        let m = read(entities(src).as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(m.lines.len(), 12 + 1 + 1);
+        assert_eq!(m.positions.len(), 13 + 1 + 2, "the arc's 13 corners, the line's far end, the short line's two ends");
+    }
+
+    /// DAE-85: far from the origin, what is not drawn through points (a polyline's elevation point at (0, 0), text, a text
+    /// direction, a hatch's elevation point, a dimension's unused point) does not stretch the drawing's size to the origin:
+    /// two lines a ten-thousandth apart a million out stay apart.
+    #[test]
+    fn far_from_the_origin_points_a_little_apart_stay_apart() {
+        let src = "0\nPOLYLINE\n66\n1\n10\n0\n20\n0\n30\n0\n0\nVERTEX\n10\n1000000\n20\n1000000\n0\nVERTEX\n10\n1000001\n20\n1000000\n\
+                   0\nSEQEND\n0\nMTEXT\n10\n1000000\n20\n1000002\n30\n0\n11\n1\n21\n0\n31\n0\n1\nA\n\
+                   0\nHATCH\n10\n0\n20\n0\n30\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n2\n72\n0\n73\n1\n93\n3\n\
+                   10\n1000000\n20\n1000003\n10\n1000001\n20\n1000003\n10\n1000000\n20\n1000004\n97\n0\n75\n1\n\
+                   0\nLINE\n10\n1000000\n20\n1000001\n30\n0\n11\n1000001\n21\n1000001\n31\n0\n\
+                   0\nLINE\n10\n1000001.0001\n20\n1000001\n30\n0\n11\n1000002\n21\n1000001\n31\n0\n";
+        let r = read(entities(src).as_bytes()).unwrap();
+        let m = &r.scene.root.mesh;
+        assert_eq!(m.faces.len(), 1, "the hatch");
+        assert_eq!(m.positions.len(), 2 + 3 + 4, "the polyline's two ends, the hatch's corners, the lines' four ends");
+    }
+
+    /// DAE-85: a face's colour is written on its 3DFACEs (the nearest colour number, 62, and the colour itself, 420) and read
+    /// back; a face with no colour is written and read with none.
+    #[test]
+    fn face_colours_are_written_and_read_back() {
+        let mut m = Mesh::new();
+        let l = poly(&mut m, &[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 2.0, 0.0], [0.0, 2.0, 0.0]]);
+        m.add_face(l);
+        m.set_color(0, Some([200, 100, 50].into()));
+        let t = poly(&mut m, &[[5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]]);
+        m.add_face(t);
+        m.set_color(1, Some([255, 0, 0].into()));
+        let q = poly(&mut m, &[[8.0, 0.0, 0.0], [9.0, 0.0, 0.0], [9.0, 1.0, 0.0], [8.0, 1.0, 0.0]]);
+        m.add_face(q);
+        let w = write_scene(&Scene::from_mesh(m.clone()), Units::Metres);
+        assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+        assert_eq!(w.text.matches("\n420\n13132850\n").count(), 4, "the L as four triangles, each with its colour");
+        assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n1\n420\n16711680\n"), "red is colour number 1: {}", w.text);
+        assert_eq!(w.text.matches("\n62\n").count(), 5, "the square has none");
+        let back = read(w.text.as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(shapes(&back), shapes(&m));
+        let mut painted: Vec<(usize, Option<[u8; 3]>)> =
+            (0..back.faces.len()).map(|f| (back.faces[f].len(), back.color_of(f).map(|p| p.rgb))).collect();
+        painted.sort();
+        assert_eq!(painted, [(3, Some([255, 0, 0])), (4, None), (6, Some([200, 100, 50]))]);
+    }
+
+    /// DAE-85: the colour number written beside a true colour is the nearest one, and a grey's (black and white too) the
+    /// nearest grey, so a reader that knows only colour numbers shows no hue that is not there.
+    #[test]
+    fn a_grey_is_written_as_the_nearest_grey_colour_number() {
+        assert_eq!(nearest_aci([255, 0, 0]), 1);
+        assert_eq!(nearest_aci([40, 0, 0]), 18, "a dark red");
+        assert_eq!(nearest_aci([0, 0, 0]), 250, "black: the darkest grey, not the dark red nearer it");
+        assert_eq!(nearest_aci([255, 255, 255]), 255, "white: never 7, white or black by the background");
+        assert_eq!(nearest_aci([120, 120, 120]), 8);
+        let mut m = Mesh::new();
+        let t = poly(&mut m, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        m.add_face(t);
+        m.set_color(0, Some([0, 0, 0].into()));
+        let w = write_scene(&Scene::from_mesh(m), Units::Metres);
+        assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n250\n420\n0\n"), "{}", w.text);
+        let back = read(w.text.as_bytes()).unwrap().scene.root.mesh;
+        assert_eq!(back.color_of(0).map(|p| p.rgb), Some([0, 0, 0]), "the true colour wins");
+    }
+
+    /// DAE-85: a face's colour comes from its colour number (the AutoCAD Colour Index; 7, white or black by the background, is
+    /// none), its true colour (which wins), its layer's (BYLAYER, the default), and in a block from the INSERT that places it
+    /// (BYBLOCK, and BYLAYER on layer 0).
+    #[test]
+    fn face_colours_are_read_from_numbers_true_colours_layers_and_inserts() {
+        let tri = |codes: &str, x: i32| {
+            format!("0\n3DFACE\n{codes}10\n{x}\n20\n0\n30\n0\n11\n{}\n21\n0\n31\n0\n12\n{x}\n22\n1\n32\n0\n13\n{x}\n23\n1\n33\n0\n", x + 1)
+        };
+        let table = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\nGreen\n70\n0\n62\n3\n\
+                     0\nLAYER\n2\nBlue\n70\n0\n62\n1\n420\n255\n0\nLAYER\n2\nPlain\n70\n0\n62\n7\n0\nENDTAB\n0\nENDSEC\n";
+        let ents = [
+            tri("8\n0\n62\n1\n", 0),
+            tri("8\n0\n62\n5\n420\n65280\n", 2),
+            tri("8\nGreen\n", 4),
+            tri("8\nBlue\n62\n256\n", 6),
+            tri("8\nPlain\n", 8),
+            tri("8\n0\n62\n30\n", 10),
+            tri("8\n0\n62\n8\n", 12),
+            tri("8\n0\n62\n0\n", 14),
+        ]
+        .concat();
+        let r = read(format!("{table}{}", entities(&ents)).as_bytes()).unwrap();
+        let m = &r.scene.root.mesh;
+        let rgb: Vec<Option<[u8; 3]>> = (0..m.faces.len()).map(|f| m.color_of(f).map(|p| p.rgb)).collect();
+        assert_eq!(
+            rgb,
+            [
+                Some([255, 0, 0]),   // colour number 1
+                Some([0, 255, 0]),   // the true colour, not number 5's blue
+                Some([0, 255, 0]),   // BYLAYER: the layer's number 3
+                Some([0, 0, 255]),   // the layer's true colour
+                None,                // the layer's number 7
+                Some([255, 127, 0]), // a colour of the wheel
+                Some([128, 128, 128]),
+                None, // BYBLOCK outside a block
+            ]
+        );
+        // a block of a face BYBLOCK and a face BYLAYER on layer 0, placed red on layer Green: red and green; placed again blue,
+        // it shows the first copy's colours (a component's copies share them), and the notes say so
+        let body = format!("{}{}", tri("8\n0\n62\n0\n", 0), tri("8\n0\n", 2));
+        let model = "0\nINSERT\n8\nGreen\n62\n1\n2\nB\n10\n0\n20\n0\n30\n0\n0\nINSERT\n8\nGreen\n62\n1\n2\nB\n10\n10\n20\n0\n30\n0\n\
+                     0\nINSERT\n8\nGreen\n62\n5\n2\nB\n10\n20\n20\n0\n30\n0\n";
+        let r = read(format!("{table}{}", block_with(&body, model)).as_bytes()).unwrap();
+        assert_eq!(r.scene.defs.len(), 1, "one component");
+        let d = &r.scene.defs[0].ctx.mesh;
+        assert_eq!((0..2).map(|f| d.color_of(f).map(|p| p.rgb)).collect::<Vec<_>>(), [Some([255, 0, 0]), Some([0, 255, 0])]);
+        assert_eq!(
+            r.notes,
+            ["1 copy of a block coloured by what places it shows the first copy's colours (a component's copies share them)", NO_UNITS]
+        );
+    }
+
+    /// DAE-85: a group is written as an anonymous block (`*U`, flag 1) and comes back a group; a component stays a named block
+    /// and comes back a component; the colours of their faces go with them.
+    #[test]
+    fn a_group_and_a_component_come_back_as_a_group_and_a_component() {
+        let mut tri = Mesh::new();
+        let t = poly(&mut tri, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        tri.add_face(t);
+        tri.set_color(0, Some([10, 20, 30].into()));
+        let mut scene = Scene::default();
+        scene.defs.push(def("Chair", true, tri.clone(), Vec::new()));
+        scene.defs.push(def("Group#1", false, tri, Vec::new()));
+        let at = |x: f64| Xform::translation([x, 0.0, 0.0]);
+        scene.root.instances =
+            vec![Instance { def: 0, xf: at(0.0), hidden: false, layer: 0 }, Instance { def: 1, xf: at(5.0), hidden: false, layer: 0 }];
+        let w = write_scene(&scene, Units::Metres);
+        assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+        assert!(w.text.contains("0\nBLOCK\n8\n0\n2\nChair\n70\n0\n"), "{}", w.text);
+        assert!(w.text.contains("0\nBLOCK\n8\n0\n2\n*U1\n70\n1\n"), "{}", w.text);
+        let back = read(w.text.as_bytes()).unwrap().scene;
+        let placed: Vec<(bool, Xform)> = back.root.instances.iter().map(|i| (back.defs[i.def].component, i.xf)).collect();
+        assert_eq!(placed.len(), 2);
+        assert!(placed[0].0 && xf_near(&placed[0].1, &at(0.0)), "the component");
+        assert!(!placed[1].0 && xf_near(&placed[1].1, &at(5.0)), "the group");
+        assert!(back.defs.iter().all(|d| d.ctx.mesh.color_of(0) == Some([10, 20, 30].into())));
+    }
+
+    /// DAE-85: a spline given only by fit points is the cubic CAD programs draw through them, whatever degree it names:
+    /// chord-length parameters with the knots at them, along the end tangents (codes 12 and 13) times the length of the
+    /// chords when given, else with no bend at its ends; closed, the periodic cubic through them. The numbers are worked out
+    /// by hand, as a cubic spline through the points with those slopes at its ends.
+    #[test]
+    fn a_spline_through_fit_points_is_the_cubic_cad_programs_draw() {
+        let spline = |head: &str, pts: &[[f64; 2]], tail: &str| {
+            let mut s = format!("0\nSPLINE\n{head}71\n2\n74\n{}\n", pts.len());
+            for p in pts {
+                let _ = write!(s, "11\n{}\n21\n{}\n31\n0\n", p[0], p[1]);
+            }
+            read(entities(&(s + tail)).as_bytes()).unwrap().scene.root.mesh
+        };
+        let has = |m: &Mesh, p: [f64; 3]| m.positions.iter().any(|&q| norm(sub(q, p)) < 1e-9);
+        // four points, chords 5, 5 and 10: parameters 0, 1/4, 1/2, 1; at 3/4 the natural spline is at (156/23, 49/23), though
+        // the entity names degree 2
+        let four = [[0.0, 0.0], [3.0, 4.0], [6.0, 0.0], [6.0, 10.0]];
+        let m = spline("", &four, "");
+        assert!(has(&m, [156.0 / 23.0, 49.0 / 23.0, 0.0]), "{:?}", m.positions);
+        assert!(four.iter().all(|p| has(&m, [p[0], p[1], 0.0])), "through every point");
+        assert_eq!(m.lines.len(), 3 * 8, "eight segments from each point to the next");
+        // three points make a cubic too: at 1/4 it is at (3/2, 11/4)
+        let m = spline("", &[[0.0, 0.0], [3.0, 4.0], [6.0, 0.0]], "");
+        assert!(has(&m, [1.5, 2.75, 0.0]), "{:?}", m.positions);
+        // the four going up at the start and right at the end: at 1/8 (169/176, 483/176), at 3/4 (217/44, 207/44)
+        let m = spline("", &four, "12\n0\n22\n1\n32\n0\n13\n1\n23\n0\n33\n0\n");
+        assert!(has(&m, [169.0 / 176.0, 483.0 / 176.0, 0.0]) && has(&m, [217.0 / 44.0, 207.0 / 44.0, 0.0]), "{:?}", m.positions);
+        // two points without tangents: the line between them
+        let m = spline("", &[[0.0, 0.0], [3.0, 4.0]], "");
+        assert_eq!((m.lines.len(), m.positions.len()), (1, 2));
+        // a closed square: halfway from (0, 0) to (1, 0) it bulges out to (1/2, -3/16)
+        let m = spline("70\n1\n", &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], "");
+        assert!(has(&m, [0.5, -0.1875, 0.0]), "{:?}", m.positions);
+        assert_eq!((m.lines.len(), m.positions.len()), (4 * 8, 4 * 8), "a loop");
+    }
+
+    /// DAE-85: a drawing with no units ($INSUNITS 0, or none) follows $MEASUREMENT: 0 is inches, 1 millimetres; with neither
+    /// it is read in metres, and the notes say so.
+    #[test]
+    fn a_drawing_with_no_units_follows_measurement() {
+        let head = |vars: &str| format!("0\nSECTION\n2\nHEADER\n{vars}0\nENDSEC\n");
+        let line = "0\nLINE\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n";
+        let end = |r: &Read| r.scene.root.mesh.positions[1][0];
+        for (vars, metres, units) in [
+            ("9\n$INSUNITS\n70\n0\n9\n$MEASUREMENT\n70\n0\n", 0.0254, Units::Inches),
+            ("9\n$MEASUREMENT\n70\n1\n9\n$INSUNITS\n70\n0\n", 0.001, Units::Millimetres),
+            ("9\n$MEASUREMENT\n70\n1\n", 0.001, Units::Millimetres),
+            ("9\n$INSUNITS\n70\n1\n9\n$MEASUREMENT\n70\n1\n", 0.0254, Units::Inches),
+        ] {
+            let r = read((head(vars) + &entities(line)).as_bytes()).unwrap();
+            assert!((end(&r) - 10.0 * metres).abs() < 1e-12, "{vars}");
+            assert_eq!(r.units, Some(units), "{vars}");
+            assert!(r.notes.is_empty(), "{vars}: {:?}", r.notes);
+        }
+        for src in [head("9\n$INSUNITS\n70\n0\n") + &entities(line), entities(line)] {
+            let r = read(src.as_bytes()).unwrap();
+            assert_eq!((end(&r), r.units), (10.0, None));
+            assert_eq!(r.notes, [NO_UNITS]);
+        }
+    }
+
+    /// The note on a drawing that names no units.
+    const NO_UNITS: &str = "the drawing names no units ($INSUNITS or $MEASUREMENT), so its lengths are read as metres";
 }
