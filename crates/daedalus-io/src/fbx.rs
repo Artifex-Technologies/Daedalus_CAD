@@ -1,25 +1,33 @@
 //! Autodesk FBX, behind the `fbx` cargo feature (the pure-Rust `fbxcel` crate, MIT or Apache-2.0, reads the binary form).
 //!
 //! Reads FBX of version 7.x, binary or its text form (our own reader, `ascii`, makes the same tree of it): every `Geometry`
-//! of type `Mesh` under `Objects`, its `Vertices` and `PolygonVertexIndex` (a polygon's last index is stored negated, `!i`),
-//! as polygons. Each `Model` the geometry is connected to places a copy (one with none is placed as it is), through the
-//! model's parents and the transform the FBX SDK's documentation gives,
-//! `parent * T * Roff * Rp * Rpre * R * Rpost^-1 * Rp^-1 * Soff * Sp * S * Sp^-1`, then the model's geometric offset
-//! (`GeometricTranslation`, `GeometricRotation`, `GeometricScaling`, not passed to its children). `R` turns in the model's
-//! `RotationOrder`, pre- and post-rotation in X, Y, Z order; with `RotationActive` off the rotation order and pre- and
-//! post-rotation are not used, as the SDK says. A property an object does not set comes from its type's template in
-//! `Definitions`. A face takes the `DiffuseColor` (or the older `Diffuse`; the template's when the material sets neither) of
-//! the material its polygon names (`LayerElementMaterial`, by polygon or all the same; the model's materials in the order they
-//! are connected to it). The `UnitScaleFactor` of the global settings
-//! (centimetres in one FBX unit by default) scales it to metres. The file's own axes (`UpAxis`, `FrontAxis` and `CoordAxis`,
-//! each with its sign) are read as a [`Basis`] that turns its coordinates to Z-up; [`Fbx`]'s importer leaves the points as
-//! the file has them, [`read`] gives both. What is not read (animation, skins, blend shapes, textures, other geometry such as
-//! NURBS) is named in [`Read::skipped`].
+//! of type `Mesh` under `Objects`, its `Vertices` and `PolygonVertexIndex` (a polygon's last index is stored negated,
+//! `!i`), as polygons. Each `Model` the geometry is connected to places a copy (one with none is placed as it is), through
+//! the model's parents and its own transform as the FBX SDK's documentation gives it, `T * Roff * Rp * Rpre * R * Rpost^-1
+//! * Rp^-1 * Soff * Sp * S * Sp^-1`, then the model's geometric offset (`GeometricTranslation`, `GeometricRotation`,
+//! `GeometricScaling`, not passed to its children). `R` turns in the model's `RotationOrder`, pre- and post-rotation in X,
+//! Y, Z order; with `RotationActive` off the rotation order and pre- and post-rotation are not used, as the SDK says. A
+//! model takes its parent's place by its `InheritType`, as the SDK's documentation computes the global transform from the
+//! parent's, taken apart into its turn `Rparent` (every turn down its line of parents) and the shear and scale `Sparent`
+//! left after it: with `Rl` the model's own turn (`Rpre * R * Rpost^-1`), RSrs (1) is `Rparent * Sparent * Rl * S` (a
+//! turned child of an unevenly scaled parent shears), RrSs (0, the default) `Rparent * Rl * Sparent * S` (it does not), and
+//! Rrs (2) `Rparent * Rl * Sparent * Sown^-1 * S` (`Sown` the parent's own scale, left out); the model's translation and
+//! pivots are placed by the parent's whole transform. A property an object does not set comes from its type's template in
+//! `Definitions`. A face takes the `DiffuseColor` (or the older `Diffuse`; the template's when the material sets neither)
+//! of the material its polygon names (`LayerElementMaterial`, by polygon or all the same; the model's materials in the
+//! order they are connected to it), or the average colour of the image of the material's diffuse texture: the one its
+//! `Video` holds (an image embedded in the file), else the PNG, JPEG, TIFF or BMP file its `RelativeFilename` names in the
+//! file's folder or a folder inside it (each image decoded once, however many textures show it; only the materials a model
+//! shows are read, and only their textures named). The `UnitScaleFactor` of the global settings (centimetres in one FBX
+//! unit by default) scales it to metres. The file's own axes (`UpAxis`, `FrontAxis` and `CoordAxis`, each with its sign)
+//! are read as a [`Basis`] that turns its coordinates to Z-up; [`Fbx`]'s importer leaves the points as the file has them,
+//! [`read`] gives both. What is not read (animation, skins, blend shapes, the textures themselves, layered textures and
+//! textures on other properties, other geometry such as NURBS) is named in [`Read::skipped`].
 
 mod ascii;
 
 use crate::formats::count;
-use crate::{IoError, MeshImporter};
+use crate::{image_io, IoError, MeshImporter};
 use daedalus_core::scene::{Xform, MAX_PLACED_COPIES, MAX_PLACED_VERTICES};
 use daedalus_core::{Mesh, Paint};
 use fbxcel::low::v7400::AttributeValue;
@@ -30,6 +38,7 @@ use fbxcel::tree::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 pub struct Fbx;
 
@@ -216,14 +225,10 @@ fn chain(parts: &[Xform]) -> Xform {
     parts.iter().fold(Xform::IDENTITY, |m, t| m.after(t))
 }
 
-/// The lengths of a transform's three axes, and whether they stay at right angles to each other.
-fn stretch(xf: &Xform) -> ([f64; 3], bool) {
-    let m = &xf.0;
-    let col = |c: usize| [m[0][c], m[1][c], m[2][c]];
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let lens = [0, 1, 2].map(|c| dot(col(c), col(c)).sqrt());
-    let square = [(0, 1), (0, 2), (1, 2)].iter().all(|&(a, b)| dot(col(a), col(b)).abs() <= 1e-9 * lens[a] * lens[b]);
-    (lens, square)
+/// A turn undone: its rows made its columns.
+fn transposed(turn: &Xform) -> Xform {
+    let m = &turn.0;
+    Xform([0, 1, 2].map(|r| [m[0][r], m[1][r], m[2][r], 0.0]))
 }
 
 /// What the file holds that is not read as it says, counted while reading.
@@ -231,8 +236,37 @@ fn stretch(xf: &Xform) -> ([f64; 3], bool) {
 struct Tally {
     /// Models turning in spheric XYZ order, read as Euler XYZ.
     spheric: HashSet<i64>,
-    /// Models that take their parent's scale in another way (FBX's `InheritType` RrSs or Rrs) where that changes their place.
+    /// Models whose `InheritType` is none of FBX's three, read as its default (RrSs).
     inherit: HashSet<i64>,
+}
+
+/// A model's own transform, and the parts of it that its `InheritType` takes apart.
+struct Local {
+    /// `T * Roff * Rp * Rpre * R * Rpost^-1 * Rp^-1 * Soff * Sp * S * Sp^-1`.
+    whole: Xform,
+    /// `Rpre * R * Rpost^-1`.
+    turn: Xform,
+    /// `S`, its `Lcl Scaling`.
+    scale: [f64; 3],
+}
+
+/// A model's place in the file's world, kept taken apart as its children's `InheritType` needs it: the whole transform, the
+/// turn in it (every turn down the line of parents, in order), and the shear and scale left after that turn, of which the
+/// model's own scale is the last part.
+#[derive(Clone, Copy)]
+struct Place {
+    whole: Xform,
+    turn: Xform,
+    /// The shear and scale the model takes from its parents, before its own scale.
+    taken: Xform,
+    scale: [f64; 3],
+}
+
+impl Place {
+    /// The shear and scale after the turn: what the model takes from its parents, then its own scale.
+    fn rest(&self) -> Xform {
+        self.taken.after(&scaling(self.scale))
+    }
 }
 
 /// The objects of a file and how they are connected.
@@ -245,8 +279,8 @@ struct Objects<'a> {
     materials: HashMap<i64, Vec<i64>>,
     /// Each material's colour.
     paints: HashMap<i64, Option<Paint>>,
-    /// Each model's place in the model and its world transform, worked out once.
-    worlds: HashMap<i64, Xform>,
+    /// Each model's place in the file's world, worked out once.
+    worlds: HashMap<i64, Place>,
     tally: Tally,
 }
 
@@ -257,8 +291,8 @@ impl<'a> Objects<'a> {
 
     /// A model's own transform, as the FBX SDK documents it: `T * Roff * Rp * Rpre * R * Rpost^-1 * Rp^-1 * Soff * Sp * S *
     /// Sp^-1`.
-    fn local(&mut self, model: i64) -> Xform {
-        let Some(p) = self.props(model) else { return Xform::IDENTITY };
+    fn local(&mut self, model: i64) -> Local {
+        let Some(p) = self.props(model) else { return Local { whole: Xform::IDENTITY, turn: Xform::IDENTITY, scale: [1.0; 3] } };
         let v = |name: &str, default: [f64; 3]| p.vector(name).unwrap_or(default);
         let zero = [0.0; 3];
         let active = p.number("RotationActive").is_some_and(|a| a != 0.0);
@@ -269,20 +303,21 @@ impl<'a> Objects<'a> {
         let (pre, post) = if active { (v("PreRotation", zero), v("PostRotation", zero)) } else { (zero, zero) };
         let (rp, sp) = (v("RotationPivot", zero), v("ScalingPivot", zero));
         let back = |p: [f64; 3]| Xform::translation(p.map(|c| -c));
-        chain(&[
+        // the inverse of the post-rotation: its turns undone in the opposite order
+        let turn = chain(&[euler(pre, 0.0), euler(v("Lcl Rotation", zero), order), euler(post.map(|c| -c), 5.0)]);
+        let scale = v("Lcl Scaling", [1.0; 3]);
+        let whole = chain(&[
             Xform::translation(v("Lcl Translation", zero)),
             Xform::translation(v("RotationOffset", zero)),
             Xform::translation(rp),
-            euler(pre, 0.0),
-            euler(v("Lcl Rotation", zero), order),
-            // the inverse of the post-rotation: its turns undone in the opposite order
-            euler(post.map(|c| -c), 5.0),
+            turn,
             back(rp),
             Xform::translation(v("ScalingOffset", zero)),
             Xform::translation(sp),
-            scaling(v("Lcl Scaling", [1.0; 3])),
+            scaling(scale),
             back(sp),
-        ])
+        ]);
+        Local { whole, turn, scale }
     }
 
     /// Where a model's geometry goes in its own coordinates: its geometric offset, which its children do not take.
@@ -298,7 +333,7 @@ impl<'a> Objects<'a> {
     /// A model's transform in the file's world, through its parents.
     fn world(&mut self, model: i64) -> Result<Xform, IoError> {
         if let Some(w) = self.worlds.get(&model) {
-            return Ok(*w);
+            return Ok(w.whole);
         }
         // the line of parents up to the top, or to the first whose world is known
         let (mut line, mut at, mut above) = (vec![model], model, None);
@@ -315,33 +350,39 @@ impl<'a> Objects<'a> {
         }
         for &m in line.iter().rev() {
             let local = self.local(m);
-            let w = match above {
-                Some(parent) => {
-                    self.check_inherit(m, &parent);
-                    parent.after(&local)
-                }
-                None => local,
+            let place = match above {
+                Some(parent) => self.inherit(m, &parent, &local),
+                None => Place { whole: local.whole, turn: local.turn, taken: Xform::IDENTITY, scale: local.scale },
             };
-            self.worlds.insert(m, w);
-            above = Some(w);
+            self.worlds.insert(m, place);
+            above = Some(place);
         }
-        Ok(above.unwrap_or(Xform::IDENTITY))
+        Ok(above.map_or(Xform::IDENTITY, |p| p.whole))
     }
 
-    /// Counts a model that takes its parent's scale another way than as part of the parent's transform (`InheritType` 0,
-    /// RrSs: not sheared by it; 2, Rrs: not scaled by it), when the parent's transform makes that a difference.
-    fn check_inherit(&mut self, model: i64, parent: &Xform) {
-        let Some(kind) = self.props(model).and_then(|p| p.number("InheritType")) else { return };
-        let (lens, square) = stretch(parent);
-        let even = lens.iter().all(|l| (l - lens[0]).abs() <= 1e-9 * lens[0].max(1.0));
-        let differs = match kind as i64 {
-            0 => !(even && square),
-            2 => !(square && lens.iter().all(|l| (l - 1.0).abs() <= 1e-9)),
-            _ => false,
+    /// A model's place under its parent's, as the FBX SDK's documentation computes it for the model's `InheritType`: the
+    /// parent's turn, then the model's own turn and scale, with the parent's shear and scale (from the parent's place taken
+    /// apart) where the type puts them. The model's translation and pivots are placed by the parent's whole transform.
+    fn inherit(&mut self, model: i64, parent: &Place, local: &Local) -> Place {
+        // a model or template that does not say takes the SDK's default, RrSs
+        let kind = self.props(model).and_then(|p| p.number("InheritType")).unwrap_or(0.0);
+        let taken = if kind == 1.0 {
+            // RSrs: the parent's shear and scale before the model's turn, so a turned child of an unevenly scaled parent
+            // shears
+            transposed(&local.turn).after(&parent.rest()).after(&local.turn)
+        } else if kind == 2.0 {
+            // Rrs: all of it but the parent's own scale
+            parent.taken
+        } else {
+            if kind != 0.0 {
+                self.tally.inherit.insert(model);
+            }
+            // RrSs: the parent's shear and scale after the model's turn, so it does not shear
+            parent.rest()
         };
-        if differs {
-            self.tally.inherit.insert(model);
-        }
+        let turn = parent.turn.after(&local.turn);
+        let at = Xform::translation(parent.whole.apply(local.whole.origin()));
+        Place { whole: chain(&[at, turn, taken, scaling(local.scale)]), turn, taken, scale: local.scale }
     }
 }
 
@@ -395,9 +436,10 @@ impl MeshImporter for Fbx {
         &["fbx"]
     }
 
-    /// The meshes in place, in metres, in the file's own axes.
+    /// The meshes in place, in metres, in the file's own axes; only images embedded in the file are read (there is no folder
+    /// to find the others in).
     fn import(&self, bytes: &[u8]) -> Result<Mesh, IoError> {
-        read(bytes).map(|r| r.mesh)
+        read(bytes, None).map(|r| r.mesh)
     }
 }
 
@@ -413,9 +455,45 @@ fn tree(bytes: &[u8]) -> Result<Tree, IoError> {
     }
 }
 
+/// The average colours of the texture images read so far, so an image that several textures show is decoded once: one
+/// embedded in the file by the video that holds it, a file by its path.
+struct Images<'f> {
+    /// The FBX file's folder, where the images it does not hold are looked for (None: only embedded ones are read).
+    folder: Option<&'f Path>,
+    embedded: HashMap<i64, Option<Paint>>,
+    files: HashMap<PathBuf, Option<Paint>>,
+}
+
+impl<'f> Images<'f> {
+    fn new(folder: Option<&'f Path>) -> Self {
+        Images { folder, embedded: HashMap::new(), files: HashMap::new() }
+    }
+
+    /// The colour a texture's image averages to: the image its video (with its id) holds, a file embedded in the FBX, or
+    /// else the file its relative name gives in the FBX file's folder or a folder inside it.
+    fn colour(&mut self, texture: NodeHandle, video: Option<(i64, NodeHandle)>) -> Option<Paint> {
+        let embedded = video.and_then(|(v, node)| {
+            *self
+                .embedded
+                .entry(v)
+                .or_insert_with(|| image_io::average_colour(node.first_child_by_name("Content")?.attributes().first()?.get_binary()?))
+        });
+        embedded.or_else(|| {
+            let folder = self.folder?;
+            let name = [Some(texture), video.map(|(_, node)| node)]
+                .into_iter()
+                .flatten()
+                .find_map(|n| text(n.first_child_by_name("RelativeFilename")?.attributes().first()).filter(|t| !t.trim().is_empty()))?;
+            let path = image_io::texture_path(folder, name)?;
+            *self.files.entry(path).or_insert_with_key(|path| image_io::texture_file_colour(folder, path))
+        })
+    }
+}
+
 /// Reads an FBX file (see the module's notes): its meshes put in place, in metres and in its own axes, the basis that turns
-/// those to Z-up, and what was not read.
-pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
+/// those to Z-up, and what was not read. Texture images the file does not hold are looked for in `folder` (the file's own)
+/// and the folders inside it.
+pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<Read, IoError> {
     let tree = tree(bytes)?;
     let root = tree.root();
     let mut notes = Vec::new();
@@ -432,8 +510,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     };
     let kind = |n: &NodeHandle| text(n.attributes().get(2)).unwrap_or("").to_string();
     let (models, materials) = (by_id("Model"), by_id("Material"));
-    // a layered texture stands where a texture would
-    let textures: HashSet<i64> = by_id("Texture").into_keys().chain(by_id("LayeredTexture").into_keys()).collect();
+    let (textures, layered, videos) = (by_id("Texture"), by_id("LayeredTexture"), by_id("Video"));
     let geometries: Vec<(i64, NodeHandle)> =
         objects.children_by_name("Geometry").filter_map(|n| Some((id(n.attributes().first())?, n))).collect();
     let geometry_ids: HashSet<i64> = geometries.iter().map(|(g, _)| *g).collect();
@@ -442,9 +519,10 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     let mut parents = HashMap::new();
     let mut placed_by: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut model_materials: HashMap<i64, Vec<i64>> = HashMap::new();
-    let mut textured = HashSet::new();
-    // textures on a material's other properties (NormalMap, SpecularColor...), and the names of those properties
-    let (mut other_textures, mut other_properties) = (HashSet::new(), BTreeSet::new());
+    // each material's diffuse texture, and each texture's video (which holds its image or names its file)
+    let (mut diffuse, mut video_of) = (HashMap::new(), HashMap::new());
+    // textures on a material's other properties (NormalMap, SpecularColor...), with the property's name
+    let mut other_textures = HashSet::new();
     for c in root.first_child_by_name("Connections").iter().flat_map(|c| c.children_by_name("C")) {
         let a = c.attributes();
         let (Some(child), Some(parent)) = (id(a.get(1)), id(a.get(2))) else { continue };
@@ -458,30 +536,58 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
                     model_materials.entry(parent).or_default().push(child);
                 }
             }
-            Some("OP") if textures.contains(&child) && materials.contains_key(&parent) => match text(a.get(3)) {
-                Some("DiffuseColor") => {
-                    textured.insert(parent);
+            Some("OO") if videos.contains_key(&child) && textures.contains_key(&parent) => {
+                video_of.entry(parent).or_insert(child);
+            }
+            // a layered texture stands where a texture would
+            Some("OP") if (textures.contains_key(&child) || layered.contains_key(&child)) && materials.contains_key(&parent) => {
+                match text(a.get(3)) {
+                    Some("DiffuseColor") => {
+                        diffuse.entry(parent).or_insert(child);
+                    }
+                    property => {
+                        other_textures.insert((child, parent, property.unwrap_or("unnamed")));
+                    }
                 }
-                property => {
-                    other_textures.insert((child, parent));
-                    other_properties.insert(property.unwrap_or("unnamed"));
-                }
-            },
+            }
             _ => {}
         }
     }
     let material_template = template(root, "Material");
-    let paints = materials
-        .iter()
-        .map(|(&m, &node)| {
-            // the material's own colour, in either name, before its template's
-            let rgb = [Props::of(node, None), Props { own: material_template, template: None }]
-                .iter()
-                .find_map(|p| p.vector("DiffuseColor").or_else(|| p.vector("Diffuse")));
-            let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-            (m, rgb.map(|v| Paint::from(v.map(c))))
-        })
-        .collect();
+    // only the materials a model shows are read and their textures named
+    let shown: HashSet<i64> = model_materials.values().flatten().copied().collect();
+    other_textures.retain(|(_, m, _)| shown.contains(m));
+    // the materials whose diffuse texture's image gave a colour, gave none, or is layered
+    let mut images = Images::new(folder);
+    let (mut averaged, mut unread, mut layers) = (0, 0, 0);
+    let mut paints = HashMap::new();
+    for (&m, &node) in materials.iter().filter(|(m, _)| shown.contains(m)) {
+        // the material's own colour, in either name, before its template's
+        let rgb = [Props::of(node, None), Props { own: material_template, template: None }]
+            .iter()
+            .find_map(|p| p.vector("DiffuseColor").or_else(|| p.vector("Diffuse")));
+        let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let own = rgb.map(|v| Paint::from(v.map(c)));
+        let paint = match diffuse.get(&m).map(|t| (*t, textures.get(t))) {
+            None => own,
+            // a layered texture's layers are not read
+            Some((_, None)) => {
+                layers += 1;
+                own
+            }
+            Some((t, Some(&texture))) => {
+                let video = video_of.get(&t).and_then(|v| Some((*v, *videos.get(v)?)));
+                let image = images.colour(texture, video);
+                if image.is_some() {
+                    averaged += 1;
+                } else {
+                    unread += 1;
+                }
+                image.or(own)
+            }
+        };
+        paints.insert(m, paint);
+    }
     let mut objs = Objects {
         models,
         model_template: template(root, "Model"),
@@ -562,10 +668,24 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     say(n, format!("{} (joints and weights; the mesh is read in the pose it was bound in)", count(n, "skin", "skins")));
     let n = deformers("BlendShape");
     say(n, format!("{} (targets; the base mesh is read)", count(n, "blend shape", "blend shapes")));
-    let n = textured.len();
-    say(n, format!("{} (faces show the material's diffuse colour)", count(n, "material's image texture", "materials' image textures")));
-    let n = other_textures.len();
-    let names = other_properties.into_iter().collect::<Vec<_>>().join(", ");
+    let image_textures = |n: usize| count(n, "material's image texture", "materials' image textures");
+    say(averaged, format!("{} (faces show each image's average colour)", image_textures(averaged)));
+    say(
+        unread,
+        format!(
+            "{} neither embedded nor found beside the file, or not readable (faces show the material's diffuse colour)",
+            image_textures(unread)
+        ),
+    );
+    say(
+        layers,
+        format!(
+            "{} (faces show the material's diffuse colour)",
+            count(layers, "material's layered texture", "materials' layered textures")
+        ),
+    );
+    let n = other_textures.iter().map(|(t, m, _)| (t, m)).collect::<HashSet<_>>().len();
+    let names = other_textures.iter().map(|(_, _, p)| *p).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
     say(n, format!("{} other than diffuse ({names})", count(n, "material texture", "material textures")));
     for (k, n) in other_kinds {
         say(n, count(n, &format!("geometry of type {k}"), &format!("geometries of type {k}")));
@@ -576,10 +696,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, IoError> {
     }
     let n = objs.tally.inherit.len();
     if n > 0 {
-        notes.push(format!(
-            "{} a scaled parent's scale in a way Daedalus does not follow (FBX's RrSs or Rrs), read as if it took it whole",
-            count(n, "model takes", "models take")
-        ));
+        notes.push(format!("{} an InheritType other than FBX's three, read as its default (RrSs)", count(n, "model names", "models name")));
     }
     Ok(Read { mesh, basis, skipped, notes })
 }
@@ -690,7 +807,7 @@ mod tests {
         // Y up (the usual): (x, y, z) -> (x, -z, y)
         let y = with_axes(1, 1);
         assert_eq!(Fbx.import(&binary(&y)).unwrap().positions[0], [1.0, 2.0, 5.0], "the importer leaves the points alone");
-        assert_eq!(read(&binary(&y)).unwrap().basis, Some([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]));
+        assert_eq!(read(&binary(&y), None).unwrap().basis, Some([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]));
         assert_eq!(first_point(&y, crate::UpAxis::File), [1.0, -5.0, 2.0]);
         // Z up stays; -Y up: (x, y, z) -> (x, z, -y)
         assert_eq!(first_point(&with_axes(2, 1), crate::UpAxis::File), [1.0, 2.0, 5.0]);
@@ -709,7 +826,7 @@ mod tests {
     #[test]
     fn a_file_that_names_no_up_axis_is_read_as_z_up() {
         let none = with_unit(100.0);
-        assert_eq!(read(&binary(&none)).unwrap().basis, None);
+        assert_eq!(read(&binary(&none), None).unwrap().basis, None);
         assert_eq!(first_point(&none, crate::UpAxis::File), [0.0, 0.0, 0.0]);
         // up and right along one line (a broken file) names nothing
         let bad = tree_v7400! {
@@ -719,7 +836,7 @@ mod tests {
                 PolygonVertexIndex: [vec![0i32, 1, -3]] {}
             } }
         };
-        assert_eq!(read(&binary(&bad)).unwrap().basis, None);
+        assert_eq!(read(&binary(&bad), None).unwrap().basis, None);
     }
 
     /// An FBX file being built: global settings (an FBX unit is a metre), objects and connections.
@@ -843,8 +960,29 @@ mod tests {
             self.tree.append_attribute(c, property);
         }
 
+        /// A texture on the diffuse colour of material `material`.
+        fn texture(&mut self, id: i64, material: i64) -> NodeId {
+            let t = self.object("Texture", id, "", &[]);
+            self.connect_property(id, material, "DiffuseColor");
+            t
+        }
+
+        /// A video of the texture `texture` (which holds its image or names its file).
+        fn video(&mut self, id: i64, texture: i64) -> NodeId {
+            let v = self.object("Video", id, "Clip", &[]);
+            self.connect(id, texture);
+            v
+        }
+
+        /// A node `name` under `node` with the one value `value`.
+        fn value(&mut self, node: NodeId, name: &str, value: impl Into<AttributeValue>) {
+            let n = self.tree.append_new(node, name);
+            self.tree.append_attribute(n, value);
+        }
+
+        /// The file read with no folder to look for texture images in.
         fn read(&self) -> Read {
-            read(&binary(&self.tree)).unwrap()
+            read(&binary(&self.tree), None).unwrap()
         }
 
         fn points(&self) -> Vec<[f64; 3]> {
@@ -1006,29 +1144,92 @@ mod tests {
         f.connect(10, 11);
         f.connect(11, 10);
         f.connect(1, 10);
-        let Err(IoError::Parse(e)) = read(&binary(&f.tree)) else { panic!("refused") };
+        let Err(IoError::Parse(e)) = read(&binary(&f.tree), None) else { panic!("refused") };
         assert!(e.contains("nest too deep"), "{e}");
     }
 
+    /// The triangle on model 11, moved 1 along X and turned 45 about Z, under model 10 scaled (2, 1, 1); model 11's
+    /// `InheritType` is `inherit` when it names one, and the models' template's `template` when given.
+    fn under_an_unevenly_scaled_parent(inherit: Option<f64>, template: Option<f64>) -> Read {
+        let mut f = File::new();
+        if let Some(t) = template {
+            f.template("Model", &[("InheritType", &[t])]);
+        }
+        f.triangle(1);
+        f.model(10, &[("Lcl Scaling", &[2.0, 1.0, 1.0])]);
+        let moved: Props = &[("Lcl Translation", &[1.0, 0.0, 0.0]), ("Lcl Rotation", &[0.0, 0.0, 45.0])];
+        let (mut props, kind) = (moved.to_vec(), inherit.map(|k| [k]));
+        if let Some(k) = &kind {
+            props.push(("InheritType", k));
+        }
+        f.model(11, &props);
+        f.connect(11, 10);
+        f.connect(1, 11);
+        f.read()
+    }
+
     #[test]
-    fn a_model_that_takes_a_scaled_parents_scale_another_way_is_named() {
-        let named = |parent_scale: [f64; 3], inherit: f64| {
-            let mut f = File::new();
-            f.triangle(1);
-            f.model(10, &[("Lcl Scaling", &parent_scale)]);
-            f.model(11, &[("Lcl Rotation", &[0.0, 0.0, 45.0]), ("InheritType", &[inherit])]);
-            f.connect(11, 10);
-            f.connect(1, 11);
-            f.read().notes
+    fn a_turned_child_of_an_unevenly_scaled_parent_shears_only_when_it_takes_the_scale_before_its_turn() {
+        let h = 0.5f64.sqrt();
+        // every way the move is scaled by the parent: (1, 0, 0) to (2, 0, 0)
+        let corners = |r: Read| {
+            assert!(r.notes.is_empty(), "{:?}", r.notes);
+            close(r.mesh.positions[0], [2.0, 0.0, 0.0]);
+            [1, 2].map(|i| r.mesh.positions[i])
         };
-        let note =
-            ["1 model takes a scaled parent's scale in a way Daedalus does not follow (FBX's RrSs or Rrs), read as if it took it whole"];
-        // RrSs differs under a parent scaled unevenly, Rrs under any scale; RSrs is the usual way
-        assert_eq!(named([2.0, 1.0, 1.0], 0.0), note);
-        assert!(named([2.0, 2.0, 2.0], 0.0).is_empty());
-        assert_eq!(named([2.0, 2.0, 2.0], 2.0), note);
-        assert!(named([1.0, 1.0, 1.0], 2.0).is_empty());
-        assert!(named([2.0, 1.0, 1.0], 1.0).is_empty());
+        // RSrs: (2 1 1) * Rz(45), so the sides (2h, h) and (-2h, h) are not at right angles; a template can say so
+        for (inherit, template) in [(Some(1.0), None), (None, Some(1.0))] {
+            let [a, b] = corners(under_an_unevenly_scaled_parent(inherit, template));
+            close(a, [2.0 + 2.0 * h, h, 0.0]);
+            close(b, [2.0 - 2.0 * h, h, 0.0]);
+        }
+        // RrSs, the default: Rz(45) * (2 1 1), the scale along the child's own axes: sides (2h, 2h) and (-h, h), square
+        for (inherit, template) in [(Some(0.0), None), (None, None), (Some(0.0), Some(1.0))] {
+            let [a, b] = corners(under_an_unevenly_scaled_parent(inherit, template));
+            close(a, [2.0 + 2.0 * h, 2.0 * h, 0.0]);
+            close(b, [2.0 - h, h, 0.0]);
+        }
+        // Rrs: Rz(45), the parent's scale left out: sides (h, h) and (-h, h)
+        let [a, b] = corners(under_an_unevenly_scaled_parent(Some(2.0), None));
+        close(a, [2.0 + h, h, 0.0]);
+        close(b, [2.0 - h, h, 0.0]);
+        // a type FBX does not have is read as the default, and named
+        let r = under_an_unevenly_scaled_parent(Some(7.0), None);
+        close(r.mesh.positions[1], [2.0 + 2.0 * h, 2.0 * h, 0.0]);
+        assert_eq!(r.notes, ["1 model names an InheritType other than FBX's three, read as its default (RrSs)"]);
+    }
+
+    #[test]
+    fn a_line_of_models_that_take_the_scale_after_their_turns_keeps_every_turn_and_never_shears() {
+        // scaled (2, 1, 1), then turned 45 about Z twice: Rz(90) * (2 1 1), where RSrs would give (2 1 1) * Rz(90)
+        let mut f = File::new();
+        f.triangle(1);
+        f.model(10, &[("Lcl Scaling", &[2.0, 1.0, 1.0])]);
+        f.model(11, &[("Lcl Rotation", &[0.0, 0.0, 45.0])]);
+        f.model(12, &[("Lcl Rotation", &[0.0, 0.0, 45.0])]);
+        f.connect(11, 10);
+        f.connect(12, 11);
+        f.connect(1, 12);
+        let p = f.points();
+        close(p[1], [0.0, 2.0, 0.0]);
+        close(p[2], [-1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_model_that_takes_no_scale_from_its_parent_still_takes_its_grandparents() {
+        // the grandparent scaled (1, 3, 1), the parent 2 (RSrs), the child turned 90 about Z (Rrs): Rz(90) * (1 3 1), the
+        // parent's 2 left out
+        let mut f = File::new();
+        f.triangle(1);
+        f.model(10, &[("Lcl Scaling", &[1.0, 3.0, 1.0])]);
+        f.model(11, &[("Lcl Scaling", &[2.0, 2.0, 2.0]), ("InheritType", &[1.0])]);
+        f.model(12, &[("Lcl Rotation", &[0.0, 0.0, 90.0]), ("InheritType", &[2.0])]);
+        f.connect(11, 10);
+        f.connect(12, 11);
+        f.connect(1, 12);
+        let p = f.points();
+        close(p[1], [0.0, 1.0, 0.0]);
+        close(p[2], [-3.0, 0.0, 0.0]);
     }
 
     /// Two triangles (one polygon of two corners between them, which is passed over but counted) on model 10, with a red and a
@@ -1071,35 +1272,179 @@ mod tests {
         assert_eq!(colours(&f), [green; 2]);
     }
 
-    #[test]
-    fn a_diffuse_texture_is_named_and_the_material_colour_kept() {
-        let mut f = painted("AllSame", vec![0]);
-        f.object("Texture", 30, "", &[]);
-        f.connect_property(30, 20, "DiffuseColor");
-        let r = f.read();
-        assert_eq!(r.mesh.color_of(0), Some(Paint::from([255, 0, 0])));
-        assert_eq!(r.skipped, ["1 material's image texture (faces show the material's diffuse colour)"]);
+    const AVERAGED: &str = "1 material's image texture (faces show each image's average colour)";
+    const UNREAD: &str =
+        "1 material's image texture neither embedded nor found beside the file, or not readable (faces show the material's diffuse colour)";
+
+    /// A 3 x 1 PNG: red, blue and a green that is wholly transparent, which average to purple.
+    fn purple_png() -> Vec<u8> {
+        let pixels = vec![255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 0];
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(3, 1, pixels).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+        png.into_inner()
+    }
+
+    fn purple() -> Option<Paint> {
+        Some(Paint::from([128, 0, 128]))
+    }
+
+    fn red() -> Option<Paint> {
+        Some(Paint::from([255, 0, 0]))
     }
 
     #[test]
-    fn a_texture_on_another_material_property_is_named() {
-        // a normal map, and a layered texture on the specular colour, beside a diffuse texture
+    fn a_diffuse_texture_embedded_in_the_file_shows_its_images_average_colour() {
         let mut f = painted("AllSame", vec![0]);
-        f.object("Texture", 30, "", &[]);
+        let t = f.texture(30, 20);
+        f.value(t, "RelativeFilename", "tex/missing.png");
+        let v = f.video(40, 30);
+        f.value(v, "Content", purple_png());
+        // the importer, given the bytes alone, reads it
+        assert_eq!(Fbx.import(&binary(&f.tree)).unwrap().color_of(0), purple());
+        let r = f.read();
+        assert_eq!(r.mesh.color_of(0), purple());
+        assert_eq!(r.skipped, [AVERAGED]);
+        // what a video holds that is no image Daedalus reads leaves the material's colour, and is named
+        let mut f = painted("AllSame", vec![0]);
+        f.texture(30, 20);
+        let v = f.video(40, 30);
+        f.value(v, "Content", b"not an image".to_vec());
+        let r = f.read();
+        assert_eq!(r.mesh.color_of(0), red());
+        assert_eq!(r.skipped, [UNREAD]);
+    }
+
+    #[test]
+    fn a_diffuse_textures_file_is_read_from_the_fbx_files_folder_down() {
+        let dir = std::env::temp_dir().join(format!("daedalus-fbx-texture-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tex")).unwrap();
+        std::fs::write(dir.join("tex/brick red.png"), purple_png()).unwrap();
+        // the file named on the texture, or else on its video
+        let on_texture = |name: &str| {
+            let mut f = painted("AllSame", vec![0]);
+            let t = f.texture(30, 20);
+            f.value(t, "RelativeFilename", name);
+            f.video(40, 30);
+            binary(&f.tree)
+        };
+        let mut f = painted("AllSame", vec![0]);
+        f.texture(30, 20);
+        let v = f.video(40, 30);
+        f.value(v, "RelativeFilename", "tex/brick red.png");
+        for bytes in [on_texture(r"tex\brick red.png"), on_texture("./tex/brick red.png"), binary(&f.tree)] {
+            let r = read(&bytes, Some(&dir)).unwrap();
+            assert_eq!(r.mesh.color_of(0), purple());
+            assert_eq!(r.skipped, [AVERAGED]);
+        }
+        // opened through its path, the file's own folder is where the image is looked for
+        let path = dir.join("m.fbx");
+        std::fs::write(&path, on_texture("tex/brick red.png")).unwrap();
+        assert_eq!(crate::import_mesh(&path).unwrap().color_of(0), purple());
+        let opened = crate::open_scene_read(&path, crate::UpAxis::File).unwrap();
+        assert_eq!(opened.scene.root.mesh.color_of(0), purple());
+        assert_eq!(opened.skipped, [AVERAGED]);
+        // missing, above the folder, named by an absolute path, or with no folder to look in: the material's own colour
+        let (inner, absolute) = (dir.join("tex"), dir.join("tex/brick red.png").to_string_lossy().into_owned());
+        for (folder, name) in [
+            (Some(&dir), "tex/missing.png"),
+            (Some(&inner), "../tex/brick red.png"),
+            (Some(&inner), absolute.as_str()),
+            (None, "tex/brick red.png"),
+        ] {
+            let r = read(&on_texture(name), folder.map(PathBuf::as_path)).unwrap();
+            assert_eq!(r.mesh.color_of(0), red(), "{name}");
+            assert_eq!(r.skipped, [UNREAD], "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_diffuse_texture_whose_image_is_nowhere_keeps_the_material_colour_and_is_named() {
+        let mut f = painted("AllSame", vec![0]);
+        f.texture(30, 20);
+        let r = f.read();
+        assert_eq!(r.mesh.color_of(0), red());
+        assert_eq!(r.skipped, [UNREAD]);
+    }
+
+    #[test]
+    fn layered_textures_and_textures_on_other_material_properties_are_named() {
+        // a normal map, a layered texture on the specular colour and one on the diffuse colour, beside a diffuse texture
+        let mut f = painted("AllSame", vec![0]);
+        f.texture(30, 20);
         f.object("Texture", 31, "", &[]);
         f.object("LayeredTexture", 32, "", &[]);
-        f.connect_property(30, 20, "DiffuseColor");
+        f.object("LayeredTexture", 33, "", &[]);
         f.connect_property(31, 20, "NormalMap");
         f.connect_property(32, 21, "SpecularColor");
+        f.connect_property(33, 21, "DiffuseColor");
         let r = f.read();
-        assert_eq!(r.mesh.color_of(0), Some(Paint::from([255, 0, 0])));
+        assert_eq!(r.mesh.color_of(0), red());
         assert_eq!(
             r.skipped,
             [
-                "1 material's image texture (faces show the material's diffuse colour)",
+                UNREAD,
+                "1 material's layered texture (faces show the material's diffuse colour)",
                 "2 material textures other than diffuse (NormalMap, SpecularColor)"
             ]
         );
+    }
+
+    #[test]
+    fn an_image_that_several_textures_show_is_read_once() {
+        let dir = std::env::temp_dir().join(format!("daedalus-fbx-shared-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tex")).unwrap();
+        std::fs::write(dir.join("tex/a.png"), purple_png()).unwrap();
+        // materials 20 and 21 each have a texture on the one video that holds the image; 22 and 23 each a texture that
+        // names the one file, in two spellings
+        let mut f = painted("AllSame", vec![0]);
+        for m in [22, 23] {
+            f.object("Material", m, "", &[]);
+            f.connect(m, 10);
+        }
+        f.texture(30, 20);
+        f.texture(31, 21);
+        let v = f.video(40, 30);
+        f.connect(40, 31);
+        f.value(v, "Content", purple_png());
+        for (texture, material, name) in [(32, 22, "tex/a.png"), (33, 23, r".\tex\a.png")] {
+            let t = f.texture(texture, material);
+            f.value(t, "RelativeFilename", name);
+        }
+        let bytes = binary(&f.tree);
+        let r = read(&bytes, Some(&dir)).unwrap();
+        assert_eq!(r.mesh.color_of(0), purple());
+        assert_eq!(r.skipped, ["4 materials' image textures (faces show each image's average colour)"]);
+        // the four textures decode two images: the video's and the file
+        let tree = tree(&bytes).unwrap();
+        let objects = tree.root().first_child_by_name("Objects").unwrap();
+        let node = |name: &str, n: i64| objects.children_by_name(name).find(|o| id(o.attributes().first()) == Some(n)).unwrap();
+        let mut images = Images::new(Some(&dir));
+        let held = Some((40, node("Video", 40)));
+        for (texture, video) in [(30, held), (31, held), (32, None), (33, None)] {
+            assert_eq!(images.colour(node("Texture", texture), video), purple(), "{texture}");
+        }
+        assert_eq!((images.embedded.len(), images.files.len()), (1, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_material_no_model_shows_is_neither_read_nor_named() {
+        // material 22 has an embedded image on its diffuse colour and a normal map, 23 a layered diffuse texture; no model
+        // shows either
+        let mut f = painted("AllSame", vec![0]);
+        f.object("Material", 22, "", &[]);
+        f.object("Material", 23, "", &[]);
+        f.texture(30, 22);
+        let v = f.video(40, 30);
+        f.value(v, "Content", purple_png());
+        f.object("Texture", 31, "", &[]);
+        f.connect_property(31, 22, "NormalMap");
+        f.object("LayeredTexture", 32, "", &[]);
+        f.connect_property(32, 23, "DiffuseColor");
+        let r = f.read();
+        assert_eq!(r.mesh.color_of(0), red());
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
     }
 
     #[test]
@@ -1217,7 +1562,7 @@ Connections:  {
 
     #[test]
     fn the_text_form_is_read_as_the_binary_form_is() {
-        let r = read(TEXT.as_bytes()).unwrap();
+        let r = read(TEXT.as_bytes(), None).unwrap();
         assert_eq!(r.mesh.faces, vec![vec![0, 1, 2, 3]]);
         for (p, want) in r.mesh.positions.iter().zip([[0.0, 0.0, 2.5], [1.0, 0.0, 2.5], [1.0, 1.5, 2.5], [0.0, 1.5, 2.5]]) {
             close(*p, want);
@@ -1232,16 +1577,43 @@ Connections:  {
         assert_eq!(m.faces.len(), 1);
     }
 
+    /// Base64, as the text form writes an embedded file.
+    fn base64_of(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut text = String::new();
+        for group in bytes.chunks(3) {
+            let n = group.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+            for i in 0..4 {
+                text.push(if i <= group.len() { char::from(DIGITS[(n >> (18 - 6 * i) & 63) as usize]) } else { '=' });
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn an_image_embedded_in_the_text_form_is_read_as_the_binary_forms_is() {
+        let png = base64_of(&purple_png());
+        // cut in two strings, as long ones are
+        let (a, b) = png.split_at(png.len() / 2);
+        let text = TEXT
+            .replace("\"aGVsbG8=\"", &format!("\"{a}\",\n\"{b}\""))
+            .replace("\tVideo: 40", "\tTexture: 30, \"Texture::Image\", \"\" {\n\t}\n\tVideo: 40")
+            .replace("\tC: \"OO\",20,10\n", "\tC: \"OO\",20,10\n\tC: \"OO\",40,30\n\tC: \"OP\",30,20, \"DiffuseColor\"\n");
+        let r = read(text.as_bytes(), None).unwrap();
+        assert_eq!(r.mesh.color_of(0), purple());
+        assert_eq!(r.skipped, [AVERAGED]);
+    }
+
     #[test]
     fn text_before_version_7_and_damaged_text_are_refused() {
         let old = "; FBX 6.1.0 project file\nFBXHeaderExtension:  {\n\tFBXVersion: 6100\n}\n";
-        assert!(matches!(read(old.as_bytes()), Err(IoError::Unsupported(e)) if e.contains("before version 7")));
+        assert!(matches!(read(old.as_bytes(), None), Err(IoError::Unsupported(e)) if e.contains("before version 7")));
         // refused for its version before its body, which lays values out in a way version 7 does not (a line that
         // carries on the one before it with a comma)
         let body = "Objects:  {\n\tModel: \"Model::Cube\", \"Mesh\" {\n\t\tVertices: 0,0,0,1,0,0\n\t\t,1,1,0\n\t}\n}\n";
         let old = format!("; FBX 6.1.0 project file\nFBXHeaderExtension:  {{\n\tFBXVersion: 6100\n}}\n{body}");
-        assert!(matches!(read(old.as_bytes()), Err(IoError::Unsupported(e)) if e.contains("before version 7")));
-        let Err(IoError::Parse(e)) = read(old.replace("6100", "7400").as_bytes()) else { panic!("refused") };
+        assert!(matches!(read(old.as_bytes(), None), Err(IoError::Unsupported(e)) if e.contains("before version 7")));
+        let Err(IoError::Parse(e)) = read(old.replace("6100", "7400").as_bytes(), None) else { panic!("refused") };
         assert!(e.contains("line 8: a value where a node's name belongs"), "{e}");
         let damaged: [(&[u8], &str); 7] = [
             (b"Objects:  {\n\tGeometry: 1, \"G\", \"Mesh\" {\n", "line 3: a '{' is not closed"),
@@ -1254,7 +1626,7 @@ Connections:  {
             (b"; FBX 7.4.0 project file\n", "no objects"),
         ];
         for (bad, says) in damaged {
-            let Err(IoError::Parse(e)) = read(bad) else { panic!("{bad:?} is refused") };
+            let Err(IoError::Parse(e)) = read(bad, None) else { panic!("{bad:?} is refused") };
             assert!(e.contains(says), "{bad:?}: {e}");
         }
     }
