@@ -180,7 +180,7 @@ fn face_vertices(
 const FADED_EDGE: [f32; 4] = [0.62, 0.63, 0.66, 1.0];
 
 /// Selected edges: SketchUp's selection blue, a little deeper than the selected faces' tint so a thin line still shows it.
-const SELECTED_EDGE: [f32; 4] = [0.05, 0.33, 0.95, 1.0];
+pub const SELECTED_EDGE: [f32; 4] = [0.05, 0.33, 0.95, 1.0];
 
 /// `edges`: the mesh's edges to draw (`Mesh::visible_edges`). `selected`: edges drawn in the selection colour, as vertex
 /// pairs (lower number first), sorted.
