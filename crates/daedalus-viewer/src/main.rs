@@ -1,6 +1,7 @@
 mod boxsel;
 mod camera;
 mod cursors;
+mod edgepick;
 mod filedlg;
 mod frame;
 mod icons;
@@ -8,9 +9,11 @@ mod layersui;
 mod pieces;
 #[cfg(target_os = "linux")]
 mod portal;
+mod printui;
 mod render;
 mod settings;
 mod sheetui;
+mod slicer;
 mod stressui;
 mod text3d;
 mod theme;
@@ -104,6 +107,9 @@ struct State {
     /// The Stress Test panel is open, and the test under way (its part, picks, settings and last result).
     stress_open: bool,
     stress: Option<stressui::Stress>,
+    /// The 3D Print panel is open, and its settings and last check.
+    print_open: bool,
+    print: printui::Print,
     /// The Outliner is open; its rows, for the model state they were read at.
     outliner_open: bool,
     /// The Layers and Scenes panels are open; the name typed in them, the scene last gone to.
@@ -287,6 +293,8 @@ impl State {
             sheet_open: false,
             stress_open: false,
             stress: None,
+            print_open: false,
+            print: printui::Print::default(),
             sheet_tab: 0,
             flange_defaults: (20.0, 90.0, 0, false, false),
             fold_defaults: (false, 90.0, 10.0, 0, false),
@@ -455,6 +463,10 @@ impl State {
                     });
                 }
             }
+        }
+        // the 3D Print panel checks the new document
+        if self.print_open {
+            self.check_print();
         }
         // an import is a new, unsaved document; an opened file (with its study) or an empty one is unchanged
         self.saved = if mesh.positions.is_empty() || self.path.is_some() { self.state_key() } else { (u64::MAX, 0, 0) };
@@ -699,6 +711,9 @@ impl State {
                         Purpose::FlatDxf => {
                             path.set_extension("dxf");
                         }
+                        Purpose::CalculixDeck => {
+                            path.set_extension("inp");
+                        }
                         _ => {}
                     }
                 }
@@ -771,6 +786,20 @@ impl State {
                     Ok(()) => format!("Exported the flat pattern to {}.", short(&path)),
                     Err(e) => format!("Not exported: {e}."),
                 });
+            }
+            Purpose::CalculixDeck => {
+                // written on the stress test's own thread (a fine grid's deck takes seconds); render() says when it is done
+                let state = self.model.state();
+                let started = match &mut self.stress {
+                    Some(s) if s.state == state => s.export_calculix(path),
+                    Some(_) => Err("the model changed; click the part again to read it as it is now".into()),
+                    None => Err("pick a part in Stress Test first".into()),
+                };
+                self.message = Some(match started {
+                    Ok(()) => "Stress Test: writing the CalculiX input deck…".into(),
+                    Err(e) => format!("Not exported: {e}."),
+                });
+                self.window.request_redraw();
             }
         }
     }
@@ -945,7 +974,10 @@ impl State {
         // the ones before, so the lists add up in order: what `self.display.visible_edges()` gives, without sorting it all)
         self.sync_textures();
         let tiles: Vec<[f64; 2]> = self.model.textures().iter().map(|t| t.size).collect();
-        let by_layer: Vec<Option<[u8; 3]>> = if self.color_by_layer {
+        // 3D Print: the overhangs and thin walls painted on a copy of what is drawn (Colour by Layer steps aside while
+        // they are shown, or it would hide them)
+        let painted = if self.print_open { self.print.painted(&self.display, (self.doc, self.model.state())) } else { None };
+        let by_layer: Vec<Option<[u8; 3]>> = if self.color_by_layer && painted.is_none() {
             let layers = self.model.layers();
             let color = |l: u16| layers.get(l as usize).map_or(daedalus_core::scene::layer_color(l as usize), |x| x.color);
             shown.iter().map(|l| l.map(color)).collect()
@@ -953,7 +985,7 @@ impl State {
             Vec::new()
         };
         self.gpu.set_scene(
-            &self.display,
+            painted.as_ref().unwrap_or(&self.display),
             &self.tris,
             &self.edges,
             &highlight,
@@ -1088,7 +1120,7 @@ impl State {
             }
             let pa = self.camera.project(DVec3::from(self.display.positions[a as usize]), w, h)?;
             let pb = self.camera.project(DVec3::from(self.display.positions[b as usize]), w, h)?;
-            let d = segment_distance(self.cursor, pa, pb);
+            let d = edgepick::segment_distance(self.cursor, pa, pb);
             (d <= SNAP_RADIUS * 0.6).then_some((i, d))
         });
         let line = line.min_by(|x, y| x.1.total_cmp(&y.1)).map(|(i, _)| i);
@@ -1133,50 +1165,27 @@ impl State {
         Pointer { at: self.cursor, view: self.size(), camera: self.camera }
     }
 
-    /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
-    /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
-    /// How far along the edge `a`-`b` (0 at `a`, 1 at `b`) the mouse is: where the pick ray passes nearest to it.
-    fn edge_click_param(&self, a: u32, b: u32) -> f64 {
-        let (w, h) = self.size();
-        let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
-        let (pa, pb) = (DVec3::from(self.display.positions[a as usize]), DVec3::from(self.display.positions[b as usize]));
-        let (e, r) = (pb - pa, pa - origin);
-        let (ee, de, dr, er) = (e.dot(e), dir.dot(e), dir.dot(r), e.dot(r));
-        let denom = ee * dir.dot(dir) - de * de;
-        if denom.abs() < 1e-18 {
-            return 0.5;
+    /// The screen as the edge pick sees it: the display, its triangles and the edges drawn.
+    fn screen(&self) -> edgepick::Screen<'_> {
+        edgepick::Screen {
+            camera: &self.camera,
+            size: self.size(),
+            mesh: &self.display,
+            tris: &self.tris,
+            edges: &self.edges,
+            active_vertices: self.active_vertices,
         }
-        ((de * dr - dir.dot(dir) * er) / denom).clamp(0.0, 1.0)
     }
 
+    /// How far along the edge `a`-`b` (0 at `a`, 1 at `b`) the mouse is: where the pick ray passes nearest to it.
+    fn edge_click_param(&self, a: u32, b: u32) -> f64 {
+        self.screen().along(self.cursor, a, b)
+    }
+
+    /// The edge or loose line of the geometry being edited nearest the mouse on screen (within a few pixels), if no face
+    /// stands in front of it: what a Select click near a line takes, as in SketchUp, rather than the face behind.
     fn edge_at(&self) -> Option<[u32; 2]> {
-        let (w, h) = self.size();
-        let (origin, dir) = self.camera.ray(self.cursor.0, self.cursor.1, w, h);
-        let face_t = self.display.pick_triangles(&self.tris, origin.into(), dir.into()).map(|(_, t)| t);
-        let mut best: Option<([u32; 2], f32)> = None;
-        for &(a, b) in &self.edges {
-            if a >= self.active_vertices || b >= self.active_vertices {
-                continue;
-            }
-            let (pa, pb) = (DVec3::from(self.display.positions[a as usize]), DVec3::from(self.display.positions[b as usize]));
-            let (Some(sa), Some(sb)) = (self.camera.project(pa, w, h), self.camera.project(pb, w, h)) else { continue };
-            let d = segment_distance(self.cursor, sa, sb);
-            if d > EDGE_PICK_RADIUS * self.window.scale_factor() as f32 || best.is_some_and(|(_, bd)| d >= bd) {
-                continue;
-            }
-            // the point of the edge under the mouse must not be hidden by a face nearer the eye (its own faces are at the
-            // same depth, so they do not hide it)
-            let (dx, dy) = (sb.0 - sa.0, sb.1 - sa.1);
-            let l2 = dx * dx + dy * dy;
-            let s = if l2 > 0.0 { (((self.cursor.0 - sa.0) * dx + (self.cursor.1 - sa.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            let q = pa + (pb - pa) * s as f64;
-            let depth = (q - origin).dot(dir);
-            if face_t.is_some_and(|t| depth > t * 1.001 + 1e-3 * (1.0 + depth.abs())) {
-                continue;
-            }
-            best = Some(([a.min(b), a.max(b)], d));
-        }
-        best.map(|(e, _)| e)
+        self.screen().edge_at(self.cursor, EDGE_PICK_RADIUS * self.window.scale_factor() as f32)
     }
 
     /// What Entity Info shows about the selection (worked out again only when the model or the selection changed).
@@ -2532,6 +2541,30 @@ impl State {
         self.refresh();
     }
 
+    /// 3D Print: checks the model as it prints (what is shown, every group and component in place).
+    fn check_print(&mut self) {
+        self.print.check(self.document().flatten(), (self.doc, self.model.state()));
+    }
+
+    /// 3D Print's Open in OrcaSlicer: the model as 3MF, in millimetres, written into Daedalus's cache folder (named after the
+    /// document) and opened there.
+    fn open_in_slicer(&mut self) {
+        let Some(slicer) = self.print.slicer().cloned() else { return };
+        let folder = crate::slicer::folder();
+        let stem =
+            self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
+        let file = folder.join(format!("{stem}.3mf"));
+        let opts = daedalus_io::threemf::WriteOptions { units: daedalus_core::units::Units::Millimetres, name: short(&file) };
+        let opened = daedalus_io::threemf::write(&self.document(), &opts)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, bytes)).map_err(|e| e.to_string()))
+            .and_then(|()| slicer.open(&file));
+        self.message = Some(match opened {
+            Ok(()) => format!("Opening {} in OrcaSlicer.", short(&file)),
+            Err(e) => format!("Not opened in OrcaSlicer: {e}."),
+        });
+    }
+
     /// The geometry being edited, without the groups and what lies outside.
     fn display_active(&self) -> Mesh {
         match &self.readonly {
@@ -2909,19 +2942,28 @@ impl State {
                 }
                 self.refresh();
             }
-            UiAction::StressRun => {
+            UiAction::StressRun | UiAction::StressCalculix => {
                 let state = self.model.state();
+                let calculix = action == UiAction::StressCalculix;
                 if let Some(s) = &mut self.stress {
                     if s.state != state {
                         self.message = Some("Stress Test: the model changed; click the part again to read it as it is now.".into());
                     } else {
-                        match s.run(state) {
-                            Ok(()) => self.message = Some("Stress Test: solving…".into()),
-                            Err(e) => self.message = Some(format!("Stress Test: {e}.")),
-                        }
+                        let started = if calculix { s.run_calculix(state) } else { s.run(state) };
+                        self.message = Some(match started {
+                            Ok(()) if calculix => "Stress Test: CalculiX is solving…".into(),
+                            Ok(()) => "Stress Test: solving…".into(),
+                            Err(e) => format!("Stress Test: {e}."),
+                        });
                     }
                 }
                 self.window.request_redraw();
+            }
+            UiAction::StressExportCalculix => {
+                if let Some(s) = &self.stress {
+                    let name = format!("{} CalculiX.inp", s.name().replace('#', " "));
+                    self.choose(Purpose::CalculixDeck, &name);
+                }
             }
             UiAction::StressShow(show, exaggerate) => {
                 if let Some(s) = &mut self.stress {
@@ -2938,6 +2980,23 @@ impl State {
                     self.refresh();
                 }
             }
+            UiAction::PrintPanel => {
+                self.print_open = !self.print_open;
+                if self.print_open {
+                    self.print.find_slicer();
+                    self.check_print();
+                }
+                self.refresh();
+            }
+            UiAction::PrintSet(s) => {
+                self.print.set(s);
+                self.refresh();
+            }
+            UiAction::PrintCheck => {
+                self.check_print();
+                self.refresh();
+            }
+            UiAction::OpenInSlicer => self.open_in_slicer(),
             UiAction::SheetTab(t) => self.sheet_tab = t,
             UiAction::ConvertSheet(t, k, r, preset) => self.convert_sheet(t, k, r, preset),
             UiAction::ConvertReset => {
@@ -3148,17 +3207,17 @@ impl State {
     }
 
     fn render(&mut self) {
-        // the stress test's solver runs on its own thread: its result is taken here, and the window redraws while it works
-        let mut stress_done = false;
+        // the stress test's solver (or an export for CalculiX) runs on its own thread: what it leaves is taken here, and the
+        // window redraws while it works
+        let mut stress_done = None;
         if let Some(s) = &mut self.stress {
-            if s.poll() {
-                stress_done = true;
-            } else if s.running() {
+            stress_done = s.poll();
+            if stress_done.is_none() && s.running() {
                 self.window.request_redraw();
             }
         }
-        if stress_done {
-            self.message = Some("Stress Test: done.".into());
+        if let Some(said) = stress_done {
+            self.message = Some(said);
             self.refresh();
         }
         let ctx = self.egui_ctx.clone();
@@ -3253,6 +3312,8 @@ impl State {
             table_note: self.bend_table_note.clone(),
             stress_open: self.stress_open,
             stress: self.stress.as_ref().map(|s| s.view(&self.model)),
+            print_open: self.print_open,
+            print: self.print_open.then(|| self.print.view((self.doc, self.model.state()))),
             converting: self.tools.sheet.convert.as_ref().and_then(|(i, fixed, bends)| {
                 let def = self.model.instances().get(*i)?.def;
                 Some((self.model.definition(def)?.name.clone(), fixed.is_some(), bends.len()))
@@ -4335,15 +4396,6 @@ fn main() {
     let event_loop = EventLoop::<AppEvent>::with_user_event().build().expect("event loop");
     let mut app = App { proxy: event_loop.create_proxy(), scene, path, title, state: None };
     event_loop.run_app(&mut app).expect("run app");
-}
-
-/// Distance in pixels from point `p` to the segment `a`-`b` on screen.
-fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
-    ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt()
 }
 
 /// The point of segment ab nearest p.

@@ -161,17 +161,24 @@ pub enum UiAction {
     ExportFlatDxf(bool),
     ExportPartStep,
     /// Stress Test: the panel opened or shut; clicks mark supports (true) or loads; clear the supports (true) or loads; the
-    /// panel's fields; Run; show the result (and exaggerate the bend); test another part.
+    /// panel's fields; Run; Run in CalculiX and the export for it; show the result (and exaggerate the bend); test another part.
     StressPanel,
     StressPick(bool),
     StressClear(bool),
     StressSet(crate::stressui::Settings),
     StressRun,
+    StressCalculix,
+    StressExportCalculix,
     StressCase(usize),
     StressAddCase,
     StressRemoveCase,
     StressShow(bool, bool),
     StressNew,
+    /// 3D Print: the panel opened or shut; its fields; check the model again; open it in OrcaSlicer.
+    PrintPanel,
+    PrintSet(crate::printui::Settings),
+    PrintCheck,
+    OpenInSlicer,
     /// The window frame (Linux): start moving the window, maximize or restore, minimize, close.
     MoveWindow,
     ToggleMaximize,
@@ -347,6 +354,9 @@ pub struct UiView<'a> {
     /// The Stress Test panel: open, and the test under way (None: no part picked yet).
     pub stress_open: bool,
     pub stress: Option<crate::stressui::StressView>,
+    /// The 3D Print panel: open, and what it shows (None while it is shut).
+    pub print_open: bool,
+    pub print: Option<crate::printui::PrintView>,
     /// The Outliner is open, and its rows: depth, name, component, selected, open for editing.
     pub outliner_open: bool,
     pub outline: Vec<(usize, String, bool, bool, bool)>,
@@ -443,7 +453,7 @@ pub fn context_menu(ctx: &egui::Context, at: Pos2, v: &UiView, fresh: bool) -> (
 /// radius to change (applied on Enter).
 fn tray(ctx: &egui::Context, v: &UiView, actions: &mut Vec<UiAction>) {
     // wider while Component Attributes is open: its rows have three fields
-    let width = if v.sheet_open || v.stress_open {
+    let width = if v.sheet_open || v.stress_open || v.print_open {
         360.0
     } else if v.attributes_open {
         340.0
@@ -451,6 +461,22 @@ fn tray(ctx: &egui::Context, v: &UiView, actions: &mut Vec<UiAction>) {
         230.0
     };
     egui::SidePanel::right("tray").resizable(false).exact_width(width).show(ctx, |ui| {
+        if v.print_open {
+            egui::ScrollArea::vertical()
+                .id_salt("print")
+                .max_height(
+                    ui.available_height()
+                        * if v.stress_open || v.sheet_open || v.info_open || v.outliner_open || v.layers_open || v.scenes_open {
+                            0.5
+                        } else {
+                            1.0
+                        },
+                )
+                .show(ui, |ui| {
+                    crate::printui::panel(ui, v, actions);
+                });
+            ui.add_space(10.0);
+        }
         if v.stress_open {
             egui::ScrollArea::vertical()
                 .id_salt("stress")
@@ -833,6 +859,13 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                 let fabrication = "Exact solids for a fabrication shop: sheet-metal parts with true bends, other closed groups and components as solids; open surfaces and loose lines are left out. Save (STEP) keeps the whole model.";
                 if ui.button("Export STEP for Fabrication…").on_hover_text(fabrication).clicked() {
                     actions.push(UiAction::ExportStep);
+                    ui.close_menu();
+                }
+                ui.separator();
+                let mut print = v.print_open;
+                let ready = "Is the model ready for a 3D printer: the bed, the filament it takes, overhangs and thin walls; and on to the slicer";
+                if ui.checkbox(&mut print, "3D Print").on_hover_text(ready).clicked() {
+                    actions.push(UiAction::PrintPanel);
                     ui.close_menu();
                 }
             });
@@ -1323,6 +1356,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
         || v.attributes_open
         || v.sheet_open
         || v.stress_open
+        || v.print_open
     {
         tray(ctx, v, &mut actions);
     }

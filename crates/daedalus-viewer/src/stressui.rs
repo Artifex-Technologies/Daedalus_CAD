@@ -12,6 +12,11 @@
 //!
 //! Linear and static only: the material stays springy and deflections are small. Buckling, fatigue, bolts, welds and contact
 //! are not modelled; the panel says so.
+//!
+//! When CalculiX (`ccx`) is installed, the panel also runs the same cubes in it (Run in CalculiX, its result shown as our own)
+//! and exports the study as a CalculiX input deck to run elsewhere (`daedalus_fea::calculix`), with Run's limits on the number
+//! of cubes; without it the two buttons are not there. A CalculiX run or an export works on its own thread, as Run does; a
+//! stress test dropped during one (the app quits) stops CalculiX and removes its files, or lets the export finish its file.
 
 mod save;
 
@@ -20,9 +25,12 @@ use daedalus_core::halfedge::HalfEdgeMesh;
 use daedalus_core::mesh::{Mesh, Paint};
 use daedalus_core::model::Model;
 use daedalus_core::scene::Scene;
+use daedalus_fea::calculix::Stop;
 use daedalus_fea::{Load, LoadCase, Material, Part, Report, Study};
 use egui::{Color32, RichText};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 pub const DIRECTIONS: [&str; 8] =
@@ -114,19 +122,53 @@ pub struct StressView {
     pub stale: bool,
     /// The result was opened from a file and the part has changed since it was worked out.
     pub outdated: bool,
+    /// CalculiX's solver is installed: the study can be run in it and exported for it.
+    pub calculix: bool,
     /// When the part is not in the group open now (it is drawn painted, and its faces are clicked, only there): the groups and
     /// components to close and to open to get to it.
     pub elsewhere: Option<String>,
 }
 
-/// What the solver thread leaves when it is done: a report for each load case, or why not.
-type Done = Arc<Mutex<Option<Result<Vec<Report>, String>>>>;
+/// What a job's thread leaves when it is done: a run's report for each load case, or the file an export wrote; or why not.
+enum Finished {
+    Run(Result<Vec<Report>, String>),
+    Export(Result<PathBuf, String>),
+}
+
+type Done = Arc<Mutex<Option<Finished>>>;
+
+/// What a job does on its thread.
+enum Work {
+    /// Our own solver.
+    Run,
+    /// CalculiX's solver (`ccx` at this path), stopped through the `Stop` when the job is dropped.
+    Calculix(PathBuf, Arc<Stop>),
+    /// The study written as a CalculiX input deck to this file.
+    Export(PathBuf),
+}
 
 struct Job {
     progress: Arc<Mutex<(f32, String)>>,
     done: Done,
     started: Instant,
     state: u64,
+    thread: Option<JoinHandle<()>>,
+    /// A CalculiX run's stop.
+    stop: Option<Arc<Stop>>,
+    /// An export.
+    export: bool,
+}
+
+/// A job dropped before it is done (the app quits, another model is opened): our own solver's thread is left to end with the
+/// app; CalculiX is stopped and, while its files are out, waited for, so `ccx` is not left running and its folder is removed;
+/// an export is waited for, so its file is not left cut short.
+impl Drop for Job {
+    fn drop(&mut self) {
+        let wait = self.export || self.stop.as_ref().is_some_and(|s| s.stop());
+        if let (true, Some(thread)) = (wait, self.thread.take()) {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// A stress test under way: the part, its picks and settings, and the last result.
@@ -165,6 +207,8 @@ pub struct Stress {
     drawn: Option<(bool, usize, Mesh, crate::pieces::Tris)>,
     /// The part with its supports and loads painted, with its triangles.
     painted: Option<(Mesh, crate::pieces::Tris)>,
+    /// CalculiX's solver, when it is installed (looked for when the part is read).
+    calculix: Option<PathBuf>,
 }
 
 /// What a part is read as: its name, the names of the groups and components it is inside, its faces, the part and a sheet's
@@ -285,6 +329,7 @@ impl Stress {
             exaggerate: true,
             drawn: None,
             painted: None,
+            calculix: daedalus_fea::calculix::find(),
         })
     }
 
@@ -422,11 +467,8 @@ impl Stress {
         }
     }
 
-    /// Starts the solver on its own thread.
-    pub fn run(&mut self, model_state: u64) -> Result<(), String> {
-        if self.job.is_some() {
-            return Err("it is running already".into());
-        }
+    /// The study as it is set up, or what is missing for a run.
+    fn study(&self) -> Result<Study, String> {
         if self.supports.is_empty() {
             return Err("click at least one face that holds the part (a support)".into());
         }
@@ -451,27 +493,69 @@ impl Stress {
                     vec![]
                 },
                 gravity: c.gravity.then_some([0.0, 0.0, -9.80665]),
+                temperature: None,
             })
             .collect();
+        Ok(study)
+    }
+
+    /// Starts our own solver on its own thread.
+    pub fn run(&mut self, model_state: u64) -> Result<(), String> {
+        self.start(model_state, Work::Run)
+    }
+
+    /// Starts CalculiX on the study, on a thread of its own (it waits for CalculiX there).
+    pub fn run_calculix(&mut self, model_state: u64) -> Result<(), String> {
+        let ccx = self.calculix.clone().ok_or("CalculiX is not installed")?;
+        self.start(model_state, Work::Calculix(ccx, Arc::default()))
+    }
+
+    /// Starts writing the study as a CalculiX input deck to `path`, on a thread of its own (a fine grid's deck takes seconds).
+    pub fn export_calculix(&mut self, path: PathBuf) -> Result<(), String> {
+        self.start(self.state, Work::Export(path))
+    }
+
+    /// Starts a job on its own thread.
+    fn start(&mut self, model_state: u64, work: Work) -> Result<(), String> {
+        if self.job.is_some() {
+            return Err("it is running already".into());
+        }
+        let study = self.study()?;
         let part = self.part.clone();
         let progress = Arc::new(Mutex::new((0.0f32, "starting".to_string())));
         let done = Arc::new(Mutex::new(None));
         let (p, d) = (progress.clone(), done.clone());
-        std::thread::Builder::new()
+        let stop = match &work {
+            Work::Calculix(_, stop) => Some(stop.clone()),
+            _ => None,
+        };
+        let export = matches!(work, Work::Export(_));
+        let thread = std::thread::Builder::new()
             .name("stress test".into())
             .spawn(move || {
-                let r = daedalus_fea::run(&part, &study, &mut |f, what| {
+                let mut report = |f: f32, what: &str| {
                     if let Ok(mut g) = p.lock() {
                         *g = (f, what.to_string());
                     }
-                });
+                };
+                let finished = match work {
+                    Work::Run => Finished::Run(daedalus_fea::run(&part, &study, &mut report)),
+                    Work::Calculix(ccx, stop) => Finished::Run(daedalus_fea::calculix::run(&part, &study, &ccx, &stop, &mut report)),
+                    Work::Export(path) => Finished::Export(
+                        daedalus_fea::calculix::deck(&part, &study, &mut report)
+                            .and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()))
+                            .map(|()| path),
+                    ),
+                };
                 if let Ok(mut g) = d.lock() {
-                    *g = Some(r);
+                    *g = Some(finished);
                 }
             })
             .map_err(|e| format!("could not start the solver: {e}"))?;
-        self.error = None;
-        self.job = Some(Job { progress, done, started: Instant::now(), state: model_state });
+        if !export {
+            self.error = None;
+        }
+        self.job = Some(Job { progress, done, started: Instant::now(), state: model_state, thread: Some(thread), stop, export });
         Ok(())
     }
 
@@ -479,22 +563,28 @@ impl Stress {
         self.job.is_some()
     }
 
-    /// Takes the solver's result when it is done. Returns true when something changed (a result or an error arrived).
-    pub fn poll(&mut self) -> bool {
-        let Some(job) = &self.job else { return false };
-        let Some(r) = job.done.lock().ok().and_then(|mut g| g.take()) else { return false };
+    /// Takes what the job left when it is done: a run's result, or why not, for the panel; how an export went. The line for the
+    /// status bar when something arrived.
+    pub fn poll(&mut self) -> Option<String> {
+        let job = self.job.as_ref()?;
+        let finished = job.done.lock().ok().and_then(|mut g| g.take())?;
         let (seconds, state) = (job.started.elapsed().as_secs_f64(), job.state);
         self.job = None;
-        match r {
-            Ok(report) => {
+        Some(match finished {
+            Finished::Run(Ok(report)) => {
                 self.result = Some((report, seconds, state));
                 self.result_hash = self.part_hash;
                 self.show = true;
                 self.drawn = None;
+                "Stress Test: done.".into()
             }
-            Err(e) => self.error = Some(e),
-        }
-        true
+            Finished::Run(Err(e)) => {
+                self.error = Some(e);
+                "Stress Test: done.".into()
+            }
+            Finished::Export(Ok(path)) => format!("Exported {}: the Stress Test as a CalculiX input deck.", crate::short(&path)),
+            Finished::Export(Err(e)) => format!("Not exported: {e}."),
+        })
     }
 
     /// How much the bend is drawn larger than it is: so the largest deflection of any case shows as a twentieth of the part's
@@ -607,6 +697,7 @@ impl Stress {
             exaggerate: self.exaggerate,
             stale: self.result.as_ref().is_some_and(|(_, _, s)| *s != model_state) || model_state != self.state,
             outdated: self.result.is_some() && self.result_hash != self.part_hash,
+            calculix: self.calculix.is_some(),
             elsewhere: self.way_to(model),
         }
     }
@@ -788,16 +879,7 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         actions.push(UiAction::StressSet(set));
     }
     ui.add_space(6.0);
-    match &s.running {
-        Some((f, what)) => {
-            ui.add(egui::ProgressBar::new(*f).text(what.clone()));
-        }
-        None => {
-            if ui.add_enabled(v.editable, egui::Button::new("Run")).clicked() {
-                actions.push(UiAction::StressRun);
-            }
-        }
-    }
+    run_buttons(ui, s, v.editable, actions);
     if let Some(e) = &s.error {
         ui.label(RichText::new(e).color(Color32::from_rgb(200, 60, 40)));
     }
@@ -899,6 +981,38 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     );
 }
 
+/// Run, and, only when CalculiX is installed, Run in CalculiX and the export for it; the progress instead while a job runs.
+fn run_buttons(ui: &mut egui::Ui, s: &StressView, editable: bool, actions: &mut Vec<UiAction>) {
+    if let Some((f, what)) = &s.running {
+        ui.add(egui::ProgressBar::new(*f).text(what.clone()));
+        return;
+    }
+    ui.horizontal(|ui| {
+        if ui.add_enabled(editable, egui::Button::new("Run")).clicked() {
+            actions.push(UiAction::StressRun);
+        }
+        if s.calculix
+            && ui
+                .add_enabled(editable, egui::Button::new("Run in CalculiX"))
+                .on_hover_text(
+                    "Solve the same cubes in CalculiX, the finite-element program installed here: a second solver's answer to \
+                     compare with Run's (it has Run's limits on the number of cubes)",
+                )
+                .clicked()
+        {
+            actions.push(UiAction::StressCalculix);
+        }
+    });
+    if s.calculix
+        && ui
+            .small_button("Export for CalculiX…")
+            .on_hover_text("The study as a CalculiX input deck (.inp): the cubes, the material, the supports and a step for each load case")
+            .clicked()
+    {
+        actions.push(UiAction::StressExportCalculix);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,7 +1073,7 @@ mod tests {
         s.set_settings(Settings { divisions: 40, ..s.settings() });
         s.run(m.state()).unwrap();
         let t = Instant::now();
-        while !s.poll() {
+        while s.poll().is_none() {
             assert!(t.elapsed().as_secs() < 60, "the solver finished");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -1004,7 +1118,7 @@ mod tests {
         assert_eq!(s.settings().force, 100.0, "each case keeps its own force");
         s.run(m.state()).unwrap();
         let t = Instant::now();
-        while !s.poll() {
+        while s.poll().is_none() {
             assert!(t.elapsed().as_secs() < 120, "the solver finished");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -1050,7 +1164,7 @@ mod tests {
         s.pick([hi[0], mid(1), mid(2)]);
         s.run(m.state()).unwrap();
         let t = Instant::now();
-        while !s.poll() {
+        while s.poll().is_none() {
             assert!(t.elapsed().as_secs() < 120, "the solver finished");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -1072,9 +1186,13 @@ mod tests {
         (m, g)
     }
 
-    fn solve(s: &mut Stress) {
+    /// Waits for the job to finish; the line for the status bar.
+    fn solve(s: &mut Stress) -> String {
         let t = Instant::now();
-        while !s.poll() {
+        loop {
+            if let Some(said) = s.poll() {
+                return said;
+            }
             assert!(t.elapsed().as_secs() < 120, "the solver finished");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -1492,6 +1610,122 @@ mod tests {
         let (a, b) = (&back.result.as_ref().unwrap().0[1], &s.result.as_ref().unwrap().0[1]);
         assert_eq!(a.surface.len(), b.surface.len());
         assert!(a.surface.iter().zip(&b.surface).all(|(q, p)| q.face == p.face && (0..4).all(|c| near(q.stress[c], p.stress[c], 5e-4))));
+    }
+
+    /// The texts drawn by the panel's run buttons for this view, and the actions they gave (none clicked).
+    fn drawn_run_buttons(v: &StressView) -> (Vec<String>, Vec<UiAction>) {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut actions = Vec::new();
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| run_buttons(ui, v, true, &mut actions));
+        });
+        let mut out = Vec::new();
+        output.shapes.iter().for_each(|c| texts(&c.shape, &mut out));
+        (out, actions)
+    }
+
+    #[test]
+    fn the_calculix_buttons_are_there_only_when_calculix_is_installed() {
+        let (m, g) = bar(0.1);
+        let mut s = Stress::new(&m, g).unwrap();
+        s.calculix = None;
+        let without = s.view(&m);
+        assert!(!without.calculix);
+        let (texts, actions) = drawn_run_buttons(&without);
+        assert_eq!(texts, ["Run"], "hidden, not greyed out");
+        assert!(actions.is_empty());
+        assert_eq!(s.run_calculix(m.state()).unwrap_err(), "CalculiX is not installed");
+        s.calculix = Some(PathBuf::from("ccx"));
+        let (texts, _) = drawn_run_buttons(&s.view(&m));
+        assert_eq!(texts, ["Run", "Run in CalculiX", "Export for CalculiX…"]);
+        let busy = StressView { running: Some((0.5, "CalculiX is solving".into())), ..s.view(&m) };
+        assert_eq!(drawn_run_buttons(&busy).0, ["CalculiX is solving"], "while a job runs, its progress instead");
+    }
+
+    /// A bar of 100 mm held at one end, 100 N down on the other: its model and the stress test set up.
+    fn held_bar() -> (Model, Stress) {
+        let (m, g) = bar(0.1);
+        let mut s = Stress::new(&m, g).unwrap();
+        let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
+        let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
+        s.pick([lo[0], mid(1), mid(2)]);
+        s.hold = false;
+        s.pick([hi[0], mid(1), mid(2)]);
+        (m, s)
+    }
+
+    #[test]
+    fn the_study_set_up_in_the_panel_is_exported_for_calculix() {
+        let path = std::env::temp_dir().join(format!("daedalus-calculix-export-{}.inp", std::process::id()));
+        let (m, g) = bar(0.1);
+        let mut s = Stress::new(&m, g).unwrap();
+        assert!(s.export_calculix(path.clone()).unwrap_err().contains("support"), "picks first, as for a run");
+        let (m, mut s) = held_bar();
+        s.add_case();
+        s.set_settings(Settings { gravity: true, divisions: 10, ..s.settings() });
+        s.export_calculix(path.clone()).unwrap();
+        assert!(s.view(&m).running.is_some(), "written on a thread of its own, its progress shown");
+        assert_eq!(solve(&mut s), format!("Exported {}: the Stress Test as a CalculiX input deck.", crate::short(&path)));
+        let v = s.view(&m);
+        assert!(v.result.is_none() && v.error.is_none(), "an export is not a result");
+        let deck = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // 10 mm cubes: 10 along the bar, 11 x 2 x 2 nodes; the held end's 4 nodes; 100 N down on the free end's 4 nodes, and in
+        // the second case the part's own weight
+        assert!(deck.contains("** 10 cubes of 0.01 m as C3D8I bricks, 44 nodes, 2 load cases\n"), "{deck}");
+        assert!(deck
+            .contains("*NSET, NSET=SUPPORTS\n1, 12, 23, 34\n** Mild steel (A36)\n*MATERIAL, NAME=MILD_STEEL_A36\n*ELASTIC\n2e11, 0.26\n"));
+        assert!(deck.contains("** Case 1\n*STEP\n*STATIC\n*CLOAD\n11, 3, -25\n22, 3, -25\n33, 3, -25\n44, 3, -25\n*NODE FILE"), "{deck}");
+        assert!(deck.contains("** Case 2\n*STEP\n*STATIC\n*CLOAD, OP=NEW\n*DLOAD, OP=NEW\nEALL, GRAV, 9.80665, 0, 0, -1\n"), "{deck}");
+        // a file that cannot be written: said on the status line
+        s.export_calculix(path.join("x.inp")).unwrap();
+        let said = solve(&mut s);
+        assert!(said.starts_with("Not exported: "), "{said}");
+        // the stress test dropped while it writes (the app quits): the file is written whole first
+        s.export_calculix(path.clone()).unwrap();
+        drop(s);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), deck);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn calculix_is_stopped_and_its_files_removed_when_the_stress_test_is_dropped_during_a_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("daedalus-calculix-dropped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (d, ccx) = (dir.display(), dir.join("ccx"));
+        // a stand-in for ccx that says where it works and its process number, then works on for a minute
+        let script = format!("#!/bin/sh\npwd > '{d}/where'\necho $$ > '{d}/pid.part'\nmv '{d}/pid.part' '{d}/pid'\nexec sleep 60\n");
+        std::fs::write(&ccx, script).unwrap();
+        std::fs::set_permissions(&ccx, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (m, mut s) = held_bar();
+        s.calculix = Some(ccx);
+        s.set_settings(Settings { divisions: 10, ..s.settings() });
+        s.run_calculix(m.state()).unwrap();
+        let t = Instant::now();
+        while !dir.join("pid").exists() {
+            assert!(t.elapsed().as_secs() < 60, "the stand-in started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap().trim().to_string();
+        let folder = PathBuf::from(std::fs::read_to_string(dir.join("where")).unwrap().trim());
+        // `kill -0` asks whether the process is there without sending anything
+        let alive = || std::process::Command::new("sh").arg("-c").arg(format!("kill -0 {pid} 2>/dev/null")).status().unwrap().success();
+        assert!(alive() && folder.is_dir(), "{pid} {folder:?}");
+        // as quitting, or opening another model, drops it
+        drop(s);
+        assert!(!alive(), "ccx is not left running");
+        assert!(!folder.exists(), "its folder is removed");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
