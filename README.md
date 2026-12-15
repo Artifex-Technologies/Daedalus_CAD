@@ -37,7 +37,7 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
 | Rectangle | R | two corners, or type `width,height` after the first |
 | Circle | C | centre, then radius (click or type); type `24s` to set segments |
 | Polygon | | centre, then radius; type `6s` to set sides |
-| Push/Pull | P | click a face, move, click; or type a distance. Typing again right after re-does it |
+| Push/Pull | P | click a face, move, click; or type a distance. Typing again right after re-does it. A face pushed onto another joins the solids there (a wall flush with an edge becomes one face with the wall below it; walls landing on each other lose the part they share); where it cannot go, the status bar says why while you drag |
 | Eraser | E | click an edge, line or group (faces go through the right-click menu: Erase) |
 | Orbit / Pan (Hand) / Zoom | O / H / Z | left-drag with the tool; Shift+Z zooms to extents |
 
@@ -156,11 +156,11 @@ no source from those projects is used.
 - Modify: move, rotate, scale, offset, follow-me, eraser
 - Groups and components (shared definitions)
 - Materials and styles, edge rendering, section planes
-- Solid operations (Solid Tools; Outer Shell takes any number of solids) and a watertightness guard (Solid Inspector)
+- Solid operations (Solid Tools; Outer Shell, Union and Intersect take a selection of any number of solids; Subtract, Trim and Split take two at a time) and a watertightness guard (Solid Inspector)
 - Native save format; SKP read through `skp-convert` instead of the SDK
 - Sheet metal in the model and STEP export; flat patterns to DXF
 - Text tool: text pointing at a place in the model, or, clicked in empty space, screen text fixed to the view (kept in the `.ddls`, drawn over the view, in no exported geometry)
-- Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study and each case's last result are saved in the `.ddls` and drawn again on opening (marked old when the part has changed)
+- Stress testing (linear static FEA): solid parts of cubes, flat sheets and thin plates of shell elements, and several load cases per run with a picker to show each; the study (of a part in the top level or inside groups) and each case's last result are saved in the `.ddls`, the results' surfaces compactly, and drawn again on opening (marked old when the part has changed)
 
 Known limitations: no sheet layouts with vector PDF/DXF output.
 

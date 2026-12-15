@@ -36,6 +36,9 @@ pub enum TopologyError {
     PushedThrough,
     /// What was asked for is on a layer that is switched off (it is not shown, so it cannot be opened or picked).
     LayerOff,
+    /// The face would land against other faces so that more than two faces meet at an edge (two blocks touching along an edge
+    /// only), or on faces it cannot be taken apart from: no valid solid.
+    NoValidSolid,
 }
 
 impl fmt::Display for TopologyError {
@@ -52,6 +55,11 @@ impl fmt::Display for TopologyError {
             TopologyError::ZeroDistance => write!(f, "distance must be non-zero"),
             TopologyError::PushedThrough => write!(f, "the face would pass through other faces of the solid"),
             TopologyError::LayerOff => write!(f, "it is on a layer that is switched off"),
+            TopologyError::NoValidSolid => write!(
+                f,
+                "the face would land on other faces so that no valid solid is left: more than two faces would meet at an edge, \
+                 or faces landed on each other could not be taken apart"
+            ),
         }
     }
 }
@@ -693,11 +701,11 @@ impl HalfEdgeMesh {
         let at = if attached {
             let new: Vec<u32> = (first_new..m.positions.len() as u32).collect();
             let last = m.faces.len() - 1;
-            crate::collapse::settle(&mut m, &new, last)
+            crate::collapse::settle(&mut m, &new, last)?
         } else {
             Some(m.faces.len() - 1)
         };
-        *self = Self::from_mesh(&m)?;
+        *self = Self::landed(&m)?;
         Ok(at.unwrap_or(0).min(self.face_count().saturating_sub(1)))
     }
 
@@ -751,9 +759,18 @@ impl HalfEdgeMesh {
             }
         }
         let moved: Vec<u32> = moved.into_iter().collect();
-        let at = crate::collapse::settle(&mut m, &moved, face);
-        *self = Self::from_mesh(&m)?;
+        let at = crate::collapse::settle(&mut m, &moved, face)?;
+        *self = Self::landed(&m)?;
         Ok(Some(at.unwrap_or(0).min(self.face_count().saturating_sub(1))))
+    }
+
+    /// The half-edge mesh of what a push left: faces meeting more than two at an edge (two blocks pushed to touch along an
+    /// edge only) are no valid solid.
+    fn landed(m: &Mesh) -> Result<Self, TopologyError> {
+        Self::from_mesh(m).map_err(|e| match e {
+            TopologyError::NonManifoldEdge { .. } => TopologyError::NoValidSolid,
+            e => e,
+        })
     }
 
     /// Whether the face, moved by `distance` along `n`, would cross faces of its own solid before its end (touching them at
@@ -1450,5 +1467,14 @@ mod tests {
         for (f, id) in ids.iter().enumerate() {
             assert_eq!(after.face_index(*id), Some(f), "face {f} is still that face");
         }
+    }
+
+    #[test]
+    fn no_valid_solid_names_each_way_a_landing_fails() {
+        // a push returns it for more than two faces at an edge and for faces landed on each other that cannot be taken
+        // apart; the status bar shows this text for both
+        let why = TopologyError::NoValidSolid.to_string();
+        assert!(why.contains("more than two faces would meet at an edge"), "{why}");
+        assert!(why.contains("could not be taken apart"), "{why}");
     }
 }
