@@ -12,7 +12,9 @@
 //!   NEXT_ASSEMBLY_USAGE_OCCURRENCE with its copy's placement: a component used five times is written once. STEP places a
 //!   part by turning and moving it only, so a scaled or mirrored copy becomes a part of its own, already scaled; a Dynamic
 //!   Component is written as it is drawn (Hidden, Copies, Material);
-//! - paint is face colour (STYLED_ITEM, SURFACE_STYLE_USAGE, COLOUR_RGB; a texture leaves its colour);
+//! - paint is face colour (STYLED_ITEM, SURFACE_STYLE_USAGE, COLOUR_RGB; a texture leaves its colour); a painted group or
+//!   component (its paint shows on its faces and loose lines with none, and on those of the groups and components in it
+//!   with no paint of their own) becomes a part of its own for each paint, the paint on what has no colour;
 //! - lengths are in the units asked for (millimetres when unsure), with the model's tolerance as the uncertainty;
 //! - a face a few micrometres off flat (as converted SketchUp faces are) is still one PLANE; one further off is written as
 //!   its triangles (see `flatness`), the edges between them soft;
@@ -284,18 +286,25 @@ struct Part<'s> {
     children: Vec<(usize, Xform, u16)>,
 }
 
+/// What a part is made from: a definition, the scale built into it (its linear map's bits), and the paint on what has no
+/// colour in it.
+type Made = (usize, Option<[u64; 9]>, Option<Paint>);
+
 /// The parts a scene is written as. Part 0 is the model.
 struct Plan<'s> {
     scene: &'s Scene,
     /// The scene with every layer on, for the Dynamic Components, made the first time one is met while a layer is off.
     every_layer_on: Option<Scene>,
     parts: Vec<Part<'s>>,
-    /// The part made for a definition, as it is (None) or with a scale built in (that linear map's bits).
-    made: HashMap<(usize, Option<[u64; 9]>), usize>,
-    building: Vec<(usize, Option<[u64; 9]>)>,
+    /// The part made for a definition, as it is (None) or with a scale built in (that linear map's bits), and with the paint
+    /// of the copy it is placed by (or of one around it) on what has no colour.
+    made: HashMap<Made, usize>,
+    building: Vec<Made>,
     reached: Vec<bool>,
-    /// Copies placed with a scale or mirror, Dynamic Component copies, and copies of what is missing or holds itself.
+    /// Copies placed with a scale or mirror, painted copies, Dynamic Component copies, and copies of what is missing or holds
+    /// itself.
     reshaped: usize,
+    painted: usize,
     dynamic: usize,
     broken: usize,
 }
@@ -310,18 +319,20 @@ impl<'s> Plan<'s> {
             building: Vec::new(),
             reached: vec![false; scene.defs.len()],
             reshaped: 0,
+            painted: 0,
             dynamic: 0,
             broken: 0,
         };
         plan.parts.push(Part { name, kind: Kind::Model, mesh: Cow::Borrowed(&scene.root.mesh), children: Vec::new() });
-        let children = plan.children(&scene.root, None, 0);
+        let children = plan.children(&scene.root, None, None, 0);
         plan.parts[0].children = children;
         plan
     }
 
     /// The parts placed in a context, where (in the coordinates of the part holding them, which has `scale` built in), and the
-    /// layers the copies are on.
-    fn children(&mut self, ctx: &'s Context, scale: Option<&Xform>, depth: usize) -> Vec<(usize, Xform, u16)> {
+    /// layers the copies are on; `paint` is that of the copy the context is placed by, or of one around it, which a copy in it
+    /// with none of its own shows.
+    fn children(&mut self, ctx: &'s Context, scale: Option<&Xform>, paint: Option<Paint>, depth: usize) -> Vec<(usize, Xform, u16)> {
         let scene = self.scene;
         let mut out = Vec::new();
         for inst in &ctx.instances {
@@ -337,7 +348,10 @@ impl<'s> Plan<'s> {
                     true => scene,
                     false => self.every_layer_on.get_or_insert_with(|| crate::every_layer_on(scene)),
                 };
-                let mesh = dynamic(on, inst, &scale.copied().unwrap_or(Xform::IDENTITY));
+                let mut mesh = dynamic(on, inst, &scale.copied().unwrap_or(Xform::IDENTITY));
+                if let Some(p) = paint {
+                    mesh.paint_unpainted(p);
+                }
                 self.dynamic += 1;
                 self.parts.push(Part { name: d.name.clone(), kind: Kind::of(d), mesh: Cow::Owned(mesh), children: Vec::new() });
                 out.push((self.parts.len() - 1, Xform::IDENTITY, inst.layer));
@@ -351,7 +365,10 @@ impl<'s> Plan<'s> {
             if rest.is_some() {
                 self.reshaped += 1;
             }
-            match self.part(inst.def, rest, depth + 1) {
+            if inst.paint.is_some() {
+                self.painted += 1;
+            }
+            match self.part(inst.def, rest, inst.paint.or(paint), depth + 1) {
                 Some(p) => out.push((p, place, inst.layer)),
                 None => self.broken += 1,
             }
@@ -359,9 +376,10 @@ impl<'s> Plan<'s> {
         out
     }
 
-    /// The part for definition `def` with `scale` built into its geometry (None: as it is), made the first time it is asked for.
-    fn part(&mut self, def: usize, scale: Option<Xform>, depth: usize) -> Option<usize> {
-        let key = (def, scale.map(|s| linear_bits(&s)));
+    /// The part for definition `def` with `scale` built into its geometry (None: as it is) and `paint` on what has no colour
+    /// in it, made the first time it is asked for.
+    fn part(&mut self, def: usize, scale: Option<Xform>, paint: Option<Paint>, depth: usize) -> Option<usize> {
+        let key = (def, scale.map(|s| linear_bits(&s)), paint);
         if let Some(&p) = self.made.get(&key) {
             return Some(p);
         }
@@ -372,21 +390,25 @@ impl<'s> Plan<'s> {
         let scene = self.scene;
         let d = &scene.defs[def];
         self.building.push(key);
-        let children = self.children(&d.ctx, scale.as_ref(), depth);
+        let children = self.children(&d.ctx, scale.as_ref(), paint, depth);
         self.building.pop();
-        let mesh = match &scale {
+        let mut mesh = match &scale {
             None => Cow::Borrowed(&d.ctx.mesh),
             Some(s) => Cow::Owned(d.ctx.mesh.transformed(s)),
         };
+        if let Some(p) = paint {
+            mesh.to_mut().paint_unpainted(p);
+        }
         self.parts.push(Part { name: d.name.clone(), kind: Kind::of(d), mesh, children });
         self.made.insert(key, self.parts.len() - 1);
         Some(self.parts.len() - 1)
     }
 
     /// The order the parts are written in: the model, the definitions as they are in the scene's order (so a file read back
-    /// numbers them the same), then the scaled ones and Dynamic Component copies.
+    /// numbers them the same), then the scaled and painted ones and Dynamic Component copies.
     fn order(&self) -> Vec<usize> {
-        let mut plain: Vec<(usize, usize)> = self.made.iter().filter(|((_, s), _)| s.is_none()).map(|(&(d, _), &p)| (d, p)).collect();
+        let mut plain: Vec<(usize, usize)> =
+            self.made.iter().filter(|((_, s, paint), _)| s.is_none() && paint.is_none()).map(|(&(d, ..), &p)| (d, p)).collect();
         plain.sort_unstable();
         let mut order = vec![0];
         order.extend(plain.iter().map(|&(_, p)| p));
@@ -1197,6 +1219,12 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
             count(plan.reshaped, "scaled or mirrored copy", "scaled or mirrored copies")
         ));
     }
+    if plan.painted > 0 {
+        out.push(format!(
+            "the paint of {} (each written as a part of its own for each paint, the paint on its faces and lines with none)",
+            count(plan.painted, "group or component", "groups and components")
+        ));
+    }
     if plan.broken > 0 {
         out.push(count(plan.broken, "copy of a missing or self-holding definition", "copies of missing or self-holding definitions"));
     }
@@ -1892,7 +1920,7 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
         }
         if top.is_none() {
             for pd in roots {
-                scene.root.instances.push(Instance { def: def_of[&pd], xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 });
+                scene.root.instances.push(Instance { def: def_of[&pd], xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
             }
         }
     }
@@ -2403,7 +2431,7 @@ impl<'f> Reader<'f> {
             });
             // the copy's layer: the usage's, or that of the axes it is placed at
             let layer = self.layer(usage).or_else(|| at.and_then(|a| self.layer(a))).unwrap_or(0);
-            b.instances.push(Instance { def, xf, hidden: false, layer, id: 0 });
+            b.instances.push(Instance { def, xf, hidden: false, layer, paint: None, id: 0 });
         }
         b.finish()
     }
@@ -2663,7 +2691,7 @@ impl<'f> Reader<'f> {
             Some(inv) => to.after(&inv),
             None => to,
         };
-        b.instances.push(Instance { def, xf, hidden: false, layer, id: 0 });
+        b.instances.push(Instance { def, xf, hidden: false, layer, paint: None, id: 0 });
     }
 
     /// A shell's faces (`flip`: used the other way round, as an inner void or an oriented shell may be).
@@ -3650,7 +3678,7 @@ mod tests {
             turn([1.0, 2.0, 3.0], 137.0, [0.5, -0.25, 3.0]),
             Xform::translation([0.0, 0.0, -4.5]).after(&turn([1.0, 0.0, 0.0], 90.0, [0.0; 3])),
         ];
-        s.root.instances = places.iter().map(|&xf| Instance { def: 0, xf, hidden: false, layer: 0, id: 0 }).collect();
+        s.root.instances = places.iter().map(|&xf| Instance { def: 0, xf, hidden: false, layer: 0, paint: None, id: 0 }).collect();
         let w = written(&s);
         assert_eq!(
             (n(&w.text, "PRODUCT"), n(&w.text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"), n(&w.text, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")),
@@ -3711,16 +3739,17 @@ mod tests {
         let mut s = Scene::from_mesh(root);
         s.defs.push(def("Leg", true, leg, Vec::new()));
         let legs = vec![
-            Instance { def: 0, xf: Xform::translation([0.05, 0.05, 0.0]), hidden: false, layer: 0, id: 0 },
-            Instance { def: 0, xf: Xform::translation([1.1, 0.05, 0.0]), hidden: false, layer: 0, id: 0 },
+            Instance { def: 0, xf: Xform::translation([0.05, 0.05, 0.0]), hidden: false, layer: 0, paint: None, id: 0 },
+            Instance { def: 0, xf: Xform::translation([1.1, 0.05, 0.0]), hidden: false, layer: 0, paint: None, id: 0 },
             Instance {
                 def: 0,
                 xf: turn([0.0, 0.0, 1.0], 90.0, [1.125, 1.125, 0.0]).after(&Xform::translation([1.1, 1.1, 0.0])),
                 hidden: false,
                 layer: 0,
+                paint: None,
                 id: 0,
             },
-            Instance { def: 0, xf: Xform::translation([0.05, 1.1, 0.0]), hidden: false, layer: 0, id: 0 },
+            Instance { def: 0, xf: Xform::translation([0.05, 1.1, 0.0]), hidden: false, layer: 0, paint: None, id: 0 },
         ];
         s.defs.push(def("Table", false, top, legs));
         let mut shelf_def = def("Shelf 'A' \"Tür\" \\ #1 € 😀", true, shelf, Vec::new());
@@ -3729,16 +3758,17 @@ mod tests {
         s.defs.push(shelf_def);
         s.defs.push(def("", false, triangle, Vec::new()));
         s.root.instances = vec![
-            Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 },
-            Instance { def: 0, xf: turn([1.0, 2.0, 3.0], 37.0, [0.5, 0.5, 0.0]), hidden: false, layer: 0, id: 0 },
+            Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 },
+            Instance { def: 0, xf: turn([1.0, 2.0, 3.0], 37.0, [0.5, 0.5, 0.0]), hidden: false, layer: 0, paint: None, id: 0 },
             Instance {
                 def: 2,
                 xf: Xform::translation([0.0, 5.0, 1.0]).after(&turn([0.0, 0.0, 1.0], 90.0, [0.0; 3])),
                 hidden: false,
                 layer: 0,
+                paint: None,
                 id: 0,
             },
-            Instance { def: 3, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 },
+            Instance { def: 3, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 },
         ];
 
         let w = written(&s);
@@ -3773,8 +3803,10 @@ mod tests {
         let mirror = Xform::from_fn(|p| [1.0 - p[0], p[1], p[2]]);
         let stretch = turn([0.0, 0.0, 1.0], 30.0, [0.0; 3]).after(&Xform::from_fn(|p| [2.0 * p[0], p[1] + 1.0, 0.5 * p[2]]));
         let slant = Xform::from_fn(|p| [p[0] + 0.5 * p[1], p[1] - 2.0, p[2]]);
-        s.root.instances =
-            [Xform::IDENTITY, mirror, stretch, slant].iter().map(|&xf| Instance { def: 0, xf, hidden: false, layer: 0, id: 0 }).collect();
+        s.root.instances = [Xform::IDENTITY, mirror, stretch, slant]
+            .iter()
+            .map(|&xf| Instance { def: 0, xf, hidden: false, layer: 0, paint: None, id: 0 })
+            .collect();
         let w = written(&s);
         assert_eq!(w.products, 5, "the model, the bracket, and three brackets reshaped");
         assert_eq!(w.left_out, vec!["3 scaled or mirrored copies (each written as a part of its own)".to_string()]);
@@ -3787,6 +3819,44 @@ mod tests {
         assert!((daedalus_core::inspect::signed_volume(&back.flatten()) - volume).abs() < 1e-9, "faces still out");
     }
 
+    /// DAE-96: a painted copy is a part of its own for each paint, its paint on the faces with none (and on those of the
+    /// copies in it with no paint of their own); copies in the same paint share one, and the save says so.
+    #[test]
+    fn painted_copies_become_parts_of_their_own_in_their_paint() {
+        let mut box_ = cube(1.0);
+        box_.set_color(0, Some([255, 0, 0].into()));
+        let mut s = Scene::default();
+        s.defs.push(def("Box", true, box_, Vec::new()));
+        s.defs.push(def(
+            "Holder",
+            false,
+            Mesh::new(),
+            vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 }],
+        ));
+        let copy = |def: usize, x: f64, paint: Option<[u8; 3]>| Instance {
+            def,
+            xf: Xform::translation([x, 0.0, 0.0]),
+            hidden: false,
+            layer: 0,
+            paint: paint.map(Paint::from),
+            id: 0,
+        };
+        let (blue, green) = ([0, 0, 255], [0, 255, 0]);
+        s.root.instances = vec![copy(0, 0.0, None), copy(0, 2.0, Some(blue)), copy(0, 4.0, Some(blue)), copy(1, 6.0, Some(green))];
+        let w = written(&s);
+        assert_eq!(w.products, 5, "the model, the box, the box in blue, the holder and the box in it in green");
+        assert_eq!(
+            w.left_out,
+            ["the paint of 3 groups and components (each written as a part of its own for each paint, the paint on its faces and \
+              lines with none)"]
+        );
+        let back = read_back(&w).scene;
+        let flat = back.flatten();
+        assert_same_faces(&s.flatten(), &flat);
+        let count = |c: Option<[u8; 3]>| (0..flat.faces.len()).filter(|&f| flat.color_of(f).map(|p| p.rgb) == c).count();
+        assert_eq!((count(None), count(Some(blue)), count(Some(green)), count(Some([255, 0, 0]))), (5, 10, 5, 4));
+    }
+
     #[test]
     fn a_dynamic_component_is_written_as_it_is_drawn() {
         let a = |name: &str, formula: &str| Attribute { name: name.into(), formula: formula.into(), label: None };
@@ -3796,8 +3866,8 @@ mod tests {
         ghost.attributes = vec![a("Hidden", "true")];
         let mut s = Scene { defs: vec![post, ghost], ..Default::default() };
         s.root.instances = vec![
-            Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, id: 0 },
-            Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 },
+            Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 },
+            Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 },
         ];
         let drawn = s.flatten();
         assert_eq!(drawn.faces.len(), 18, "three posts, no ghost");
@@ -3815,12 +3885,12 @@ mod tests {
         // a post (a Dynamic Component) with a face on Lids and a knob in it, a group on Knobs; its copy on Posts
         let mut post = cube(1.0);
         post.set_layer(0, 2);
-        let knob = Instance { def: 1, xf: Xform::translation([0.4, 0.4, 1.0]), hidden: false, layer: 3, id: 0 };
+        let knob = Instance { def: 1, xf: Xform::translation([0.4, 0.4, 1.0]), hidden: false, layer: 3, paint: None, id: 0 };
         let mut post = def("Post", true, post, vec![knob]);
         post.attributes = vec![a("Material", "#00ff00")];
         let mut s = Scene { defs: vec![post, def("Knob", false, cube(0.2), Vec::new())], ..Default::default() };
         s.layers.extend([Layer::new("Posts", true, 1), Layer::new("Lids", false, 2), Layer::new("Knobs", false, 3)]);
-        s.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 1, id: 0 }];
+        s.root.instances = vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 1, paint: None, id: 0 }];
         for layer0 in [true, false] {
             s.layers[0].visible = layer0;
             s.sync_layers();
@@ -3936,8 +4006,22 @@ mod tests {
         m.lines.push([1, v]);
         let mut s = Scene::default();
         s.defs.push(def("Box", true, m, Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [2.0 * p[0], p[1], 3.0 * p[2]]), hidden: false, layer: 0, id: 0 });
-        s.root.instances.push(Instance { def: 0, xf: Xform::from_fn(|p| [-p[0], p[1], p[2]]), hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance {
+            def: 0,
+            xf: Xform::from_fn(|p| [2.0 * p[0], p[1], 3.0 * p[2]]),
+            hidden: false,
+            layer: 0,
+            paint: None,
+            id: 0,
+        });
+        s.root.instances.push(Instance {
+            def: 0,
+            xf: Xform::from_fn(|p| [-p[0], p[1], p[2]]),
+            hidden: false,
+            layer: 0,
+            paint: None,
+            id: 0,
+        });
         let w = written(&s);
         let back = read_back(&w).scene.flatten();
         let flat = s.flatten();
@@ -3977,8 +4061,8 @@ mod tests {
         post.set_layer(2, 3);
         s.defs.push(def("Post", true, post, Vec::new()));
         s.root.instances = vec![
-            Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 1, id: 0 },
-            Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2, id: 0 },
+            Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 1, paint: None, id: 0 },
+            Instance { def: 0, xf: Xform::translation([4.0, 0.0, 0.0]), hidden: false, layer: 2, paint: None, id: 0 },
         ];
         // loose faces: the top and bottom of a cube on Floor, the rest on Layer0; an edge of the top on Floor with it, an
         // edge of the bottom on Walls without it; a loose line on Doors running on into one on Layer0
@@ -4229,7 +4313,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Scene::from_mesh(cube(1.0));
         s.defs.push(def("Box", true, cube(0.5), Vec::new()));
-        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 0, id: 0 });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });
         for name in ["model.step", "model.STP"] {
             let path = dir.join(name);
             crate::save_scene(&s, &path).unwrap();
@@ -4786,8 +4870,9 @@ END-ISO-10303-21;
         let curved = read(cylinder("CYLINDRICAL_SURFACE('',#110,5.)", ".T.").as_bytes()).unwrap().scene;
         let mut s = Scene::default();
         s.defs.push(def("Post", true, cube(0.1), Vec::new()));
-        s.root.instances =
-            [0.0, 1.0].map(|x| Instance { def: 0, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0, id: 0 }).to_vec();
+        s.root.instances = [0.0, 1.0]
+            .map(|x| Instance { def: 0, xf: Xform::translation([x, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 })
+            .to_vec();
         let placed = read_back(&written(&s)).scene;
         for (scene, copies) in [(curved, 0), (placed, 2)] {
             let none = |c: &Context| {

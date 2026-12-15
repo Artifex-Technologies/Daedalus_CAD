@@ -131,7 +131,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   dialog (`formats::save_target`); new models default to STEP. `.skp`/`.dskp`, and STEP files read only in part, are saved
   beside themselves as STEP. A lossy save names what was left out and offers a full `.ddls` copy.
 - `.ddls` is versioned: a model with soft edges must be written as version 4 or later (versions 2 and 3 join faces across
-  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); version 14 the colour of an edge or line that has one of its own (`ce a b r g b`, from `Mesh::edge_colors`: a line read from a DXF keeps its colour); a file
+  seams on reading). Version 11 adds layers (`layer`, `lf`, `le`, an instance's `layer`) and saved scenes (`page`); version 12 the faces' identities (`fid`; an older file gets new ones on opening); version 13 a layer's colour (red green blue after its `layer` or `layer0` line, written only when it is not `scene::layer_color` of its place, which an older file's layers get); version 14 the colour of an edge or line that has one of its own (`ce a b r g b`, from `Mesh::edge_colors`: a line read from a DXF keeps its colour); version 15 an instance's paint (`paint r g b` and maybe a texture's number at the end of its `i` line); a file
   without them is still written in the oldest version that holds it. What a layer switches off is hidden through `Mesh::is_hidden`
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag. Hiding changes what is
   drawn, picked and exported, not the solid: the Solid Tools work on `Scene::flatten_instance_whole` and `csg` carries the
@@ -160,10 +160,22 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   component placed more than once in the part, `Scene::part_face_ids`), so a study saved before an edit finds its faces
   again; versions 1 and 2 wrote numbers, kept only on the shape they were picked on. A study is written in the oldest
   version that holds it (1: a part in the top level, no picks, no result; 2: no picks).
-- 3MF: each group or component at the top is an object (a component's copies share it, each a build item with its
-  transform; a mirrored copy or Dynamic Component is baked into its own), nested ones are written into it, the loose faces
-  are one more object; paint as `basematerials`; Save writes the units shown (feet and inches as inches), Export and Open
-  in OrcaSlicer millimetres.
+- A group's or component's paint (`Instance::paint`: Paint Bucket on it, `Model::paint_all`) shows on the faces and loose
+  lines inside it with no colour of their own, the nearest painted instance round them winning and a Dynamic Component's
+  Material before its own paint (`scene::Around::inside`); `Piece::paint` carries it and `Mesh::paint_unpainted` puts it
+  on (the pieces, `Scene::flatten`, and in the viewer the open context's own faces, `Model::open_paint`). Copy, Make
+  Unique and undo keep it; Explode puts what showed (a Dynamic Component's Material first) on what showed it. A writer
+  with no paint for a copy puts it on the faces: STEP a part for each definition, scale and paint, 3MF an object for each
+  definition and paint; DXF writes it as the `INSERT`'s colour with what has none in a block BYBLOCK, and reads a block
+  whose copies each give it one colour back as one painted component (`dxf::Built`); an `INSERT`'s own colour on a block
+  that takes none and holds nothing of no colour is its paint too, which nothing shows. The DXF reader's block recursion
+  (`context`, `insert`, `placed`, `read_block`) must fit 64 levels in a 1 MiB stack in a debug build
+  (`a_deep_chain_of_dxf_blocks_is_refused_without_overflowing_the_stack`): what is made once a block is read goes in
+  `Builder::define`, off that stack.
+- 3MF: each group or component at the top is an object (a component's copies in one paint share it, each a build item
+  with its transform; a mirrored copy or Dynamic Component is baked into its own), nested ones are written into it, the
+  loose faces are one more object; paint as `basematerials`; Save writes the units shown (feet and inches as inches),
+  Export and Open in OrcaSlicer millimetres.
 - File > Export STEP for Fabrication is the exact exporter in `daedalus-sheet` (AP242); `daedalus-io/src/step.rs` is our own
   AP214 reader and writer (writes flat faces).
 - STEP's curved faces (`daedalus-io/src/step/curved.rs`; B-splines in `step/nurbs.rs`, from Cox-de Boor): faces on cylinders,

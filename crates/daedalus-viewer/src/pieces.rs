@@ -54,7 +54,8 @@ struct Seen {
     placed: HashMap<Spot, (Rc<Placed>, u64)>,
 }
 
-/// Where a piece goes, bit for bit: its transform, the Material painting its unpainted faces, and the layer it shows.
+/// Where a piece goes, bit for bit: its transform, the paint on what has no colour in it (a group's round it, or a Dynamic
+/// Component's Material), and the layer it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Spot([u64; 12], Option<Paint>, u16);
 
@@ -348,7 +349,7 @@ mod tests {
     }
 
     fn at(def: usize, d: [f64; 3]) -> Instance {
-        Instance { def, xf: Xform::translation(d), hidden: false, layer: 0, id: 0 }
+        Instance { def, xf: Xform::translation(d), hidden: false, layer: 0, paint: None, id: 0 }
     }
 
     /// Ground at the top level; groups A, B (with a component inside it) and the floor; a component placed twice more, once
@@ -368,8 +369,8 @@ mod tests {
             at(1, [1.0, 1.0, 0.0]),
             at(2, [5.0, 0.0, 0.0]),
             at(3, [0.0, 9.0, 0.0]),
-            Instance { def: 0, xf: Xform::from_fn(|p| [-p[1] + 3.0, p[0] - 4.0, p[2]]), hidden: false, layer: 0, id: 0 },
-            Instance { def: 0, xf: Xform::from_fn(|p| [-p[0] - 6.0, p[1], p[2]]), hidden: false, layer: 0, id: 0 },
+            Instance { def: 0, xf: Xform::from_fn(|p| [-p[1] + 3.0, p[0] - 4.0, p[2]]), hidden: false, layer: 0, paint: None, id: 0 },
+            Instance { def: 0, xf: Xform::from_fn(|p| [-p[0] - 6.0, p[1], p[2]]), hidden: false, layer: 0, paint: None, id: 0 },
             at(4, [-7.0, 3.0, 0.0]),
         ];
         s
