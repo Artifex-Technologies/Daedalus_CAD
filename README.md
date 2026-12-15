@@ -244,9 +244,14 @@ The Units menu shows and takes lengths in millimetres, centimetres, metres, inch
 is in the chosen unit; a unit written after it always wins, so `300mm`, `1.2m`, `6"`, `4'` or `4' 6 1/2"` work whatever is shown.
 The choice is remembered (`~/.config/daedalus/settings.conf`). The model itself is kept in metres.
 
-![The same house with a section plane cutting away its front half, looking into the rooms](docs/images/section.png)
+![The same house with a section plane cutting away its front half (taken before the cut was filled; the house is one solid, so the cut is now filled whole)](docs/images/section.png)
 
-A section plane cuts the model open to look inside; the cut is filled and outlined.
+A section plane cuts the model open to look inside; the cut is outlined and filled (closed loops filled in a colour chosen
+under View > Section Fill). Placed inside an open group or component it cuts only that group (every copy of a component);
+at the top level it cuts everything. Select takes a plane by its outline: Erase removes it, a double-click turns its cut on
+or off, and its right-click menu has Reverse, Active Cut, Align View (looking square at it) and Create Group from Slice (a
+group of the lines where it cuts). View > Section Planes and Section Cuts show or hide the outlines and the cutting, and
+View > Active Cut picks which plane of the open context cuts; these display choices are remembered in settings.conf.
 
 ![The demo house in brick with a tiled roof, in the Shaded with Textures style](docs/images/textured.png)
 

@@ -42,7 +42,9 @@
 //! units in                          the units its lengths are shown in, when not metres (version 7; a file of version 7 or later
 //!                                   without the line is in metres; an older one keeps the units already shown)
 //! guide line 0 0 0 1 0 0            notes (version 3): guide point x y z, guide line x y z dx dy dz,
-//! dim 0 0 0 1 0 0 0 -0.3 0          dim a b offset, text point at "words", section point normal on|off (one line each, one on at most),
+//! dim 0 0 0 1 0 0 0 -0.3 0          dim a b offset, text point at "words", section point normal on|off (one line each, one on at most;
+//!                                   inside a definition, before its "end", a section plane placed in it, in its coordinates,
+//!                                   cutting only what is inside it: version 16),
 //! axes 0 0 0 1 0 0 0 1 0 0 0 1      axes origin red green blue
 //! screentext 0.5 0.1 "words"       screen text: fixed to the view, its centre as fractions of its width and height from the top left,
 //!                                   tied to no point of the model (version 10)
@@ -66,8 +68,8 @@ use daedalus_core::{Mesh, Paint};
 /// Version 2 added loose lines, seams and colours; version 3 groups and components (`def`, `i`) and notes; 7 the units; 8 what is
 /// hidden (`hf`, `he`, an instance's `hidden`); 9 the Stress Test (`stress`); 10 screen text (`screentext`); 11 layers and saved
 /// scenes (`layer`, `lf`, `le`, `page`); 12 the faces' identities (`fid`); 13 the layers' colours; 14 the edges' colours
-/// (`ce`); 15 an instance's paint.
-pub const VERSION: u32 = 15;
+/// (`ce`); 15 an instance's paint; 16 section planes inside a definition.
+pub const VERSION: u32 = 16;
 const MAGIC: &str = "daedalus";
 
 pub struct Native;
@@ -408,6 +410,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                     cut: flag("cut"),
                     attributes: Vec::new(),
                     part: None,
+                    sections: Vec::new(),
                     ctx: Context::default(),
                 });
                 block = Some(scene.defs.len() - 1);
@@ -443,7 +446,12 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                     return Err(IoError::Parse(format!("line {n}: {what}")));
                 }
                 let c = numbers(&rest[..6], 6, what, n)?;
-                scene.notes.sections.push(Section { point: p3(&c), normal: p3(&c[3..]), active: rest[6] != "off" });
+                let plane = Section { point: p3(&c), normal: p3(&c[3..]), active: rest[6] != "off" };
+                // inside a definition: one placed in it (version 16); before that a section line was always the model's
+                match block {
+                    Some(d) if version >= 16 => scene.defs[d].sections.push(plane),
+                    _ => scene.notes.sections.push(plane),
+                }
             }
             "attr" if version >= 5 => {
                 let Some(d) = block else { return Err(IoError::Parse(format!("line {n}: an attribute belongs inside a definition"))) };
@@ -651,6 +659,13 @@ fn write_instances(s: &mut String, instances: &[Instance], layers: usize, textur
     }
 }
 
+/// A `section` line for each plane.
+fn write_sections(s: &mut String, sections: &[Section]) {
+    for sec in sections {
+        s.push_str(&format!("section {} {} {}\n", v3(sec.point), v3(sec.normal), if sec.active { "on" } else { "off" }));
+    }
+}
+
 fn v3(p: [f64; 3]) -> String {
     format!("{} {} {}", p[0], p[1], p[2])
 }
@@ -677,7 +692,10 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     let edge_colors = std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| !c.mesh.edge_colors.is_empty());
     let painted =
         std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).any(|c| c.instances.iter().any(|i| i.paint.is_some()));
-    let version = if painted {
+    let inner_sections = scene.defs.iter().any(|d| !d.sections.is_empty());
+    let version = if inner_sections {
+        16
+    } else if painted {
         15
     } else if edge_colors {
         14
@@ -751,6 +769,7 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
         if let Some(p) = &d.part {
             s.push_str(&format!("part {}\n", quote(p)));
         }
+        write_sections(&mut s, &d.sections);
         s.push_str("end\n");
     }
     let n = &scene.notes;
@@ -769,9 +788,7 @@ pub fn write_scene_units(scene: &Scene, units: Units) -> Vec<u8> {
     for t in &n.screen_texts {
         s.push_str(&format!("screentext {} {} {}\n", t.x, t.y, quote(&t.text)));
     }
-    for sec in &n.sections {
-        s.push_str(&format!("section {} {} {}\n", v3(sec.point), v3(sec.normal), if sec.active { "on" } else { "off" }));
-    }
+    write_sections(&mut s, &n.sections);
     for t in &scene.textures {
         s.push_str(&format!("texture {} {} {} {}\n", quote(&t.name), quote(&t.path), t.size[0], t.size[1]));
     }
@@ -963,6 +980,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: s.root.mesh.clone(), instances: Vec::new() },
         });
         g.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
@@ -993,7 +1011,7 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 16\n").contains("newer Daedalus"), "{}", e("daedalus 16\n"));
+        assert!(e("daedalus 17\n").contains("newer Daedalus"), "{}", e("daedalus 17\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
         assert!(e("hello\n").contains("not a .daedalus file"));
@@ -1017,6 +1035,7 @@ mod tests {
             cut: true,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: cube(), instances: vec![] },
         });
         let turn = Xform::from_fn(|p| [-p[1] + 2.0, p[0], p[2] + 0.5]);
@@ -1027,6 +1046,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: Mesh::new(), instances: vec![Instance { def: 0, xf: turn, hidden: false, layer: 0, paint: None, id: 0 }] },
         });
         s.root.instances.push(Instance { def: 1, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });
@@ -1083,6 +1103,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: cube(), instances: vec![] },
         });
         s.defs[0].ctx.mesh.set_layer(2, 2);
@@ -1176,6 +1197,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: group, instances: Vec::new() },
         });
         s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
@@ -1208,6 +1230,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: cube(), instances: Vec::new() },
         });
         let leaf = |x: f64, paint: Option<Paint>| Instance {
@@ -1225,6 +1248,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: Mesh::new(), instances: vec![leaf(0.0, None), leaf(2.0, Some([0, 0, 255].into()))] },
         });
         s.root.instances.push(leaf(4.0, None));
@@ -1253,6 +1277,36 @@ mod tests {
         assert!(e(&plain.replace("daedalus 15", "daedalus 14")).contains("an instance is"), "paint needs version 15");
         assert!(e(&plain.replace("paint 0 0 255", "paint 0 0 256")).contains("over 255"));
         assert!(e(&plain.replace("paint 0 0 255", "paint 0 0")).contains("an instance's paint"));
+    }
+
+    #[test]
+    fn a_section_plane_inside_a_group_is_saved_as_version_16_and_read_back_in_its_group() {
+        let mut s = Scene::from_mesh(cube());
+        s.defs.push(Definition {
+            name: "Group#1".into(),
+            component: false,
+            glue: false,
+            cut: false,
+            attributes: Vec::new(),
+            part: None,
+            sections: Vec::new(),
+            ctx: Context { mesh: cube(), instances: Vec::new() },
+        });
+        s.root.instances.push(Instance { def: 0, xf: Xform::translation([3.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });
+        s.notes.sections.push(Section { point: [0.5, 0.0, 0.0], normal: [1.0, 0.0, 0.0], active: true });
+        assert!(String::from_utf8(write_scene(&s)).unwrap().starts_with("daedalus 3\n"), "the model's own plane: as before");
+        s.defs[0].sections.push(Section { point: [0.0, 0.0, 0.25], normal: [0.0, 0.0, 1.0], active: true });
+        s.defs[0].sections.push(Section { point: [0.0, 0.5, 0.0], normal: [0.0, -1.0, 0.0], active: false });
+        let text = String::from_utf8(write_scene(&s)).unwrap();
+        assert!(text.starts_with("daedalus 16\n"), "{text}");
+        let back = read_scene(text.as_bytes()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.defs[0].sections.len(), 2);
+        assert_eq!(back.notes.sections.len(), 1, "the group's planes are not the model's");
+        // an older version's section line inside a definition was the model's own
+        let old = "daedalus 15\nv 0 0 0\ndef \"G\" group\nsection 0 0 0 0 0 1 on\nend\n";
+        let back = read_scene(old.as_bytes()).unwrap();
+        assert_eq!((back.notes.sections.len(), back.defs[0].sections.len()), (1, 0));
     }
 
     #[test]
@@ -1285,6 +1339,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context {
                 mesh: cube(),
                 instances: vec![Instance { def: 1, xf: Xform::IDENTITY, hidden: true, layer: 0, paint: None, id: 0 }],
@@ -1297,6 +1352,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: cube(), instances: Vec::new() },
         });
         s.defs[0].ctx.mesh.set_hidden(0, true);

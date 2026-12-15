@@ -145,7 +145,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
         (n.dims.len(), "dimension", "dimensions"),
         (n.labels.len(), "text note", "text notes"),
         (n.screen_texts.len(), "screen text", "screen texts"),
-        (n.sections.len(), "section plane", "section planes"),
+        (scene.section_count(), "section plane", "section planes"),
     ] {
         if k > 0 {
             out.push(count(k, one, many));
@@ -384,6 +384,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: m, instances: Vec::new() },
         });
         s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
@@ -422,6 +423,16 @@ mod tests {
         assert!(left_out(Format::Stl, &s).contains(&study) && left_out(Format::Step, &s).contains(&study));
         assert!(left_out(Format::Native, &s).is_empty());
         s.notes.stress = None;
+        // a section plane inside the group is a .ddls's alone too, counted with the model's own
+        s.defs[0].sections.push(daedalus_core::scene::Section { point: [0.0; 3], normal: [0.0, 0.0, 1.0], active: true });
+        for f in [Format::Stl, Format::Step, Format::Dxf, Format::ThreeMf] {
+            assert!(left_out(f, &s).contains(&"1 section plane".to_string()), "{f:?}");
+        }
+        s.notes.sections.push(daedalus_core::scene::Section { point: [0.0; 3], normal: [1.0, 0.0, 0.0], active: false });
+        assert!(left_out(Format::Step, &s).contains(&"2 section planes".to_string()));
+        assert!(left_out(Format::Native, &s).is_empty());
+        s.defs[0].sections.clear();
+        s.notes.sections.clear();
         // a line's colour (DAE-90) is kept by .ddls and DXF only; OBJ, STL and DAE leave the line out, named once
         s.defs[0].ctx.mesh.set_edge_color(1, v, Some([0, 0, 255]));
         let colours = |f: Format, s: &Scene| left_out(f, s).into_iter().filter(|l| l.contains("colours of")).collect::<Vec<_>>();
@@ -452,6 +463,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh, instances },
         };
         let mut s = Scene::default();

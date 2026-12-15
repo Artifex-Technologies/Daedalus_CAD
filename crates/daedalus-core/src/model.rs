@@ -1,6 +1,6 @@
 use crate::collapse::Welded;
 use crate::halfedge::KeptMesh;
-use crate::scene::{Context, Definition, Instance, InstanceId, Layer, Notes, Page, PageCamera, Piece, Scene, Texture, Xform};
+use crate::scene::{Context, Definition, Instance, InstanceId, Layer, Notes, Page, PageCamera, Piece, Scene, Section, Texture, Xform};
 use crate::{HalfEdgeMesh, Mesh, Paint, TopologyError, VertexId};
 use std::sync::Arc;
 
@@ -871,6 +871,59 @@ impl Model {
         });
     }
 
+    /// The section planes placed in the open context (the model's own at the top level, else the open group's or
+    /// component's, see [`Scene::sections`]), in the model's coordinates.
+    pub fn sections(&self) -> Vec<Section> {
+        let w = self.scene.world(&self.open);
+        self.scene.sections(&self.open).iter().map(|s| s.placed(&w)).collect()
+    }
+
+    /// Changes the open context's section planes, handed to `f` in the model's coordinates (see [`Model::sections`]), as one
+    /// undo step; a plane `f` leaves where it was keeps its own coordinates to the bit. No step when nothing changed.
+    pub fn edit_sections(&mut self, f: impl FnOnce(&mut Vec<Section>)) {
+        let before = self.sections();
+        let mut after = before.clone();
+        f(&mut after);
+        if after == before {
+            return;
+        }
+        let _ = self.edit_scene(|_, s, open| {
+            let back = s.world(open).inverse().ok_or(TopologyError::DegenerateNormal)?;
+            let own = s.sections(open).to_vec();
+            let kept = |a: &Section| before.iter().position(|b| b.point == a.point && b.normal == a.normal).map(|j| own[j]);
+            let list: Vec<Section> =
+                after.iter().map(|a| kept(a).map_or_else(|| a.placed(&back), |o| Section { active: a.active, ..o })).collect();
+            *s.sections_mut(open).ok_or_else(nothing)? = list;
+            Ok(())
+        });
+    }
+
+    /// The section plane cutting the open context's own geometry: the cutting one of the nearest group or component it
+    /// lies in (see [`Scene::cut_around`]), in the model's coordinates.
+    pub fn cut_around(&self) -> Option<Section> {
+        self.scene.cut_around(&self.open)
+    }
+
+    /// Create Group from Slice: the lines where the open context's section plane `i` crosses what it holds (its own
+    /// geometry and its groups and components, what is shown of them), as a new group of loose lines in it. One undo
+    /// step; returns the new instance's index.
+    pub fn group_from_slice(&mut self, i: usize) -> Result<usize, TopologyError> {
+        let plane = *self.sections().get(i).ok_or_else(nothing)?;
+        let w = self.scene.world(&self.open);
+        let mut held = self.mesh.to_mesh().without_hidden();
+        for inst in self.instances() {
+            self.scene.flatten_instance(inst, &w, &mut held);
+        }
+        // the pieces' ends meet to the bit (see `section::cut_lines`), so each corner is made once
+        let mut slice = Mesh::new();
+        let mut corners: std::collections::HashMap<[u64; 3], u32> = std::collections::HashMap::new();
+        for (a, b) in crate::section::cut_lines(&held, 0..held.faces.len(), plane.point, plane.normal) {
+            let [a, b] = [a, b].map(|p| *corners.entry(p.map(f64::to_bits)).or_insert_with(|| slice.add_vertex(p)));
+            slice.lines.push([a, b]);
+        }
+        self.place_group(&slice, false)
+    }
+
     /// Make Group / Make Component: `faces` of the open context, and its `instances`, become one new instance of a new
     /// definition, whose origin is the lowest corner of what went in. Returns the new instance's index.
     pub fn make_group(&mut self, faces: &[usize], instances: &[usize], component: bool) -> Result<usize, TopologyError> {
@@ -905,6 +958,7 @@ impl Model {
                 cut: false,
                 attributes: Vec::new(),
                 part: None,
+                sections: Vec::new(),
                 ctx: Context { mesh: part.transformed(&to_def), instances: inner },
             });
             let def = s.defs.len() - 1;
@@ -919,10 +973,10 @@ impl Model {
         })
     }
 
-    /// Adds `mesh` (in model coordinates) as a new group or component in the open context, its origin at the lowest
-    /// corner (3D Text). One undo step; returns the new instance's index.
+    /// Adds `mesh` (in model coordinates; faces, loose lines or both) as a new group or component in the open context, its
+    /// origin at the lowest corner (3D Text, Create Group from Slice). One undo step; returns the new instance's index.
     pub fn place_group(&mut self, mesh: &Mesh, component: bool) -> Result<usize, TopologyError> {
-        if mesh.faces.is_empty() {
+        if mesh.faces.is_empty() && mesh.lines.is_empty() {
             return Err(nothing());
         }
         HalfEdgeMesh::from_mesh(mesh)?;
@@ -940,6 +994,7 @@ impl Model {
                 cut: false,
                 attributes: Vec::new(),
                 part: None,
+                sections: Vec::new(),
                 ctx: Context { mesh: mesh.transformed(&to_def), instances: Vec::new() },
             });
             let def = s.defs.len() - 1;
@@ -983,6 +1038,7 @@ impl Model {
                 cut: false,
                 attributes: Vec::new(),
                 part: Some(text),
+                sections: Vec::new(),
                 ctx: Context { mesh: faces.clone(), instances: Vec::new() },
             });
             let def = s.defs.len() - 1;
@@ -1132,6 +1188,7 @@ impl Model {
                     cut: false,
                     attributes: Vec::new(),
                     part: None,
+                    sections: Vec::new(),
                     ctx: Context { mesh: r.transformed(&to_def), instances: Vec::new() },
                 });
                 let def = s.defs.len() - 1;
@@ -1351,6 +1408,11 @@ impl Model {
                     HalfEdgeMesh::from_mesh(&apart)?
                 }
             };
+            // its section planes come out into the open context, the cutting one still cutting when none here does
+            let planes: Vec<Section> = s.defs[inst.def].sections.iter().map(|p| p.placed(&inst.xf)).collect();
+            let here = s.sections_mut(open).ok_or_else(nothing)?;
+            let cutting = here.iter().any(|p| p.active);
+            here.extend(planes.into_iter().map(|p| Section { active: p.active && !cutting, ..p }));
             let ctx = s.ctx_mut(open).ok_or_else(nothing)?;
             ctx.instances.remove(i);
             // a group inside keeps its identity, unless one here has it already (see `Scene::identify`)
@@ -3302,6 +3364,88 @@ mod tests {
         let i = m.make_group(&all, &[], true).unwrap();
         let def = m.instances()[i].def;
         (m, i, def)
+    }
+
+    /// The section plane each instance's pieces are cut by (see `Piece::cut`), by instance of the open context.
+    fn cuts(m: &mut Model) -> Vec<Vec<Option<Section>>> {
+        m.with_part_pieces(|inside, _| inside.iter().map(|(_, pieces)| pieces.iter().map(|p| p.cut).collect()).collect())
+    }
+
+    #[test]
+    fn a_section_plane_placed_in_an_open_group_cuts_only_that_group_and_comes_out_when_it_is_exploded() {
+        // two cubes, each a group of its own: the second's origin is 3 m along x
+        let mut m = Model::new();
+        for x in [0.0, 3.0] {
+            let f = m.add_rectangle([x, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+            m.push_pull(f, 1.0).unwrap();
+            let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+            m.make_group(&all, &[], false).unwrap();
+        }
+        m.open(1).unwrap();
+        let plane = Section { point: [3.5, 0.5, 0.5], normal: [1.0, 0.0, 0.0], active: true };
+        m.edit_sections(|s| s.push(plane));
+        assert_eq!(m.sections(), vec![plane], "shown where it was placed");
+        assert_eq!(m.cut_around(), Some(plane), "it cuts the open group's own faces");
+        let def = m.document().root.instances[1].def;
+        assert_eq!(m.document().defs[def].sections[0].point, [0.5, 0.5, 0.5], "kept in the group's own coordinates");
+        m.close();
+        assert!(m.sections().is_empty() && m.notes().cutting().is_none(), "the model's own planes are not the group's");
+        assert_eq!(m.cut_around(), None);
+        assert_eq!(cuts(&mut m), vec![vec![None], vec![Some(plane)]], "the other group is not cut");
+        // moved, the group takes its plane with it
+        m.transform_instances(&[1], &Xform::translation([0.0, 2.0, 0.0])).unwrap();
+        assert_eq!(cuts(&mut m)[1][0].map(|s| s.point), Some([3.5, 2.5, 0.5]));
+        m.undo();
+        // exploded, its plane is the model's, still cutting (the model had none cutting)
+        m.explode(1).unwrap();
+        assert_eq!(m.notes().sections, vec![plane]);
+        assert_eq!(cuts(&mut m), vec![vec![None]]);
+        m.undo();
+        assert_eq!(cuts(&mut m)[1], vec![Some(plane)], "one undo step");
+    }
+
+    #[test]
+    fn create_group_from_slice_makes_a_group_of_the_lines_the_plane_cuts() {
+        let (mut m, _, _) = cube_component();
+        // a loose box beside the component, and a plane across both at a quarter of the way up
+        let f = m.add_rectangle([3.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        m.push_pull(f, 1.0).unwrap();
+        m.edit_sections(|s| crate::scene::add_section(s, [0.0, 0.0, 0.25], [0.0, 0.0, 1.0]));
+        let state = m.state();
+        let g = m.group_from_slice(0).unwrap();
+        let mut slice = Mesh::new();
+        let doc = m.document();
+        doc.flatten_instance(&doc.root.instances[g], &Xform::IDENTITY, &mut slice);
+        assert_eq!((slice.lines.len(), slice.positions.len(), slice.faces.len()), (8, 8, 0), "a square round each, corners shared");
+        assert!(slice.positions.iter().all(|p| (p[2] - 0.25).abs() < 1e-12));
+        assert_eq!(m.mesh().face_count(), 6, "the loose box is left as it was");
+        m.undo();
+        assert_eq!(m.state(), state, "one undo step");
+        // a plane past everything slices nothing, and nothing is made
+        m.edit_sections(|s| crate::scene::add_section(s, [0.0, 0.0, 5.0], [0.0, 0.0, 1.0]));
+        let before = m.document();
+        assert!(m.group_from_slice(1).is_err());
+        assert_eq!(m.document(), before);
+    }
+
+    #[test]
+    fn a_section_plane_in_a_component_cuts_every_copy_where_it_is_placed() {
+        let (mut m, i, _) = cube_component();
+        m.copy_instances(&[i], &Xform::translation([2.0, 0.0, 0.0])).unwrap();
+        m.open(i).unwrap();
+        m.edit_sections(|s| s.push(Section { point: [0.0, 0.0, 0.25], normal: [0.0, 0.0, 1.0], active: true }));
+        m.close();
+        let cut = cuts(&mut m);
+        assert_eq!(cut.len(), 2);
+        for c in cut {
+            assert_eq!(c[0].map(|s| (s.point[2], s.normal)), Some((0.25, [0.0, 0.0, 1.0])));
+        }
+        // stopped from cutting, it is still there and cuts nothing
+        m.open(i).unwrap();
+        m.edit_sections(|s| s[0].active = false);
+        assert_eq!(m.sections().len(), 1);
+        m.close();
+        assert_eq!(cuts(&mut m), vec![vec![None], vec![None]]);
     }
 
     #[test]
@@ -5522,6 +5666,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: def, instances: Vec::new() },
         });
         for x in [0.0, 2.0] {
@@ -5563,6 +5708,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: inside, instances: Vec::new() },
         });
         s.root.instances.push(Instance { def: 0, xf: Xform::translation([2.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });

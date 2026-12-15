@@ -75,6 +75,22 @@ pub fn save_units(u: Units) {
     save("units", u.key());
 }
 
+/// The section fill's colour until one is chosen: a dark grey, so a cut reads as solid.
+pub const FILL_COLOR: [u8; 3] = [61, 61, 69];
+
+/// A colour as settings.conf keeps it: red, green and blue, 0 to 255, apart.
+pub fn color_text(c: [u8; 3]) -> String {
+    format!("{} {} {}", c[0], c[1], c[2])
+}
+
+/// [`color_text`] read back (None for anything else).
+pub fn parse_color(t: &str) -> Option<[u8; 3]> {
+    match t.split_whitespace().map(str::parse).collect::<Result<Vec<u8>, _>>().ok()?[..] {
+        [r, g, b] => Some([r, g, b]),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +104,13 @@ mod tests {
         assert_eq!(get(&t, "units").as_deref(), Some("ft-in"));
         assert_eq!(t.matches("units").count(), 1, "replaced, not added twice");
         assert_eq!(Units::from_key("ft-in"), Some(Units::FeetInches));
+    }
+
+    #[test]
+    fn a_colour_reads_back_and_a_bad_one_is_none() {
+        assert_eq!(parse_color(&color_text([200, 7, 0])), Some([200, 7, 0]));
+        assert_eq!(parse_color("200 7"), None);
+        assert_eq!(parse_color("256 0 0"), None);
     }
 
     #[test]

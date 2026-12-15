@@ -29,11 +29,18 @@ pub enum UiAction {
     ToggleOrtho,
     FaceStyle(FaceStyle),
     BackEdges,
-    /// View > Section Cuts on or off; Edit > Delete Section Plane.
+    /// View > Section Planes, Section Cuts and Section Fill on or off; the fill's colour.
+    SectionPlanes,
     SectionCuts,
-    DeleteSection,
-    /// View > Section Planes: plane `i` cuts (None: none).
+    SectionFill,
+    FillColor([u8; 3]),
+    /// View > Active Cut: the open context's section plane `i` cuts (None: none).
     ActiveSection(Option<usize>),
+    /// On the selected section plane: Active Cut on or off, Reverse, Align View, Create Group from Slice.
+    ActiveCut,
+    ReverseSection,
+    AlignView,
+    GroupFromSlice,
     DeleteDimensions,
     /// Paint Bucket's colour (None: the default material).
     PaintColor(Option<[u8; 3]>),
@@ -307,10 +314,15 @@ pub struct UiView<'a> {
     pub texts: Vec<(Pos2, String, bool)>,
     /// Screen text: where on screen (points, its centre), the words, and whether it is lit.
     pub screen_texts: Vec<(Pos2, String, bool)>,
-    /// A section plane is placed, and whether it cuts.
+    /// The selected section plane, and whether it cuts.
     pub section: Option<bool>,
-    /// Every section plane: whether it cuts.
+    /// Every section plane of the open context: whether it cuts.
     pub sections: Vec<bool>,
+    /// View > Section Planes, Section Cuts and Section Fill, and the fill's colour.
+    pub show_section_planes: bool,
+    pub show_section_cuts: bool,
+    pub section_fill: bool,
+    pub fill_color: [u8; 3],
     /// Camera > Previous has a view to go back to.
     pub can_go_back: bool,
     /// Something is selected (faces or groups).
@@ -421,10 +433,18 @@ pub fn context_menu(ctx: &egui::Context, at: Pos2, v: &UiView, fresh: bool) -> (
                 } else if v.face_for_part {
                     item(ui, v.editable, "Make Sheet Metal Part…", "", UiAction::SheetMetal);
                 }
-                item(ui, v.editable && v.has_selection, "Erase", "Delete", UiAction::Erase);
+                item(ui, v.editable && (v.has_selection || v.section.is_some()), "Erase", "Delete", UiAction::Erase);
                 item(ui, v.editable && v.has_selection, "Hide", HIDE_SHORTCUT, UiAction::Hide);
                 if v.selection_hidden {
                     item(ui, v.editable, "Unhide", "", UiAction::UnhideSelected);
+                }
+                // a section plane selected: as SketchUp's menu on one
+                if let Some(cuts) = v.section {
+                    ui.separator();
+                    item(ui, v.editable, "Reverse", "", UiAction::ReverseSection);
+                    item(ui, v.editable, if cuts { "Active Cut  \u{2713}" } else { "Active Cut" }, "", UiAction::ActiveCut);
+                    item(ui, true, "Align View", "", UiAction::AlignView);
+                    item(ui, v.editable, "Create Group from Slice", "", UiAction::GroupFromSlice);
                 }
                 ui.separator();
                 let kind = if v.one_instance == Some(true) { "Component" } else { "Group" };
@@ -953,10 +973,6 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     actions.push(UiAction::DeleteDimensions);
                     ui.close_menu();
                 }
-                if ui.add_enabled(v.section.is_some(), egui::Button::new("Delete Section Plane")).clicked() {
-                    actions.push(UiAction::DeleteSection);
-                    ui.close_menu();
-                }
             });
             ui.menu_button("Camera", |ui| {
                 if ui.add_enabled(v.can_go_back, egui::Button::new("Previous")).clicked() {
@@ -1047,8 +1063,28 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     actions.push(UiAction::ColorByLayer);
                     ui.close_menu();
                 }
-                if v.sections.len() > 1 {
-                    ui.menu_button("Section Planes", |ui| {
+                let mut planes = v.show_section_planes;
+                if ui.checkbox(&mut planes, "Section Planes").clicked() {
+                    actions.push(UiAction::SectionPlanes);
+                    ui.close_menu();
+                }
+                let mut cuts = v.show_section_cuts;
+                if ui.checkbox(&mut cuts, "Section Cuts").clicked() {
+                    actions.push(UiAction::SectionCuts);
+                    ui.close_menu();
+                }
+                ui.horizontal(|ui| {
+                    let mut fill = v.section_fill;
+                    if ui.checkbox(&mut fill, "Section Fill").clicked() {
+                        actions.push(UiAction::SectionFill);
+                    }
+                    let mut color = v.fill_color;
+                    if egui::color_picker::color_edit_button_srgb(ui, &mut color).changed() {
+                        actions.push(UiAction::FillColor(color));
+                    }
+                });
+                if !v.sections.is_empty() {
+                    ui.menu_button("Active Cut", |ui| {
                         if ui.radio(!v.sections.contains(&true), "None cuts").clicked() {
                             actions.push(UiAction::ActiveSection(None));
                             ui.close_menu();
@@ -1060,11 +1096,6 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                             }
                         }
                     });
-                }
-                let mut cuts = v.section == Some(true);
-                if ui.add_enabled(v.section.is_some(), egui::Checkbox::new(&mut cuts, "Section Cuts")).clicked() {
-                    actions.push(UiAction::SectionCuts);
-                    ui.close_menu();
                 }
                 ui.separator();
                 ui.label(egui::RichText::new("Toolbar").weak());

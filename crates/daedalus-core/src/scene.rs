@@ -158,6 +158,9 @@ pub struct Definition {
     /// owns that kind of part reads (`daedalus-sheet`). `ctx` then holds the part's faces, made from it; the core treats them
     /// as any component's.
     pub part: Option<String>,
+    /// The section planes placed inside it, in its coordinates: the one cutting (one at most) cuts only what is inside it,
+    /// in every copy, as SketchUp's does.
+    pub sections: Vec<Section>,
     pub ctx: Context,
 }
 
@@ -200,6 +203,21 @@ pub struct Section {
     pub point: [f64; 3],
     pub normal: [f64; 3],
     pub active: bool,
+}
+
+impl Section {
+    /// The plane where `xf` puts it: its point carried, its normal kept square to the plane (carried by the transpose of
+    /// `xf`'s inverse, so a stretched group is still cut along the same plane), at unit length.
+    pub fn placed(&self, xf: &Xform) -> Section {
+        let n = self.normal;
+        let normal = match xf.inverse() {
+            Some(Xform(m)) => [0, 1, 2].map(|c| m[0][c] * n[0] + m[1][c] * n[1] + m[2][c] * n[2]),
+            None => n,
+        };
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        let normal = if len > 1e-12 { normal.map(|c| c / len) } else { n };
+        Section { point: xf.apply(self.point), normal, ..*self }
+    }
 }
 
 /// The drawing axes (Axes tool): where they meet and their red, green and blue directions (unit length, at right angles).
@@ -247,38 +265,27 @@ impl Notes {
             && self.stress.is_none()
     }
 
-    /// Which section plane is current: the one cutting, else the last placed.
-    pub fn current_section(&self) -> Option<usize> {
-        self.sections.iter().position(|s| s.active).or(self.sections.len().checked_sub(1))
-    }
-
-    /// The current section plane (see [`Notes::current_section`]).
-    pub fn section(&self) -> Option<Section> {
-        self.current_section().map(|i| self.sections[i])
-    }
-
-    pub fn section_mut(&mut self) -> Option<&mut Section> {
-        self.current_section().map(|i| &mut self.sections[i])
-    }
-
-    /// The section plane that cuts, if one does.
+    /// The model's own section plane that cuts, if one does: it cuts everything (a group's own cuts only what is in it).
     pub fn cutting(&self) -> Option<Section> {
         self.sections.iter().copied().find(|s| s.active)
     }
+}
 
-    /// A new section plane, cutting (the others stop).
-    pub fn add_section(&mut self, point: [f64; 3], normal: [f64; 3]) {
-        for s in &mut self.sections {
-            s.active = false;
-        }
-        self.sections.push(Section { point, normal, active: true });
-    }
+/// Which of the section planes of one context is current: the one cutting, else the last placed.
+pub fn current_section(sections: &[Section]) -> Option<usize> {
+    sections.iter().position(|s| s.active).or(sections.len().checked_sub(1))
+}
 
-    /// Section plane `i` cuts and the others not (None: none cuts).
-    pub fn activate_section(&mut self, i: Option<usize>) {
-        for (k, s) in self.sections.iter_mut().enumerate() {
-            s.active = Some(k) == i;
-        }
+/// A new section plane among `sections`, cutting (the others stop: one cuts at most in a context, as in SketchUp).
+pub fn add_section(sections: &mut Vec<Section>, point: [f64; 3], normal: [f64; 3]) {
+    activate_section(sections, None);
+    sections.push(Section { point, normal, active: true });
+}
+
+/// Section plane `i` cuts and the others not (None: none cuts).
+pub fn activate_section(sections: &mut [Section], i: Option<usize>) {
+    for (k, s) in sections.iter_mut().enumerate() {
+        s.active = Some(k) == i;
     }
 }
 
@@ -404,21 +411,31 @@ pub struct Piece<'a> {
     /// The layer of the nearest group or component around it that is on one besides Layer0 (0: none): as SketchUp colours
     /// by tag, geometry on Layer0 inside a group shows the group's layer.
     pub layer: u16,
+    /// The section plane cutting the nearest group or component around it (its own included) that has one cutting, in the
+    /// model's coordinates: it cuts only what is inside that group (the model's own plane, in [`Notes`], cuts everything).
+    pub cut: Option<Section>,
 }
 
-/// What a piece takes from the groups and components around it: paint (see [`Piece::paint`]), and a layer (see
-/// [`Piece::layer`]).
+/// What a piece takes from the groups and components around it: paint (see [`Piece::paint`]), a layer (see
+/// [`Piece::layer`]) and a section plane (see [`Piece::cut`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct Around {
     paint: Option<crate::Paint>,
     layer: u16,
+    cut: Option<Section>,
 }
 
 impl Around {
     /// What the inside of instance `inst` takes: the Material its Dynamic Component attributes give it (`material`), else
     /// its own paint, else the paint around it; its own layer, unless it is on Layer0.
     fn inside(self, inst: &Instance, material: Option<crate::Paint>) -> Around {
-        Around { paint: material.or(inst.paint).or(self.paint), layer: if inst.layer != 0 { inst.layer } else { self.layer } }
+        Around { paint: material.or(inst.paint).or(self.paint), layer: if inst.layer != 0 { inst.layer } else { self.layer }, ..self }
+    }
+
+    /// What the inside of definition `def` placed by `xf` takes: its own cutting section plane, put in place, else the one
+    /// around it.
+    fn cut_by(self, def: &Definition, xf: &Xform) -> Around {
+        Around { cut: def.sections.iter().find(|s| s.active).map(|s| s.placed(xf)).or(self.cut), ..self }
     }
 }
 
@@ -556,6 +573,45 @@ impl Scene {
         w
     }
 
+    /// The definition the context at `path` is the inside of (None at the top level, or for a path that leads nowhere).
+    fn def_of(&self, path: &[usize]) -> Option<usize> {
+        let (&last, up) = path.split_last()?;
+        Some(self.ctx(up)?.instances.get(last)?.def)
+    }
+
+    /// The section planes placed in the context at `path`: the model's own at the top level ([`Notes::sections`]), else
+    /// those of the definition opened last ([`Definition::sections`], in its coordinates).
+    pub fn sections(&self, path: &[usize]) -> &[Section] {
+        match self.def_of(path).and_then(|d| self.defs.get(d)) {
+            Some(d) => &d.sections,
+            None => &self.notes.sections,
+        }
+    }
+
+    /// [`Scene::sections`] to change (None for a path that leads nowhere).
+    pub fn sections_mut(&mut self, path: &[usize]) -> Option<&mut Vec<Section>> {
+        if path.is_empty() {
+            return Some(&mut self.notes.sections);
+        }
+        let d = self.def_of(path)?;
+        self.defs.get_mut(d).map(|d| &mut d.sections)
+    }
+
+    /// How many section planes the model holds: its own and those placed inside groups and components (each once, however
+    /// many copies show it).
+    pub fn section_count(&self) -> usize {
+        self.notes.sections.len() + self.defs.iter().map(|d| d.sections.len()).sum::<usize>()
+    }
+
+    /// The section plane cutting the geometry of the context at `path` (see [`Piece::cut`]): the cutting one of the nearest
+    /// group or component along the path that has one, the one opened last first, in the model's coordinates.
+    pub fn cut_around(&self, path: &[usize]) -> Option<Section> {
+        (1..=path.len()).rev().find_map(|k| {
+            let s = self.defs.get(self.def_of(&path[..k])?)?.sections.iter().find(|s| s.active)?;
+            Some(s.placed(&self.world(&path[..k])))
+        })
+    }
+
     /// Adds instance `inst`'s geometry (and everything nested in it), placed by `parent` then its own transform, to `out`, as
     /// its Dynamic Component attributes draw it (Hidden, Copies, Material; `crate::model::dc_view`).
     pub fn flatten_instance(&self, inst: &Instance, parent: &Xform, out: &mut Mesh) {
@@ -616,7 +672,8 @@ impl Scene {
         if depth > 64 {
             return;
         }
-        out(Piece { mesh: &d.ctx.mesh, xf: *xf, paint: around.paint, layer: around.layer });
+        let around = around.cut_by(d, xf);
+        out(Piece { mesh: &d.ctx.mesh, xf: *xf, paint: around.paint, layer: around.layer, cut: around.cut });
         for i in &d.ctx.instances {
             self.place(i, xf, depth + 1, around, values, out);
         }
@@ -792,7 +849,7 @@ impl Scene {
         let mut values = HashMap::new();
         let mut around = Around::default();
         for &step in path {
-            outside.push(Piece { mesh: &c.mesh, xf: w, paint: around.paint, layer: around.layer });
+            outside.push(Piece { mesh: &c.mesh, xf: w, paint: around.paint, layer: around.layer, cut: around.cut });
             for (i, inst) in c.instances.iter().enumerate() {
                 if i != step {
                     self.place(inst, &w, 0, around, &values, &mut |p| outside.push(p));
@@ -803,6 +860,7 @@ impl Scene {
             around = around.inside(inst, view.as_ref().and_then(|v| v.paint));
             values = view.map(|v| v.values).unwrap_or_default();
             w = w.after(&inst.xf);
+            around = around.cut_by(&self.defs[inst.def], &w);
             c = &self.defs[inst.def].ctx;
         }
         let inside = c
@@ -994,6 +1052,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: unit, instances: vec![] },
         });
         let inner = Instance { def: 0, xf: Xform::translation([0.0, 0.0, 1.0]), hidden: false, layer: 0, paint: None, id: 0 };
@@ -1004,6 +1063,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: Mesh::new(), instances: vec![inner, inner] },
         });
         s.root.instances.push(Instance { def: 1, xf: Xform::translation([5.0, 0.0, 0.0]), hidden: false, layer: 0, paint: None, id: 0 });
@@ -1035,6 +1095,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: Mesh::new(), instances },
         };
         let inst = |def: usize, layer: u16| Instance { def, xf: Xform::IDENTITY, hidden: false, layer, paint: None, id: 0 };
@@ -1079,6 +1140,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh: tri.clone(), instances },
         };
         let inst = |def: usize, paint: Option<crate::Paint>| Instance { def, xf: Xform::IDENTITY, hidden: false, layer: 0, paint, id: 0 };
@@ -1130,6 +1192,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh, instances },
         };
         let leaf = |x: f64| Instance { def: 0, xf: Xform::translation([x, 0.0, 1.0]), hidden: false, layer: 0, paint: None, id: 0 };
@@ -1164,6 +1227,7 @@ mod tests {
                     cut: false,
                     attributes: Vec::new(),
                     part: None,
+                    sections: Vec::new(),
                     ctx: Context { mesh, instances: if last { Vec::new() } else { vec![inst, inst] } },
                 });
             }

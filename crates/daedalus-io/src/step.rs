@@ -1179,7 +1179,7 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
         (n.dims.len(), "dimension", "dimensions"),
         (n.labels.len(), "text note", "text notes"),
         (n.screen_texts.len(), "screen text", "screen texts"),
-        (n.sections.len(), "section plane", "section planes"),
+        (scene.section_count(), "section plane", "section planes"),
     ] {
         if k > 0 {
             out.push(count(k, one, many));
@@ -2508,6 +2508,7 @@ impl<'f> Reader<'f> {
             cut: ours && words.contains(&"cut"),
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context::default(),
         }
     }
@@ -2823,6 +2824,7 @@ impl<'f> Reader<'f> {
                     cut: false,
                     attributes: Vec::new(),
                     part: None,
+                    sections: Vec::new(),
                     ctx: Context::default(),
                 });
                 self.of_rep.insert(rep, d);
@@ -3758,6 +3760,7 @@ mod tests {
             cut: false,
             attributes: Vec::new(),
             part: None,
+            sections: Vec::new(),
             ctx: Context { mesh, instances },
         }
     }

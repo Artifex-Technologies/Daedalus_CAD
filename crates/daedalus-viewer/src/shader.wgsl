@@ -3,15 +3,14 @@ struct Uniforms {
     light: vec4<f32>,
     // x: face style (0 shaded, 1 hidden line, 2 X-ray, 3 monochrome, 4 shaded with textures)
     style: vec4<f32>,
-    // Section Plane: xyz the normal of the side cut away, w the offset; all zero when there is none
+    // the model's own section plane, which cuts everything: xyz the normal of the side cut away, w the offset; all zero
+    // when there is none
     section: vec4<f32>,
-    // the eye (w = 1), or the direction toward it in parallel projection (w = 0)
-    eye: vec4<f32>,
 };
 
-// whether a world point lies on the side the section plane cuts away
-fn cut_away(p: vec3<f32>) -> bool {
-    return dot(u.section.xyz, u.section.xyz) > 0.5 && dot(p, u.section.xyz) > u.section.w;
+// whether a world point lies on the side a section plane (as u.section is given) cuts away
+fn beyond(plane: vec4<f32>, p: vec3<f32>) -> bool {
+    return dot(plane.xyz, plane.xyz) > 0.5 && dot(p, plane.xyz) > plane.w;
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -27,6 +26,8 @@ struct VertexIn {
     // where on its texture (in tiles: it repeats), and which layer (-1: none)
     @location(4) uv: vec2<f32>,
     @location(5) layer: f32,
+    // the section plane of the group round it that cuts it (zero: none)
+    @location(6) cut: vec4<f32>,
 };
 
 struct VertexOut {
@@ -37,6 +38,7 @@ struct VertexOut {
     @location(3) world: vec3<f32>,
     @location(4) uv: vec2<f32>,
     @location(5) layer: f32,
+    @location(6) cut: vec4<f32>,
 };
 
 @vertex
@@ -49,6 +51,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
     out.world = in.position;
     out.uv = in.uv;
     out.layer = in.layer;
+    out.cut = in.cut;
     return out;
 }
 
@@ -56,15 +59,16 @@ fn vs_main(in: VertexIn) -> VertexOut {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // sampled first, while every pixel still runs (a texture lookup needs its neighbours)
     let texel = textureSample(textures, tex_sampler, in.uv, max(i32(in.layer + 0.5), 0)).rgb;
-    if (cut_away(in.world)) {
+    // highlight 4: the cut's fill on the model's plane, 5: on the plane of the group round it; a fill is not cut away by the
+    // plane it lies on, only by the other
+    let fill = in.highlight > 3.5;
+    let on_group = in.highlight > 4.5;
+    if (((!fill || on_group) && beyond(u.section, in.world)) || ((!fill || !on_group) && beyond(in.cut, in.world))) {
         discard;
     }
-    // section fill: with a cut, the inside of a solid shows through it; its faces are seen from behind and drawn in a flat
-    // dark grey, so the cut reads as solid (not in X-ray)
-    let to_eye = select(u.eye.xyz, u.eye.xyz - in.world, u.eye.w > 0.5);
-    let sectioned = dot(u.section.xyz, u.section.xyz) > 0.5;
-    if (sectioned && dot(in.normal, to_eye) < 0.0 && (u.style.x < 1.5 || u.style.x > 2.5)) {
-        return vec4<f32>(0.24, 0.24, 0.27, 1.0);
+    // the fill: flat in its colour (see-through in X-ray)
+    if (fill) {
+        return vec4<f32>(in.color, select(1.0, 0.45, u.style.x > 1.5 && u.style.x < 2.5));
     }
     // Two-sided lighting: SketchUp-style models are often viewed from the back.
     let d = abs(dot(normalize(in.normal), normalize(u.light.xyz)));

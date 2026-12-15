@@ -3,7 +3,9 @@
 //! (SketchUp's Style toolbar) and Back Edges change how faces and hidden edges
 //! are drawn.
 
+use crate::sections::{cut_of_face, cut_of_vertex, Fill, Span};
 use bytemuck::{Pod, Zeroable};
+use daedalus_core::scene::Section;
 use daedalus_core::Mesh;
 use glam::Mat4;
 use std::sync::Arc;
@@ -25,6 +27,22 @@ struct Vertex {
     /// Where on the face's texture, in tiles (it repeats), and which texture layer (-1: none).
     uv: [f32; 2],
     layer: f32,
+    /// The section plane of the group round it that cuts it, as [`plane`] gives it (zero: none).
+    cut: [f32; 4],
+}
+
+/// What [`Vertex::highlight`] is for the cut's fill lying on the model's own section plane, and on the plane of the group
+/// round it: drawn flat in its colour, and not cut away by the plane it lies on.
+const FILL_ON_MODEL: f32 = 4.0;
+const FILL_ON_GROUP: f32 = 5.0;
+
+/// A section plane as the shaders take it: xyz the normal of the side cut away, w the offset (cut where dot(p, n) > w); all
+/// zero for none.
+pub fn plane(s: Option<Section>) -> [f32; 4] {
+    s.map_or([0.0; 4], |s| {
+        let n = gpu(s.normal);
+        [n[0], n[1], n[2], (s.point[0] * s.normal[0] + s.point[1] * s.normal[1] + s.point[2] * s.normal[2]) as f32]
+    })
 }
 
 /// Each texture's layer on the GPU is this many pixels square (an image of another size is resized to it).
@@ -38,12 +56,14 @@ const DEFAULT_FACE: [f32; 3] = [0.78, 0.80, 0.84];
 pub struct LineVertex {
     pub position: [f32; 3],
     pub color: [f32; 4],
+    /// The section plane of the group round the line that cuts it, as [`plane`] gives it (zero: none).
+    pub cut: [f32; 4],
 }
 
 impl LineVertex {
     /// A line's end at model point `p` (f64; the GPU takes f32).
     pub fn at(p: impl Into<[f64; 3]>, color: [f32; 4]) -> Self {
-        LineVertex { position: gpu(p.into()), color }
+        LineVertex { position: gpu(p.into()), color, cut: [0.0; 4] }
     }
 }
 
@@ -54,10 +74,8 @@ struct Uniforms {
     light: [f32; 4],
     /// x: how faces are drawn (0 shaded, 1 hidden line, 2 X-ray); y, z, w unused.
     style: [f32; 4],
-    /// Section Plane: xyz the normal of the side cut away, w the plane's offset (cut where dot(p, n) > w); zero: no cut.
+    /// The model's own cutting section plane, as [`plane`] gives it (zero: none): it cuts everything.
     section: [f32; 4],
-    /// The eye (w = 1), or in parallel projection the direction toward it (w = 0): which side of a face is seen.
-    eye: [f32; 4],
 }
 
 /// How faces are drawn, as SketchUp's Style toolbar offers.
@@ -120,6 +138,8 @@ pub struct Style {
 /// tiles lined up with the face (across: level in the face; up: square to that in it).
 /// `by_layer`: with View > Colour by Layer, each face's colour (its layer's), drawn instead of its paint or texture (none
 /// for a face that keeps its own, as the Stress Test's colours); `None` when it is off.
+/// `spans`: which group's section plane cuts each face (see [`Span`]).
+#[allow(clippy::too_many_arguments)]
 fn face_vertices(
     mesh: &Mesh,
     tris: &[Vec<[u32; 3]>],
@@ -128,9 +148,11 @@ fn face_vertices(
     faded_from: usize,
     tiles: &[[f64; 2]],
     by_layer: Option<&[Option<[u8; 3]>]>,
+    spans: &[Span],
 ) -> Vec<Vertex> {
     let mut out = Vec::new();
     for (fi, face) in mesh.faces.iter().enumerate() {
+        let cut = plane(cut_of_face(spans, fi));
         let normal = newell(mesh, face).map(|c| c as f32);
         let highlight = if fi >= faded_from {
             3.0
@@ -169,11 +191,33 @@ fn face_vertices(
                     }
                     None => ([0.0, 0.0], -1.0),
                 };
-                out.push(Vertex { position: gpu(p), normal, highlight, color, uv, layer });
+                out.push(Vertex { position: gpu(p), normal, highlight, color, uv, layer, cut });
             }
         }
     }
     out
+}
+
+/// The cut's fill, every triangle flat in `color` (see [`FILL_ON_MODEL`]), cut by the group's plane round it where it lies
+/// on the model's.
+fn fill_vertices(fills: &[Fill], color: [u8; 3]) -> Vec<Vertex> {
+    let color = color.map(|c| c as f32 / 255.0);
+    fills
+        .iter()
+        .flat_map(|f| {
+            let highlight = if f.own { FILL_ON_GROUP } else { FILL_ON_MODEL };
+            let cut = plane(f.cut);
+            f.triangles.iter().flatten().map(move |&v| Vertex {
+                position: gpu(f.positions[v as usize]),
+                normal: [0.0, 0.0, 1.0],
+                highlight,
+                color,
+                uv: [0.0; 2],
+                layer: -1.0,
+                cut,
+            })
+        })
+        .collect()
 }
 
 /// Edges of what lies outside an open group or component: drawn faint.
@@ -185,13 +229,14 @@ pub const SELECTED_EDGE: [f32; 4] = [0.05, 0.33, 0.95, 1.0];
 /// `edges`: the mesh's edges to draw (`Mesh::visible_edges`). `selected`: edges drawn in the selection colour, as vertex
 /// pairs (lower number first), sorted. `by_layer`: as [`face_vertices`] takes it; an edge with a colour of its own (a line
 /// read from a drawing) is drawn in it only when that is `None`, as View > Colour by Layer shows the layers' colours, not
-/// paint, even in a drawing of lines alone.
+/// paint, even in a drawing of lines alone. `spans`: which group's section plane cuts each edge (see [`Span`]).
 fn edge_vertices(
     mesh: &Mesh,
     edges: &[(u32, u32)],
     faded_vertex: u32,
     selected: &[[u32; 2]],
     by_layer: Option<&[Option<[u8; 3]>]>,
+    spans: &[Span],
 ) -> Vec<LineVertex> {
     // hidden edges, shown with View > Hidden Geometry, are drawn faded
     let hidden: std::collections::HashSet<(u32, u32)> = mesh.hidden_edges.iter().map(|&[a, b]| (a.min(b), a.max(b))).collect();
@@ -213,9 +258,10 @@ fn edge_vertices(
             } else {
                 own.get(&(a.min(b), a.max(b))).copied().unwrap_or(EDGE_COLOR)
             };
-            [(a, color), (b, color)]
+            let cut = plane(cut_of_vertex(spans, a));
+            [(a, color, cut), (b, color, cut)]
         })
-        .map(|(v, color)| LineVertex { position: gpu(mesh.positions[v as usize]), color })
+        .map(|(v, color, cut)| LineVertex { position: gpu(mesh.positions[v as usize]), color, cut })
         .collect()
 }
 
@@ -234,6 +280,15 @@ pub fn newell(mesh: &Mesh, face: &[u32]) -> [f64; 3] {
     }
     n.normalize_or_zero().into()
 }
+
+/// What the face shader reads of a [`Vertex`], field by field.
+const FACE_ATTRIBUTES: [wgpu::VertexAttribute; 7] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32x3, 4 => Float32x2, 5 => Float32, 6 => Float32x4];
+
+/// What the line shader reads of a segment, two [`LineVertex`]es: the first end's point, colour and plane, then the second
+/// end's point and colour (its plane is the first's, and is not read).
+const LINE_ATTRIBUTES: [wgpu::VertexAttribute; 5] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x4, 3 => Float32x3, 4 => Float32x4];
 
 /// Samples per pixel for the 3D scene: edges and faces are smoothed (anti-aliased) instead of stair-stepped.
 const MSAA: u32 = 4;
@@ -383,13 +438,13 @@ impl Renderer {
         let face_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32x3, 4 => Float32x2, 5 => Float32],
+            attributes: &FACE_ATTRIBUTES,
         };
         // a pair of line vertices (one segment) per instance: the shader turns it into a strip
         let line_layout = wgpu::VertexBufferLayout {
             array_stride: 2 * std::mem::size_of::<LineVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x3, 3 => Float32x4],
+            attributes: &LINE_ATTRIBUTES,
         };
         let pipeline = |label,
                         shader: &wgpu::ShaderModule,
@@ -549,6 +604,7 @@ impl Renderer {
     /// `selected_edges`: edges drawn in the selection colour (vertex pairs, lower number first, sorted).
     /// `tiles`: each texture's tile size, by number, and `by_layer` each face's layer colour with Colour by Layer, `None`
     /// without it (see `face_vertices`).
+    /// `spans`: which group's section plane cuts what (see [`Span`]); `fills` the cut's fill, drawn in `fill_color`.
     #[allow(clippy::too_many_arguments)]
     pub fn set_scene(
         &mut self,
@@ -561,9 +617,12 @@ impl Renderer {
         faded: (usize, u32),
         tiles: &[[f64; 2]],
         by_layer: Option<&[Option<[u8; 3]>]>,
+        spans: &[Span],
+        (fills, fill_color): (&[Fill], [u8; 3]),
     ) {
-        let faces = face_vertices(mesh, tris, selected, flagged, faded.0, tiles, by_layer);
-        let edges = edge_vertices(mesh, edges, faded.1, selected_edges, by_layer);
+        let mut faces = face_vertices(mesh, tris, selected, flagged, faded.0, tiles, by_layer, spans);
+        faces.extend(fill_vertices(fills, fill_color));
+        let edges = edge_vertices(mesh, edges, faded.1, selected_edges, by_layer, spans);
         self.faces = (self.buffer(bytemuck::cast_slice(&faces)), faces.len() as u32);
         self.edges = (self.buffer(bytemuck::cast_slice(&edges)), edges.len() as u32);
     }
@@ -584,15 +643,14 @@ impl Renderer {
     /// Draws one frame. `guides` (the axes) are hidden by geometry like edges;
     /// `overlay` lines (rubber bands) are drawn on top of everything.
     /// `line_width` is in pixels (scaled for HiDPI by the caller).
-    /// `section`: a section plane as (point on it, normal of the side cut away), or None.
+    /// `section`: the model's own cutting section plane (it cuts everything), or None.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         view_proj: Mat4,
-        eye: [f32; 4],
         style: Style,
         line_width: f32,
-        section: Option<([f32; 3], [f32; 3])>,
+        section: Option<Section>,
         guides: &[LineVertex],
         overlay: &[LineVertex],
         ui: UiFrame,
@@ -621,8 +679,7 @@ impl Renderer {
             view_proj: view_proj.to_cols_array_2d(),
             light: [0.4, -0.6, 0.9, 0.0],
             style: [mode, self.config.width as f32, self.config.height as f32, line_width],
-            section: section.map_or([0.0; 4], |(o, n)| [n[0], n[1], n[2], o[0] * n[0] + o[1] * n[1] + o[2] * n[2]]),
-            eye,
+            section: plane(section),
         };
         self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         let guide_buffer = self.buffer(bytemuck::cast_slice(guides));
@@ -770,6 +827,28 @@ mod shader_tests {
         }
     }
 
+    /// The shaders read each vertex's fields where the structs hold them.
+    #[test]
+    fn the_vertex_layouts_match_the_vertices() {
+        use super::{LineVertex, Vertex, FACE_ATTRIBUTES, LINE_ATTRIBUTES};
+        use std::mem::{offset_of, size_of};
+        let at = |a: &[wgpu::VertexAttribute]| a.iter().map(|a| a.offset as usize).collect::<Vec<_>>();
+        let face = [
+            offset_of!(Vertex, position),
+            offset_of!(Vertex, normal),
+            offset_of!(Vertex, highlight),
+            offset_of!(Vertex, color),
+            offset_of!(Vertex, uv),
+            offset_of!(Vertex, layer),
+            offset_of!(Vertex, cut),
+        ];
+        assert_eq!(at(&FACE_ATTRIBUTES), face);
+        let line = size_of::<LineVertex>();
+        let ends = [offset_of!(LineVertex, position), offset_of!(LineVertex, color), offset_of!(LineVertex, cut)];
+        assert_eq!(at(&LINE_ATTRIBUTES), [ends[0], ends[1], ends[2], line + ends[0], line + ends[1]]);
+        assert_eq!(size_of::<Vertex>(), offset_of!(Vertex, cut) + 16);
+    }
+
     /// DAE-46: with Colour by Layer a face is drawn in its layer's colour instead of its paint or texture; without it, or
     /// given no layer colour (the Stress Test's faces), in its paint.
     #[test]
@@ -783,7 +862,7 @@ mod shader_tests {
         m.set_color(0, Some(daedalus_core::Paint { rgb: [255, 0, 0], texture: Some(0) }));
         let tris = m.face_triangles();
         let colors = |by_layer: Option<&[Option<[u8; 3]>]>| {
-            let v = super::face_vertices(&m, &tris, &[], &[], 2, &[[1.0, 1.0]], by_layer);
+            let v = super::face_vertices(&m, &tris, &[], &[], 2, &[[1.0, 1.0]], by_layer, &[]);
             assert_eq!(v.len(), 12, "two triangles a face");
             (v[0].color, v[0].layer, v[6].color)
         };
@@ -807,7 +886,7 @@ mod shader_tests {
         }
         let edges = [(0, 1), (1, 2), (2, 3)];
         let colors = |selected: &[[u32; 2]], by_layer: Option<&[Option<[u8; 3]>]>| {
-            let v = super::edge_vertices(&m, &edges, 2, selected, by_layer);
+            let v = super::edge_vertices(&m, &edges, 2, selected, by_layer, &[]);
             [v[0].color, v[2].color, v[4].color]
         };
         let red = [1.0, 0.0, 0.0, 1.0];
@@ -816,5 +895,33 @@ mod shader_tests {
         let by_layer = [super::EDGE_COLOR, super::EDGE_COLOR, super::FADED_EDGE];
         assert_eq!(colors(&[], Some(&[])), by_layer, "Colour by Layer, no faces");
         assert_eq!(colors(&[], Some(&[Some([0, 255, 0])])), by_layer, "Colour by Layer");
+    }
+
+    /// DAE-88: the faces and edges of a group with its own cutting plane carry that plane, the rest none; the fill is drawn
+    /// flat in the colour chosen, marked as lying on the model's plane or on the group's, and a fill on the model's plane in
+    /// a group carries the group's plane, which still cuts it.
+    #[test]
+    fn each_face_and_edge_carries_the_plane_of_its_group_and_the_fill_its_colour() {
+        use crate::sections::{Fill, Span};
+        use daedalus_core::scene::Section;
+        let mut m = daedalus_core::Mesh::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [6.0, 1.0, 0.0]] {
+            m.add_vertex(p);
+        }
+        m.add_face(vec![0, 1, 2]);
+        m.add_face(vec![3, 4, 5]);
+        let group = Section { point: [0.0, 0.0, 0.5], normal: [0.0, 0.0, 1.0], active: true };
+        let spans = [Span { face: 0, vertex: 0, cut: None }, Span { face: 1, vertex: 3, cut: Some(group) }];
+        let tris = m.face_triangles();
+        let faces = super::face_vertices(&m, &tris, &[], &[], 2, &[], None, &spans);
+        assert_eq!((faces[0].cut, faces[3].cut), ([0.0; 4], [0.0, 0.0, 1.0, 0.5]));
+        let edges = super::edge_vertices(&m, &[(0, 1), (3, 4)], 6, &[], None, &spans);
+        assert_eq!((edges[0].cut, edges[2].cut), ([0.0; 4], [0.0, 0.0, 1.0, 0.5]));
+        let fill = |own, cut| Fill { positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], triangles: vec![[0, 1, 2]], own, cut };
+        let v = super::fill_vertices(&[fill(false, Some(group)), fill(true, Some(group))], [255, 0, 0]);
+        assert_eq!(v.len(), 6);
+        assert_eq!((v[0].highlight, v[0].color, v[0].cut), (super::FILL_ON_MODEL, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5]));
+        assert_eq!(v[3].highlight, super::FILL_ON_GROUP);
+        assert_eq!(super::plane(None), [0.0; 4]);
     }
 }
