@@ -1635,16 +1635,16 @@ mod tests {
         let (m, g) = bar(0.1);
         let mut s = Stress::new(&m, g).unwrap();
         s.calculix = None;
-        let without = s.view(m.state());
+        let without = s.view(&m);
         assert!(!without.calculix);
         let (texts, actions) = drawn_run_buttons(&without);
         assert_eq!(texts, ["Run"], "hidden, not greyed out");
         assert!(actions.is_empty());
         assert_eq!(s.run_calculix(m.state()).unwrap_err(), "CalculiX is not installed");
         s.calculix = Some(PathBuf::from("ccx"));
-        let (texts, _) = drawn_run_buttons(&s.view(m.state()));
+        let (texts, _) = drawn_run_buttons(&s.view(&m));
         assert_eq!(texts, ["Run", "Run in CalculiX", "Export for CalculiX…"]);
-        let busy = StressView { running: Some((0.5, "CalculiX is solving".into())), ..s.view(m.state()) };
+        let busy = StressView { running: Some((0.5, "CalculiX is solving".into())), ..s.view(&m) };
         assert_eq!(drawn_run_buttons(&busy).0, ["CalculiX is solving"], "while a job runs, its progress instead");
     }
 
@@ -1670,9 +1670,9 @@ mod tests {
         s.add_case();
         s.set_settings(Settings { gravity: true, divisions: 10, ..s.settings() });
         s.export_calculix(path.clone()).unwrap();
-        assert!(s.view(m.state()).running.is_some(), "written on a thread of its own, its progress shown");
+        assert!(s.view(&m).running.is_some(), "written on a thread of its own, its progress shown");
         assert_eq!(solve(&mut s), format!("Exported {}: the Stress Test as a CalculiX input deck.", crate::short(&path)));
-        let v = s.view(m.state());
+        let v = s.view(&m);
         assert!(v.result.is_none() && v.error.is_none(), "an export is not a result");
         let deck = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
