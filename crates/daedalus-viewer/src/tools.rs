@@ -47,7 +47,8 @@ pub enum Tool {
     Text,
     Axes,
     Text3D,
-    /// Solid Tools: click one solid group or component, then another.
+    /// Solid Tools: click one solid group or component, then another (Outer Shell, Union and Intersect also take a
+    /// selection of several: [`Tools::solid_click`]).
     OuterShell,
     SolidIntersect,
     SolidUnion,
@@ -443,6 +444,8 @@ enum Op {
         base: [f64; 3],
         normal: [f64; 3],
         distance: f64,
+        /// Why the push cannot be made at `distance` (the edit's own error), found by the preview, for the status bar.
+        refused: Option<String>,
     },
     /// 2 Point Arc: the ends `a` and `b` (once set), then the bulge toward the cursor.
     Arc2 {
@@ -614,6 +617,9 @@ pub struct Tools {
     pub axes: Axes,
     /// Solid Tools, Stamp and Drape: the first group clicked (an instance of the open context), waiting for the second.
     pub solid_first: Option<usize>,
+    /// The groups the last Solid Tool made, left selected to show them: as long as the selection is just these, it is no
+    /// selection the user made, and Subtract, Trim and Split take the next click as a new first pick.
+    solid_made: Vec<usize>,
     /// Convert to Sheet Metal's and the Fold tool's picks: they go with another tool (Convert's stay while Convert is taken
     /// again) and with any change to the model, as `solid_first` does.
     pub sheet: SheetPicks,
@@ -660,6 +666,7 @@ impl Default for Tools {
             held_text: None,
             text_press: false,
             solid_first: None,
+            solid_made: Vec::new(),
             sheet: SheetPicks::default(),
             grid_spacing: 1.0,
             smoove_radius: 3.0,
@@ -696,6 +703,7 @@ impl Tools {
         if matches!(self.op, Op::Idle) {
             self.selected.clear();
             self.instances.clear();
+            self.solid_made.clear();
             self.edges.clear();
         }
         self.op = Op::Idle;
@@ -719,6 +727,75 @@ impl Tools {
         self.solid_first = None;
         self.held_text = None;
         self.sheet = SheetPicks::default();
+        self.solid_made.clear();
+    }
+
+    /// A Solid Tool's click on instance `clicked` of the open context. With two or more groups selected, Outer Shell, Union
+    /// and Intersect work on all of them and the clicked one, as SketchUp does with a selection of several (if that fails,
+    /// the selection stays, to be put right); Subtract, Trim and Split take two solids, so with more than two selected by
+    /// the user they say so and nothing changes. Otherwise the first click picks a solid and the second applies the tool to
+    /// the two. Returns the message for the status bar (None: the hint says what comes next).
+    pub fn solid_click(&mut self, model: &mut Model, clicked: usize) -> Option<String> {
+        use daedalus_core::model::SolidTool;
+        let kind = self.tool.solid()?;
+        let label = self.tool.label();
+        let selected = self.instances.len();
+        if selected >= 2 && kind.takes_many() {
+            self.solid_first = None;
+            let n = selected + usize::from(!self.instances.contains(&clicked));
+            let mut members = self.instances.clone();
+            members.push(clicked);
+            return Some(match model.solid_tool_all(&members, kind) {
+                Ok(made) => {
+                    self.show_made(vec![made]);
+                    match kind {
+                        SolidTool::OuterShell => format!("Outer Shell: the {n} solids' outer shell is one group."),
+                        SolidTool::Intersect => format!("Intersect: what all {n} solids share is one group."),
+                        _ => format!("{label}: the {n} solids are joined into one group."),
+                    }
+                }
+                Err(e) => format!("{label}: {e}."),
+            });
+        }
+        if self.too_many_for_two() {
+            return Some(format!("{label}: pick two solids: it works on two at a time, and {selected} are selected (Esc lets them go)."));
+        }
+        match self.solid_first.take() {
+            None => {
+                self.solid_first = Some(clicked);
+                self.selected.clear();
+                self.edges.clear();
+                self.instances = vec![clicked];
+                None
+            }
+            Some(first) => Some(match model.solid_tool(first, clicked, kind) {
+                Ok(made) => {
+                    let msg = match made.len() {
+                        1 => format!("{label}: one solid group."),
+                        n => format!("{label}: {n} solid groups."),
+                    };
+                    self.show_made(made);
+                    msg
+                }
+                Err(e) => {
+                    self.instances.clear();
+                    format!("{label}: {e}.")
+                }
+            }),
+        }
+    }
+
+    /// After a Solid Tool changed the model: the groups it made are selected, to show them.
+    fn show_made(&mut self, made: Vec<usize>) {
+        self.model_changed();
+        self.instances = made.clone();
+        self.solid_made = made;
+    }
+
+    /// More than two groups are selected, and not just as the last Solid Tool's results: too many for Subtract, Trim and
+    /// Split, which take two.
+    fn too_many_for_two(&self) -> bool {
+        self.instances.len() > 2 && self.instances != self.solid_made
     }
 
     /// The identities of the selected faces, to find them again after an edit (see [`Tools::reselect`]).
@@ -1179,8 +1256,12 @@ impl Tools {
                     }
                 }
             }
-            Op::Push { base, normal, distance, .. } => {
+            Op::Push { base, normal, distance, refused, .. } => {
                 if let Some(d) = closest_on_line(*base, *normal, c.origin, c.dir) {
+                    // a reason belongs to the distance it was found at
+                    if d != *distance {
+                        *refused = None;
+                    }
                     *distance = d;
                 }
             }
@@ -1577,7 +1658,7 @@ impl Tools {
                 if let Some(Hit { face: Some(face), point, .. }) = c.hit {
                     let normal = model.mesh().face_normal(face);
                     if normal != [0.0; 3] {
-                        self.op = Op::Push { face, base: point, normal, distance: 0.0 };
+                        self.op = Op::Push { face, base: point, normal, distance: 0.0, refused: None };
                     }
                 }
             }
@@ -1836,8 +1917,9 @@ impl Tools {
         self.op = Op::Idle;
     }
 
-    /// Mesh to draw instead of the model while push/pull, Move, Rotate or Scale is live.
-    pub fn preview_mesh(&self, model: &Model) -> Option<HalfEdgeMesh> {
+    /// Mesh to draw instead of the model while push/pull, Move, Rotate or Scale is live. A push/pull the model refuses at the
+    /// distance it is dragged to shows none, and leaves the reason in [`Tools::refusal`].
+    pub fn preview_mesh(&mut self, model: &Model) -> Option<HalfEdgeMesh> {
         let moved = |verts: &[u32], f: &dyn Fn([f64; 3]) -> [f64; 3]| {
             let mut m = model.mesh().clone();
             for &v in verts {
@@ -1847,10 +1929,19 @@ impl Tools {
             }
             Some(m)
         };
-        match &self.op {
-            Op::Push { face, distance, .. } if *distance != 0.0 => {
+        match &mut self.op {
+            Op::Push { face, distance, refused, .. } if *distance != 0.0 => {
                 // the same edit as the commit, merge included
-                model.push_pull_preview(*face, *distance).ok()
+                match model.push_pull_preview(*face, *distance) {
+                    Ok(m) => {
+                        *refused = None;
+                        Some(m)
+                    }
+                    Err(e) => {
+                        *refused = Some(format!("Cannot push or pull this far: {e}."));
+                        None
+                    }
+                }
             }
             // Move with Ctrl: the faces stay, and a copy follows the mouse
             Op::Move { t, base, cursor: Some(c), .. } if self.copy && !t.faces.is_empty() => {
@@ -1872,6 +1963,25 @@ impl Tools {
             }
             _ => None,
         }
+    }
+
+    /// Why the push/pull being dragged cannot be made where it is now (found by [`Tools::preview_mesh`]), for the status bar;
+    /// None while it can, and once the drag is over.
+    pub fn refusal(&self) -> Option<&str> {
+        match &self.op {
+            Op::Push { refused, .. } => refused.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Mouse moved ([`Tools::hover`]): whether the view must be built again for what the tool shows of the model. It must
+    /// while a preview follows the mouse, and once when a push/pull is first refused (its last preview gives way to the
+    /// model as it is). While it stays refused the view stays as it is; only the reason in the status bar changes.
+    pub fn hover_preview(&mut self, model: &Model, c: &Cursor) -> bool {
+        let was_refused = self.refusal().is_some();
+        self.hover(c);
+        let preview = self.preview_mesh(model).is_some() || self.preview_instances().is_some();
+        preview || (!was_refused && self.refusal().is_some())
     }
 
     /// Guides to draw: the ones placed, plus the one Tape Measure or Protractor would place now.
@@ -2102,10 +2212,27 @@ impl Tools {
             (Tool::Trim, _) => "Click a line where it is to go: the stretch between the crossings either side of the click is taken away (to the end of the line where nothing crosses that side).",
             (Tool::Extend, _) => "Click a line near the end to lengthen: it runs to the first line or edge it would meet, and closes the face that completes.",
             (Tool::Stress, _) => "Click a solid group or component to test, then the faces that hold it (supports) and the faces that are pushed (loads); then Run in the Stress Test panel.",
+            // with several groups selected, a click takes them all, or is refused by the tools that take two
+            (t, _) if t.solid().is_some_and(|k| k.takes_many()) && self.instances.len() >= 2 => match t {
+                Tool::OuterShell => "Click one of the selected solids: their outer shell becomes one group (a solid clicked outside the selection joins them).",
+                Tool::SolidIntersect => "Click one of the selected solids: what they all share becomes one group (a solid clicked outside the selection counts too).",
+                _ => "Click one of the selected solids: they all join into one group (a solid clicked outside the selection joins them).",
+            },
+            (t, _) if t.solid().is_some() && self.too_many_for_two() => {
+                "This tool works on two solids at a time: Esc lets the selection go, then click the two."
+            }
             (t, _) if t.solid().is_some() && self.solid_first.is_none() => match t {
                 Tool::SolidSubtract => "Click the solid to take away (it goes), then the solid to take it from.",
                 Tool::SolidTrim => "Click the solid to trim with (it stays), then the solid to trim.",
-                Tool::OuterShell => "Click a solid group or component, then another. Or select three or more first, then click one of them.",
+                Tool::OuterShell => {
+                    "Click a solid group or component, then another. Or select several first, then click one of them: their outer shell becomes one group."
+                }
+                Tool::SolidUnion => {
+                    "Click a solid group or component, then another. Or select several first, then click one of them: they all join into one group."
+                }
+                Tool::SolidIntersect => {
+                    "Click a solid group or component, then another: what they share is kept. Or select several first, then click one of them: what they all share is kept."
+                }
                 _ => "Click a solid group or component, then another.",
             },
             (Tool::OuterShell | Tool::SolidIntersect | Tool::SolidUnion | Tool::SolidSubtract | Tool::SolidTrim | Tool::SolidSplit, _) => {
@@ -3366,6 +3493,75 @@ mod tests {
         );
     }
 
+    /// A 2 m box with a pocket 0.5 deep in its top, and Push/Pull started on the pocket's floor (at 1.5).
+    fn pushing_a_pocket_floor() -> (Model, Tools) {
+        let (mut m, _) = box_model();
+        m.add_outline(&[[0.5, 0.5, 2.0], [1.5, 0.5, 2.0], [1.5, 1.5, 2.0], [0.5, 1.5, 2.0]]).unwrap();
+        let inner = (0..m.mesh().face_count())
+            .find(|&f| m.mesh().face_vertices(f).len() == 4 && m.mesh().face_normal(f)[2] > 0.9 && m.mesh().face_holes(f).is_empty())
+            .unwrap();
+        let floor = m.push_pull(inner, -0.5).unwrap();
+        let (mut t, _) = with(Tool::PushPull);
+        let on_floor = Cursor {
+            origin: [1.0, 1.0, 10.0],
+            dir: [0.0, 0.0, -1.0],
+            hit: Some(Hit {
+                point: [1.0, 1.0, 1.5],
+                plane: Plane::from_point_normal([1.0, 1.0, 1.5], [0.0, 0.0, 1.0]).unwrap(),
+                face: Some(floor),
+                line: None,
+                instance: None,
+                snap: Snap::OnFace,
+            }),
+        };
+        t.click(&mut m, &on_floor).unwrap();
+        (m, t)
+    }
+
+    /// The mouse seen from the side at height `z`: the pocket's floor is dragged to that height (by `z` less 1.5).
+    fn from_the_side(z: f64) -> Cursor {
+        Cursor { origin: [1.0, -10.0, z], dir: [0.0, 1.0, 0.0], hit: None }
+    }
+
+    #[test]
+    fn a_push_dragged_to_a_refused_distance_says_why() {
+        let (m, mut t) = pushing_a_pocket_floor();
+        // down 0.5: a deeper pocket, shown, nothing refused
+        t.hover(&from_the_side(1.0));
+        assert!(t.preview_mesh(&m).is_some());
+        assert_eq!(t.refusal(), None);
+        // down 5, out through the bottom: no preview, and the reason for the status bar
+        t.hover(&from_the_side(-3.5));
+        assert!(t.preview_mesh(&m).is_none());
+        let why = t.refusal().expect("a reason to show").to_string();
+        assert!(why.contains(&daedalus_core::TopologyError::PushedThrough.to_string()), "{why}");
+        // back to a distance that works: the reason goes
+        t.hover(&from_the_side(1.0));
+        assert!(t.preview_mesh(&m).is_some());
+        assert_eq!(t.refusal(), None);
+        // and with the push given up
+        t.hover(&from_the_side(-3.5));
+        t.preview_mesh(&m);
+        assert!(t.refusal().is_some());
+        t.cancel();
+        assert_eq!(t.refusal(), None);
+    }
+
+    #[test]
+    fn a_push_that_stays_refused_builds_the_view_again_only_when_first_refused() {
+        let (m, mut t) = pushing_a_pocket_floor();
+        // a deeper pocket follows the mouse
+        assert!(t.hover_preview(&m, &from_the_side(1.0)));
+        // out through the bottom: the last preview gives way to the model as it is
+        assert!(t.hover_preview(&m, &from_the_side(-3.5)));
+        // further out, still refused: the view stays as it is, only the reason is found again
+        assert!(!t.hover_preview(&m, &from_the_side(-4.0)));
+        assert!(t.refusal().is_some());
+        // back to a pocket: its preview is drawn
+        assert!(t.hover_preview(&m, &from_the_side(1.0)));
+        assert_eq!(t.refusal(), None);
+    }
+
     #[test]
     fn a_push_retyped_after_another_change_takes_nothing_back() {
         let mut m = Model::new();
@@ -3429,6 +3625,142 @@ mod tests {
         m.undo();
         t.model_changed();
         assert!(t.solid_first.is_none(), "after an undo the number may mean another group");
+    }
+
+    /// `n` 2 m cube groups in a row along x, each `step` m after the one before; nothing selected.
+    fn cube_row(n: usize, step: f64) -> (Tools, Model, Vec<usize>) {
+        let mut m = Model::new();
+        let mut ids = Vec::new();
+        for k in 0..n {
+            let f = m.add_rectangle([k as f64 * step, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+            m.push_pull(f, 2.0).unwrap();
+            let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+            ids.push(m.make_group(&all, &[], false).unwrap());
+        }
+        (Tools::default(), m, ids)
+    }
+
+    /// Groups `ids` selected as the Select tool does with Ctrl held.
+    fn select_groups(t: &mut Tools, m: &Model, ids: &[usize]) {
+        for &i in ids {
+            t.select(m, None, Some(i), true, false, false);
+        }
+    }
+
+    fn volume_of(m: &Model) -> f64 {
+        daedalus_core::inspect::signed_volume(&m.flatten())
+    }
+
+    #[test]
+    fn outer_shell_union_and_intersect_take_a_selection_of_two_three_or_four_solids() {
+        // 2 m cubes every 0.5 m along x: n of them make one bar 2 + 0.5 (n - 1) m long, and what all n share is a block
+        // 2 - 0.5 (n - 1) m long, both 2 x 2 across
+        for n in 2..=4 {
+            let (joined, shared) = (2.0 + 0.5 * (n - 1) as f64, 2.0 - 0.5 * (n - 1) as f64);
+            for (tool, long) in [(Tool::OuterShell, joined), (Tool::SolidUnion, joined), (Tool::SolidIntersect, shared)] {
+                let (mut t, mut m, ids) = cube_row(n, 0.5);
+                // two or three selected; the click is on the last of them, or (the fourth) on one outside the selection
+                select_groups(&mut t, &m, &ids[..n.min(3)]);
+                t.set_tool(tool);
+                assert!(t.status().starts_with("Click one of the selected solids"), "{}", t.status());
+                let msg = t.solid_click(&mut m, ids[n - 1]).unwrap();
+                assert!(msg.starts_with(tool.label()) && msg.contains(&format!("{n} solids")), "{msg}");
+                assert_eq!(m.instances().len(), 1, "{msg}");
+                assert_eq!((t.instances.clone(), t.solid_first), (vec![0], None), "the result is selected");
+                let v = volume_of(&m);
+                assert!((v - long * 4.0).abs() < 1e-9, "{msg}: {v}");
+                assert!(m.undo());
+                assert_eq!(m.instances().len(), n, "one undo step");
+            }
+        }
+        // with nothing selected, the hint says what a selection of several does
+        let mut t = Tools::default();
+        for tool in [Tool::OuterShell, Tool::SolidUnion, Tool::SolidIntersect] {
+            t.set_tool(tool);
+            assert!(t.status().contains("select several first"), "{}", t.status());
+        }
+    }
+
+    #[test]
+    fn subtract_trim_and_split_with_more_than_two_selected_say_so_and_change_nothing() {
+        for tool in [Tool::SolidSubtract, Tool::SolidTrim, Tool::SolidSplit] {
+            let (mut t, mut m, ids) = cube_row(3, 1.0);
+            select_groups(&mut t, &m, &ids);
+            t.set_tool(tool);
+            assert!(t.status().contains("two solids at a time"), "{}", t.status());
+            let state = m.state();
+            let msg = t.solid_click(&mut m, ids[1]).unwrap();
+            assert!(msg.starts_with(&format!("{}: pick two solids", tool.label())) && msg.contains("3 are selected"), "{msg}");
+            assert_eq!((m.state(), m.instances().len()), (state, 3), "nothing changed");
+            assert_eq!((t.instances.clone(), t.solid_first), (ids.clone(), None), "the selection stays");
+        }
+    }
+
+    #[test]
+    fn subtract_with_two_selected_still_takes_one_click_after_the_other() {
+        // cubes at x 0..2 and 1..3: the first clicked is taken from the second, leaving 1 x 2 x 2
+        let (mut t, mut m, ids) = cube_row(2, 1.0);
+        select_groups(&mut t, &m, &ids);
+        t.set_tool(Tool::SolidSubtract);
+        assert_eq!(t.solid_click(&mut m, ids[0]), None);
+        assert_eq!((t.solid_first, t.instances.clone()), (Some(ids[0]), vec![ids[0]]));
+        assert_eq!(t.solid_click(&mut m, ids[1]).as_deref(), Some("Subtract: one solid group."));
+        assert!((volume_of(&m) - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_selection_with_a_group_that_is_no_solid_names_it_and_changes_nothing() {
+        let (mut t, mut m, mut ids) = cube_row(2, 1.0);
+        // a lone face, grouped: an open surface
+        let f = m.add_rectangle([9.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        ids.push(m.make_group(&[f], &[], false).unwrap());
+        let name = m.definition(m.instances()[ids[2]].def).unwrap().name.clone();
+        select_groups(&mut t, &m, &ids);
+        for tool in [Tool::OuterShell, Tool::SolidUnion, Tool::SolidIntersect] {
+            t.set_tool(tool);
+            let state = m.state();
+            let msg = t.solid_click(&mut m, ids[0]).unwrap();
+            assert!(msg.starts_with(tool.label()) && msg.contains(&format!("{name} is not a solid")), "{msg}");
+            assert_eq!((m.state(), m.instances().len()), (state, 3), "nothing changed");
+            assert_eq!(t.instances, ids, "the selection stays, to be put right");
+        }
+    }
+
+    #[test]
+    fn intersect_over_a_selection_that_shares_nothing_keeps_the_selection() {
+        // 2 m cubes at x 0, 2.5 and 5: none overlaps the next
+        let (mut t, mut m, ids) = cube_row(3, 2.5);
+        select_groups(&mut t, &m, &ids);
+        t.set_tool(Tool::SolidIntersect);
+        let state = m.state();
+        let msg = t.solid_click(&mut m, ids[0]).unwrap();
+        assert!(msg.starts_with("Intersect: they do not all overlap"), "{msg}");
+        assert_eq!((m.state(), t.instances.clone(), t.solid_first), (state, ids, None), "nothing changed");
+    }
+
+    #[test]
+    fn split_twice_in_a_row_takes_the_next_click_as_a_new_first_pick() {
+        // 2 m cubes at x 0, 1.5 and 3: the first two split into parts at x 0..1.5, 1.5..2 and 2..3.5, left selected
+        let (mut t, mut m, ids) = cube_row(3, 1.5);
+        t.set_tool(Tool::SolidSplit);
+        assert_eq!(t.solid_click(&mut m, ids[0]), None);
+        assert_eq!(t.solid_click(&mut m, ids[1]).as_deref(), Some("Split: 3 solid groups."));
+        assert_eq!(t.instances.len(), 3, "the parts are selected");
+        assert!(!t.status().contains("two solids at a time"), "{}", t.status());
+        // the third cube, untouched, is the first group now: a click on it starts the next Split
+        assert_eq!(t.solid_click(&mut m, 0), None);
+        assert_eq!((t.solid_first, t.instances.clone()), (Some(0), vec![0]));
+        // the part at x 2..3.5 overlaps it at 3..3.5
+        let corner = |m: &Model, i: usize| m.instances()[i].xf.apply([0.0; 3]);
+        let part = (1..m.instances().len()).find(|&i| (corner(&m, i)[0] - 2.0).abs() < 1e-9).unwrap();
+        assert_eq!(t.solid_click(&mut m, part).as_deref(), Some("Split: 3 solid groups."));
+        assert_eq!((m.instances().len(), t.instances.len()), (5, 3));
+        // nothing lost or doubled: 1.5 + 0.5 + 1 + 0.5 + 1.5 m along x, 2 x 2 across
+        assert!((volume_of(&m) - 20.0).abs() < 1e-9, "{}", volume_of(&m));
+        // a group added to the parts by hand makes it a selection the user made, of four
+        select_groups(&mut t, &m, &[0]);
+        let msg = t.solid_click(&mut m, 0).unwrap();
+        assert!(msg.contains("4 are selected"), "{msg}");
     }
 
     #[test]

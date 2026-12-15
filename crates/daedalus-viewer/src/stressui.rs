@@ -19,6 +19,7 @@ use crate::ui::{panel_head, UiAction, UiView};
 use daedalus_core::halfedge::HalfEdgeMesh;
 use daedalus_core::mesh::{Mesh, Paint};
 use daedalus_core::model::Model;
+use daedalus_core::scene::Scene;
 use daedalus_fea::{Load, LoadCase, Material, Part, Report, Study};
 use egui::{Color32, RichText};
 use std::sync::{Arc, Mutex};
@@ -113,6 +114,9 @@ pub struct StressView {
     pub stale: bool,
     /// The result was opened from a file and the part has changed since it was worked out.
     pub outdated: bool,
+    /// When the part is not in the group open now (it is drawn painted, and its faces are clicked, only there): the groups and
+    /// components to close and to open to get to it.
+    pub elsewhere: Option<String>,
 }
 
 /// What the solver thread leaves when it is done: a report for each load case, or why not.
@@ -127,7 +131,11 @@ struct Job {
 
 /// A stress test under way: the part, its picks and settings, and the last result.
 pub struct Stress {
-    pub instance: usize,
+    /// The part: instance `instance` of the context inside the groups and components `open` (instance numbers from the top),
+    /// and the names of those groups.
+    open: Vec<usize>,
+    instance: usize,
+    within: Vec<String>,
     /// The model state the part was read at (a change to the model makes a new part to read).
     pub state: u64,
     name: String,
@@ -137,8 +145,6 @@ pub struct Stress {
     thickness_mm: Option<f64>,
     plate: bool,
     pub hold: bool,
-    /// The part is in the model's top level (not inside an open group): only then can the study be saved with the model.
-    top: bool,
     /// A fingerprint of the part as read, and of the part the result (if any) was worked out on: they differ when a saved
     /// result was kept for a part that has changed since.
     part_hash: u64,
@@ -161,14 +167,26 @@ pub struct Stress {
     painted: Option<(Mesh, crate::pieces::Tris)>,
 }
 
-/// Instance `i` of the open context as a part: its faces in model coordinates, closed all round.
-fn read_part(model: &Model, i: usize) -> Result<(String, Mesh, Part, Option<f64>), String> {
-    let inst = *model.instances().get(i).ok_or("that is not a group or component here")?;
-    let def = model.definition(inst.def).ok_or("that group has no definition")?;
-    let (inside, _) = model.parts();
-    let mut mesh = inside.into_iter().find(|(j, _)| *j == i).map(|(_, m)| m).ok_or("that group is not here")?;
+/// What a part is read as: its name, the names of the groups and components it is inside, its faces, the part and a sheet's
+/// thickness.
+type ReadPart = (String, Vec<String>, Mesh, Part, Option<f64>);
+
+/// Instance `i` of the context inside the groups and components `open` (instance numbers from the top) as a part: its faces in
+/// model coordinates, closed all round.
+fn read_part(model: &Model, open: &[usize], i: usize) -> Result<ReadPart, String> {
+    let doc = model.document();
+    let inst = *doc.ctx(open).and_then(|c| c.instances.get(i)).ok_or("that is not a group or component here")?;
+    let def = doc.defs.get(inst.def).ok_or("that group has no definition")?;
+    let within =
+        (0..open.len()).filter_map(|k| Some(doc.defs.get(doc.ctx(&open[..k])?.instances.get(open[k])?.def)?.name.clone())).collect();
+    let (inside, _) = doc.part_pieces(open);
+    let pieces = inside.into_iter().find(|(j, _)| *j == i).map(|(_, p)| p).ok_or("that group is not here")?;
+    let mut mesh = Mesh::new();
+    for p in &pieces {
+        mesh.append(&p.placed());
+    }
     // the faces' identities, so picks can follow their faces through an edit
-    mesh.face_ids = model.part_face_ids(i);
+    mesh.face_ids = Scene::part_face_ids(&pieces);
     let closed = HalfEdgeMesh::from_mesh(&mesh).map(|h| h.is_closed()).unwrap_or(false);
     if !closed || mesh.faces.is_empty() {
         // the test works on what is drawn: a face hidden, or on a layer that is off, leaves a gap
@@ -188,7 +206,7 @@ fn read_part(model: &Model, i: usize) -> Result<(String, Mesh, Part, Option<f64>
         }
     }
     let thickness = def.part.as_deref().and_then(|j| daedalus_sheet::part::SheetPart::from_text(j).ok()).map(|p| p.thickness());
-    Ok((def.name.clone(), mesh, part, thickness))
+    Ok((def.name.clone(), within, mesh, part, thickness))
 }
 
 fn longest(part: &Part) -> f64 {
@@ -231,14 +249,21 @@ fn ramp(t: f64) -> [u8; 3] {
 }
 
 impl Stress {
-    /// A stress test of instance `i`.
+    /// A stress test of instance `i` of the group open now (or the top level).
     pub fn new(model: &Model, i: usize) -> Result<Stress, String> {
-        let (name, mesh, part, thickness_mm) = read_part(model, i)?;
+        Stress::at(model, model.open_path(), i)
+    }
+
+    /// A stress test of instance `i` of the context inside the groups and components `open`, whichever are open now.
+    fn at(model: &Model, open: &[usize], i: usize) -> Result<Stress, String> {
+        let (name, within, mesh, part, thickness_mm) = read_part(model, open, i)?;
         let divisions = suggested_divisions(longest(&part), thickness_mm);
         let plate = daedalus_fea::shell::plate(&part).is_some();
         let part_hash = save::fingerprint(&part);
         Ok(Stress {
+            open: open.to_vec(),
             instance: i,
+            within,
             state: model.state(),
             name,
             mesh,
@@ -246,7 +271,6 @@ impl Stress {
             thickness_mm,
             plate,
             hold: true,
-            top: model.open_depth() == 0,
             part_hash,
             result_hash: part_hash,
             supports: vec![],
@@ -268,22 +292,24 @@ impl Stress {
         &self.name
     }
 
+    /// Whether instance `i` of the context inside the groups and components `open` (the model's open path) is the part.
+    pub fn is_part(&self, open: &[usize], i: usize) -> bool {
+        self.open == open && self.instance == i
+    }
+
     /// A fingerprint of what a save keeps of the study (see `to_text`), cheap enough for every frame: it changes when a
-    /// setting, a pick, a case or the result does. None when the study is not kept with the model (a part in an open group).
-    pub fn saved_key(&self) -> Option<u64> {
+    /// setting, a pick, a case or the result does.
+    pub fn saved_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        if !self.top {
-            return None;
-        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.instance, self.part_hash, self.result_hash, self.material, self.divisions, self.active).hash(&mut h);
+        (&self.open, self.instance, self.part_hash, self.result_hash, self.material, self.divisions, self.active).hash(&mut h);
         (self.show, self.exaggerate, &self.supports).hash(&mut h);
         for c in &self.cases {
             (&c.name, &c.loads, c.force.to_bits(), c.direction, c.gravity).hash(&mut h);
         }
         // a new run's result took its own time to work out: its seconds tell it from the one before
         self.result.as_ref().map(|(reports, seconds, _)| (reports.len(), seconds.to_bits())).hash(&mut h);
-        Some(h.finish())
+        h.finish()
     }
 
     /// What the panel's fields hold now.
@@ -534,7 +560,8 @@ impl Stress {
         Some((m, t))
     }
 
-    pub fn view(&self, model_state: u64) -> StressView {
+    pub fn view(&self, model: &Model) -> StressView {
+        let model_state = model.state();
         let running = self.job.as_ref().map(|j| j.progress.lock().map(|g| g.clone()).unwrap_or((0.0, String::new())));
         let result = self.result.as_ref().and_then(|(rs, seconds, _)| {
             let r = rs.get(self.active)?;
@@ -580,7 +607,37 @@ impl Stress {
             exaggerate: self.exaggerate,
             stale: self.result.as_ref().is_some_and(|(_, _, s)| *s != model_state) || model_state != self.state,
             outdated: self.result.is_some() && self.result_hash != self.part_hash,
+            elsewhere: self.way_to(model),
         }
+    }
+
+    /// When the part is not in the context open in `model`: the groups and components to close and to open to get to it.
+    fn way_to(&self, model: &Model) -> Option<String> {
+        let now = model.open_path();
+        if self.open == now {
+            return None;
+        }
+        // the groups on the way to both stay open
+        let common = self.open.iter().zip(now).take_while(|(a, b)| a == b).count();
+        let mut steps = Vec::new();
+        if now.len() > common {
+            let mut close = model.open_names().get(common..).unwrap_or_default().to_vec();
+            close.reverse();
+            steps.push(format!("close {}", and_list(&close)));
+        }
+        if self.open.len() > common {
+            steps.push(format!("open {}", and_list(self.within.get(common..).unwrap_or_default())));
+        }
+        Some(format!("To see the part painted and click its faces, {}.", steps.join(", then ")))
+    }
+}
+
+/// Names as a sentence lists them: "A", "A and B", "A, B and C".
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -606,6 +663,9 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
             actions.push(UiAction::StressNew);
         }
     });
+    if let Some(way) = &s.elsewhere {
+        ui.label(RichText::new(way).weak().small());
+    }
     if s.outdated {
         ui.label(
             RichText::new("The part changed after this result was worked out: it shows the old shape. Click the faces again and Run.")
@@ -863,12 +923,12 @@ mod tests {
         m.hide(&[top], &[], &[]).unwrap();
         let all: Vec<usize> = (0..m.mesh().face_count()).collect();
         let g = m.make_group(&all, &[], false).unwrap();
-        let err = read_part(&m, g).err().unwrap();
+        let err = read_part(&m, &[], g).err().unwrap();
         assert!(err.contains("hidden faces"), "{err}");
         m.open(g).unwrap();
         assert!(m.unhide_all());
         m.close_all();
-        assert!(read_part(&m, g).is_ok());
+        assert!(read_part(&m, &[], g).is_ok());
     }
 
     #[test]
@@ -903,7 +963,7 @@ mod tests {
             assert!(t.elapsed().as_secs() < 60, "the solver finished");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let v = s.view(m.state());
+        let v = s.view(&m);
         assert_eq!(v.error, None);
         let r = v.result.unwrap();
         // PL³/3EI + shear for A36 (E 200 GPa, ν 0.26): about 0.2015 mm
@@ -934,9 +994,9 @@ mod tests {
         s.pick([hi[0], mid(1), mid(2)]);
         // a second case: 300 N on the end face; the first keeps its 100 N
         s.add_case();
-        assert_eq!(s.view(m.state()).cases, ["Case 1", "Case 2"]);
-        assert_eq!(s.view(m.state()).active, 1);
-        assert_eq!(s.view(m.state()).loads, 0, "a new case has no loads yet");
+        assert_eq!(s.view(&m).cases, ["Case 1", "Case 2"]);
+        assert_eq!(s.view(&m).active, 1);
+        assert_eq!(s.view(&m).loads, 0, "a new case has no loads yet");
         assert!(s.run(m.state()).unwrap_err().starts_with("Case 2:"), "a case with nothing pushing is named");
         s.pick([hi[0], mid(1), mid(2)]);
         s.set_settings(Settings { force: 300.0, divisions: 40, ..s.settings() });
@@ -948,12 +1008,12 @@ mod tests {
             assert!(t.elapsed().as_secs() < 120, "the solver finished");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let one = s.view(m.state()).result.unwrap();
+        let one = s.view(&m).result.unwrap();
         assert_eq!(one.case, "Case 1");
         assert!((one.max_mm - 0.2015).abs() < 0.01, "{}", one.max_mm);
         assert_eq!(one.cases.len(), 2);
         s.select_case(1);
-        let two = s.view(m.state()).result.unwrap();
+        let two = s.view(&m).result.unwrap();
         assert_eq!(two.case, "Case 2");
         assert!((two.max_mm / one.max_mm - 3.0).abs() < 1e-4, "three times the force: {} and {}", one.max_mm, two.max_mm);
         assert!((two.key_mpa - two.max_mpa).abs() < 1e-9 && one.key_mpa == two.key_mpa, "the colours run to the worst case");
@@ -964,13 +1024,13 @@ mod tests {
         assert_ne!(first, second);
         // a case made after the run has no result yet; removing one drops the results
         s.add_case();
-        assert!(s.view(m.state()).result.is_none() && s.view(m.state()).solved == 2);
+        assert!(s.view(&m).result.is_none() && s.view(&m).solved == 2);
         s.remove_case();
         s.remove_case();
-        assert_eq!(s.view(m.state()).cases, ["Case 1"]);
-        assert!(s.view(m.state()).result.is_none(), "results for cases that are gone are dropped");
+        assert_eq!(s.view(&m).cases, ["Case 1"]);
+        assert!(s.view(&m).result.is_none(), "results for cases that are gone are dropped");
         s.remove_case();
-        assert_eq!(s.view(m.state()).cases.len(), 1, "the last case stays");
+        assert_eq!(s.view(&m).cases.len(), 1, "the last case stays");
     }
 
     #[test]
@@ -982,7 +1042,7 @@ mod tests {
         let all: Vec<usize> = (0..m.mesh().face_count()).collect();
         let g = m.make_group(&all, &[], false).unwrap();
         let mut s = Stress::new(&m, g).unwrap();
-        assert!(s.view(m.state()).plate);
+        assert!(s.view(&m).plate);
         let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
         let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
         s.pick([lo[0], mid(1), mid(2)]);
@@ -994,7 +1054,7 @@ mod tests {
             assert!(t.elapsed().as_secs() < 120, "the solver finished");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let v = s.view(m.state());
+        let v = s.view(&m);
         assert_eq!(v.error, None);
         let r = v.result.unwrap();
         assert!(r.shells);
@@ -1023,7 +1083,7 @@ mod tests {
     /// The model as a save and an open give it back: through the `.ddls` text.
     fn saved_and_opened(m: &Model, s: &Stress) -> Model {
         let mut scene = m.document();
-        scene.notes.stress = s.to_text();
+        scene.notes.stress = Some(s.to_text());
         let back = daedalus_io::native::read_scene(&daedalus_io::native::write_scene(&scene)).unwrap();
         assert_eq!(back.notes.stress, scene.notes.stress, "the study text comes back as written");
         Model::from_scene(back).unwrap()
@@ -1045,13 +1105,13 @@ mod tests {
         s.run(m.state()).unwrap();
         solve(&mut s);
         s.select_case(1);
-        let before = s.view(m.state());
+        let before = s.view(&m);
         let first = s.display(m.state()).unwrap().0.clone();
         assert!(before.show && !before.stale && !before.outdated);
 
         let m2 = saved_and_opened(&m, &s);
-        let mut back = Stress::from_text(&m2, &s.to_text().unwrap()).unwrap();
-        let after = back.view(m2.state());
+        let mut back = Stress::from_text(&m2, &s.to_text()).unwrap();
+        let after = back.view(&m2);
         assert_eq!((after.supports, after.loads, after.active), (before.supports, before.loads, 1));
         assert_eq!(after.cases, ["Case 1", "Case 2"]);
         assert_eq!(after.settings, before.settings, "force, direction, own weight, material and cubes");
@@ -1083,16 +1143,16 @@ mod tests {
         let mut s = Stress::new(&m, g).unwrap();
         let (lo, hi) = daedalus_fea::voxel::bounds(&s.part.triangles);
         let mid = |a: usize| (lo[a] + hi[a]) / 2.0;
-        let mut keys = vec![s.saved_key().expect("a part in the top level is kept")];
+        let mut keys = vec![s.saved_key()];
         let changed = |keys: &mut Vec<u64>, s: &Stress, what: &str| {
-            let k = s.saved_key().unwrap();
+            let k = s.saved_key();
             assert!(!keys.contains(&k), "{what} changes the key");
             keys.push(k);
         };
         s.pick([lo[0], mid(1), mid(2)]);
         changed(&mut keys, &s, "a support");
         s.hold = false; // which list the next click goes to: not saved
-        assert_eq!(s.saved_key(), keys.last().copied());
+        assert_eq!(Some(s.saved_key()), keys.last().copied());
         s.pick([hi[0], mid(1), mid(2)]);
         changed(&mut keys, &s, "a load");
         s.set_settings(Settings { force: 300.0, ..s.settings() });
@@ -1111,7 +1171,7 @@ mod tests {
         changed(&mut keys, &s, "a second run's result");
         // what a save and an open give back is the same study
         let m2 = saved_and_opened(&m, &s);
-        assert_eq!(Stress::from_text(&m2, &s.to_text().unwrap()).unwrap().saved_key(), s.saved_key());
+        assert_eq!(Stress::from_text(&m2, &s.to_text()).unwrap().saved_key(), s.saved_key());
     }
 
     #[test]
@@ -1151,12 +1211,12 @@ mod tests {
         s.set_settings(Settings { divisions: 40, ..s.settings() });
         s.run(m.state()).unwrap();
         solve(&mut s);
-        let text = s.to_text().unwrap();
+        let text = s.to_text();
         // the same group, 1 mm longer, in the same place of the model
         let (longer, g2) = bar(0.101);
         assert_eq!(g2, g);
         let mut back = Stress::from_text(&longer, &text).unwrap();
-        let v = back.view(longer.state());
+        let v = back.view(&longer);
         assert!(v.outdated && v.stale, "old");
         assert_eq!((v.supports, v.loads), (0, 0), "the face numbers may not fit any more");
         assert_eq!(v.settings.force, 100.0);
@@ -1165,8 +1225,8 @@ mod tests {
         assert!(v.show && back.display(longer.state()).is_some(), "still drawn, as it was");
         assert!(back.run(longer.state()).unwrap_err().contains("support"), "picks first");
         // the old result stays old when it is saved again
-        let again = Stress::from_text(&longer, &back.to_text().unwrap()).unwrap();
-        assert!(again.view(longer.state()).outdated);
+        let again = Stress::from_text(&longer, &back.to_text()).unwrap();
+        assert!(again.view(&longer).outdated);
         // working it out again makes it current
         back.pick([0.0, 0.005, 0.005]);
         back.hold = false;
@@ -1174,7 +1234,7 @@ mod tests {
         back.set_settings(Settings { divisions: 40, ..back.settings() });
         back.run(longer.state()).unwrap();
         solve(&mut back);
-        assert!(!back.view(longer.state()).outdated);
+        assert!(!back.view(&longer).outdated);
     }
 
     #[test]
@@ -1182,10 +1242,10 @@ mod tests {
         let (m, g) = bar(0.1);
         let mut s = Stress::new(&m, g).unwrap();
         s.pick([0.0, 0.005, 0.005]);
-        let text = s.to_text().unwrap();
+        let text = s.to_text();
         assert!(!text.contains("result"));
         let back = Stress::from_text(&m, &text).unwrap();
-        let v = back.view(m.state());
+        let v = back.view(&m);
         assert_eq!((v.supports, v.result.is_none(), v.stale), (1, true, false));
         for bad in [
             "",
@@ -1202,12 +1262,236 @@ mod tests {
         // face numbers past the part's faces are dropped, not trusted
         let wild = text.replace("supports ", "supports 99999 ");
         assert_ne!(wild, text);
-        let v = Stress::from_text(&m, &wild).unwrap().view(m.state());
+        let v = Stress::from_text(&m, &wild).unwrap().view(&m);
         assert_eq!(v.supports, 1);
-        // a part inside an open group is not kept
-        let mut open = m.clone();
-        open.open(g).unwrap();
-        assert!(Stress::new(&open, 0).map(|s| s.to_text()).unwrap_or(None).is_none());
+        // a result's surface of one square, and the ways it can be broken
+        let report = "report 1 40 0.0025 0 2 0 0 0 1e-6 0 0 0 1 1 0 1 1 0 0 0 Case 1";
+        let surface = "surface 4 1\np 0 0 0\np 0.01 0 0\np 0.01 0.01 0\np 0 0.01 0\ns 0 1 2 3 -\n";
+        let good = format!("stress 2\npart {g} 0 0\nresult 1\n{surface}{report}\nv 0 0 0 1\nv 0 0 -1e-6 2\nv 0 0 -1e-6 2\nv 0 0 0 1");
+        let back = Stress::from_text(&m, &good).unwrap();
+        let q = &back.result.as_ref().unwrap().0[0].surface;
+        assert_eq!(q.len(), 1);
+        assert_eq!((q[0].corners[2], q[0].displacement[2], q[0].stress[2], q[0].face), ([0.01, 0.01, 0.0], [0.0, 0.0, -1e-6], 2.0, None));
+        for (what, from, to) in [
+            ("a newer version", "stress 2", "stress 3"),
+            ("a corner past the surface's", "s 0 1 2 3", "s 0 1 2 4"),
+            ("fewer corners than it says", "surface 4 1", "surface 5 1"),
+            ("fewer squares than it says", "surface 4 1", "surface 4 2"),
+            ("more corners than it says", "surface 4 1", "surface 3 1"),
+            ("a value short", "\nv 0 0 0 1", ""),
+            ("a value too many", "\nv 0 0 0 1", "\nv 0 0 0 1\nv 0 0 0 1"),
+            ("a value that is no number", "v 0 0 0 1", "v 0 0 NaN 1"),
+            ("values with no surface", surface, ""),
+            // after the report it would be read as a square of it, were it not refused in this version
+            ("a square as version 1 wrote it", "\nv 0 0 0 1", "\nq 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 -\nv 0 0 0 1"),
+            ("a surface in a version 1 text", "stress 2", "stress 1"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good);
+            assert!(Stress::from_text(&m, &bad).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_study_saved_by_an_earlier_daedalus_is_still_read() {
+        // version 1: the part by its number in the top level, each square of a surface on a line of its own
+        let (m, g) = bar(0.1);
+        let h = Stress::new(&m, g).unwrap().part_hash;
+        let text = format!(
+            "stress 1\npart {g} {h:016x} {h:016x}\nmaterial Mild steel (A36)\nsettings 40 0 1 1\nsupports 0\ncase 100 0 0 1 Case 1\n\
+             result 0.5\nreport 640 40 0.0025 0 60000000 0 0 0.01 0.0002 0.1 0 0.01 4.1 0.078 0 120 1 0 0 100 Case 1\n\
+             q 0 0 0 0.0025 0 0 0.0025 0.0025 0 0 0.0025 0 0 0 0 0 0 -0.000001 0 0 -0.000001 0 0 0 1000000 2000000 2000000 1000000 4"
+        );
+        let back = Stress::from_text(&m, &text).unwrap();
+        let v = back.view(&m);
+        assert_eq!((v.supports, v.loads, v.outdated, v.stale, v.show), (1, 1, false, false, true));
+        let (reports, seconds, _) = back.result.as_ref().unwrap();
+        assert_eq!((*seconds, reports.len(), reports[0].max_stress), (0.5, 1, 6e7));
+        let q = &reports[0].surface;
+        assert_eq!(q.len(), 1);
+        let single = |x: f32| f64::from(x);
+        assert_eq!(q[0].corners[2], [single(0.0025), single(0.0025), 0.0]);
+        assert_eq!(q[0].displacement[1], [0.0, 0.0, single(-0.000001)]);
+        assert_eq!((q[0].stress, q[0].face), ([1e6, 2e6, 2e6, 1e6], Some(4)));
+        // saved again, it is written as this version
+        let again = back.to_text();
+        assert!(again.starts_with("stress 2\n") && again.contains("\nsurface 4 1\n"), "{again}");
+        let q2 = &Stress::from_text(&m, &again).unwrap().result.unwrap().0[0].surface;
+        assert_eq!((q2[0].stress, q2[0].face), (q[0].stress, q[0].face));
+        for (p2, p) in q2[0].corners.iter().flatten().zip(q[0].corners.iter().flatten()) {
+            assert!((p2 - p).abs() <= 1e-7 * p.abs(), "single precision: {p2} {p}");
+        }
+        assert!((q2[0].displacement[1][2] / q[0].displacement[1][2] - 1.0).abs() < 5e-4);
+    }
+
+    /// A model with a 10 mm cube as a group at the top level and a group beside it that holds another such cube and the bar of
+    /// [`bar`]: the outer group's number in the top level and the bar's inside it.
+    fn bar_in_a_group() -> (Model, usize, usize) {
+        let mut m = Model::new();
+        let solid = |m: &mut Model, at: [f64; 3], len: f64| {
+            let f = m.add_rectangle(at, [len, 0.0, 0.0], [0.0, 0.01, 0.0]).unwrap();
+            m.push_pull(f, 0.01).unwrap();
+            let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+            m.make_group(&all, &[], false).unwrap()
+        };
+        solid(&mut m, [0.5, 0.0, 0.0], 0.01);
+        let cube = solid(&mut m, [0.3, 0.0, 0.0], 0.01);
+        let bar = solid(&mut m, [0.0; 3], 0.1);
+        let outer = m.make_group(&[], &[cube, bar], false).unwrap();
+        m.open(outer).unwrap();
+        let bar = (0..m.instances().len()).find(|&i| Stress::new(&m, i).is_ok_and(|s| (longest(&s.part) - 0.1).abs() < 1e-9)).unwrap();
+        m.close();
+        (m, outer, bar)
+    }
+
+    #[test]
+    fn a_study_of_a_part_inside_an_open_group_is_saved_and_comes_back_in_that_group() {
+        let (mut m, outer, bar) = bar_in_a_group();
+        m.open(outer).unwrap();
+        let within = m.open_names();
+        let mut s = Stress::new(&m, bar).unwrap();
+        s.pick([0.0, 0.005, 0.005]);
+        s.hold = false;
+        s.pick([0.1, 0.005, 0.005]);
+        s.set_settings(Settings { divisions: 40, ..s.settings() });
+        s.run(m.state()).unwrap();
+        solve(&mut s);
+        let before = s.view(&m);
+        assert!(before.elsewhere.is_none() && s.is_part(m.open_path(), bar));
+        let text = s.to_text();
+        assert!(text.contains(&format!("\npart {outer}/{bar} ")), "found by the group it is in");
+        // a saved model opens at its top level
+        let m2 = saved_and_opened(&m, &s);
+        assert_eq!(m2.open_depth(), 0);
+        let mut back = Stress::from_text(&m2, &text).unwrap();
+        let after = back.view(&m2);
+        assert_eq!(after.name, before.name);
+        assert_eq!((after.supports, after.loads), (1, 1), "the picks are found in the group");
+        assert_eq!(back.mesh.face_id(back.supports[0]), s.mesh.face_id(s.supports[0]));
+        assert_eq!(back.mesh.face_id(back.cases[0].loads[0]), s.mesh.face_id(s.cases[0].loads[0]));
+        assert!(!after.outdated && !after.stale && after.show, "its result is current");
+        assert_eq!(after.result.unwrap().max_mm, before.result.unwrap().max_mm);
+        // drawn and clicked in its group, not on the top level's instance of its number
+        assert_eq!(after.elsewhere, Some(format!("To see the part painted and click its faces, open {}.", within[0])));
+        assert!(!back.is_part(m2.open_path(), bar));
+        let mut inside = m2.clone();
+        inside.open(outer).unwrap();
+        assert!(back.is_part(inside.open_path(), bar) && back.view(&inside).elsewhere.is_none());
+        assert!(back.display(inside.state()).is_some());
+        // run again from the top level, it reads the same part
+        back.run(m2.state()).unwrap();
+        solve(&mut back);
+        assert!(!back.view(&m2).outdated);
+        assert_eq!(back.to_text().lines().nth(1), text.lines().nth(1));
+    }
+
+    #[test]
+    fn the_panel_says_which_groups_to_close_and_open_to_get_to_the_part() {
+        let (mut m, outer, bar) = bar_in_a_group();
+        let beside = (0..m.instances().len()).find(|&i| i != outer).unwrap();
+        m.open(outer).unwrap();
+        let s = Stress::new(&m, bar).unwrap();
+        let outer_name = m.open_names()[0].clone();
+        assert_eq!(s.view(&m).elsewhere, None);
+        let way = |m: &Model| s.view(m).elsewhere.unwrap_or_default();
+        // from a group inside the part's group: close that one only, the part's group is open already
+        let cube = (0..m.instances().len()).find(|&i| i != bar).unwrap();
+        m.open(cube).unwrap();
+        let cube_name = m.open_names()[1].clone();
+        assert_ne!(cube_name, outer_name);
+        assert_eq!(way(&m), format!("To see the part painted and click its faces, close {cube_name}."));
+        // from the top level: open the part's group
+        m.close();
+        m.close();
+        assert_eq!(way(&m), format!("To see the part painted and click its faces, open {outer_name}."));
+        // from a group beside it: close that one, then open the part's group
+        m.open(beside).unwrap();
+        let beside_name = m.open_names()[0].clone();
+        assert_eq!(way(&m), format!("To see the part painted and click its faces, close {beside_name}, then open {outer_name}."));
+        // a part in the top level, seen from two groups deep: close both, the inner one first
+        m.close();
+        let top = Stress::new(&m, beside).unwrap();
+        m.open(outer).unwrap();
+        m.open(cube).unwrap();
+        assert_eq!(
+            top.view(&m).elsewhere.unwrap_or_default(),
+            format!("To see the part painted and click its faces, close {cube_name} and {outer_name}.")
+        );
+    }
+
+    #[test]
+    fn a_study_an_earlier_daedalus_can_hold_is_written_in_its_version() {
+        // a part in the top level with no result: version 1 holds all of it, so an earlier Daedalus keeps it too
+        let (m, g) = bar(0.1);
+        let mut s = Stress::new(&m, g).unwrap();
+        s.pick([0.0, 0.005, 0.005]);
+        s.hold = false;
+        s.pick([0.1, 0.005, 0.005]);
+        let text = s.to_text();
+        assert!(text.starts_with("stress 1\n") && text.contains(&format!("\npart {g} ")), "{text}");
+        assert_eq!(Stress::from_text(&m, &text).unwrap().saved_key(), s.saved_key());
+        // a part inside a group needs version 2 (and so does a result, see the test of an earlier Daedalus's study)
+        let (mut m, outer, bar) = bar_in_a_group();
+        m.open(outer).unwrap();
+        let text = Stress::new(&m, bar).unwrap().to_text();
+        assert!(text.starts_with("stress 2\n") && text.contains(&format!("\npart {outer}/{bar} ")), "{text}");
+    }
+
+    /// What a study's result adds to its model's `.ddls` file (the `stress` lines from `result` on), in bytes for each of the
+    /// `squares` squares of its surface.
+    fn bytes_per_square(m: &Model, text: &str, squares: usize) -> f64 {
+        let file = |t: &str| {
+            let mut scene = m.document();
+            scene.notes.stress = Some(t.to_string());
+            daedalus_io::native::write_scene(&scene).len()
+        };
+        let bare = text.split("\nresult ").next().unwrap();
+        (file(text) - file(bare)) as f64 / squares as f64
+    }
+
+    #[test]
+    fn a_result_surface_is_saved_in_less_than_half_the_room_and_comes_back_to_four_digits() {
+        let (m, g) = bar(0.1);
+        let mut s = Stress::new(&m, g).unwrap();
+        s.pick([0.0, 0.005, 0.005]);
+        s.hold = false;
+        s.pick([0.1, 0.005, 0.005]);
+        s.set_settings(Settings { divisions: 40, ..s.settings() });
+        s.run(m.state()).unwrap();
+        solve(&mut s);
+        let text = s.to_text();
+        let saved = s.result.as_ref().unwrap().0[0].clone();
+        let squares = saved.surface.len();
+        // version 1 of the text wrote this result in 313 bytes a square: a line of 29 numbers each
+        let one = bytes_per_square(&m, &text, squares);
+        assert!(one < 313.0 / 2.0, "{one:.1} bytes a square");
+        // the corners in single precision as before, the displacements and stresses to four significant digits
+        let back = Stress::from_text(&saved_and_opened(&m, &s), &text).unwrap();
+        let got = &back.result.as_ref().unwrap().0[0];
+        assert_eq!(got.surface.len(), squares);
+        let near = |a: f64, b: f64, rel: f64| (a - b).abs() <= rel * b.abs();
+        for (q, p) in got.surface.iter().zip(&saved.surface) {
+            assert_eq!(q.face, p.face);
+            for c in 0..4 {
+                for a in 0..3 {
+                    assert!(near(q.corners[c][a], p.corners[c][a], 1e-7), "{:?} {:?}", q.corners, p.corners);
+                    assert!(near(q.displacement[c][a], p.displacement[c][a], 5e-4), "{:?} {:?}", q.displacement, p.displacement);
+                }
+                assert!(near(q.stress[c], p.stress[c], 5e-4), "{:?} {:?}", q.stress, p.stress);
+            }
+        }
+        // a second case is drawn on the same squares: it adds its values alone
+        s.add_case();
+        s.pick([0.1, 0.005, 0.005]);
+        s.set_settings(Settings { force: 300.0, direction: 2, ..s.settings() });
+        s.run(m.state()).unwrap();
+        solve(&mut s);
+        let two = bytes_per_square(&m, &s.to_text(), squares);
+        assert!(two - one < one / 2.0, "{one:.1} bytes a square for one case, {two:.1} for two");
+        let back = Stress::from_text(&m, &s.to_text()).unwrap();
+        let (a, b) = (&back.result.as_ref().unwrap().0[1], &s.result.as_ref().unwrap().0[1]);
+        assert_eq!(a.surface.len(), b.surface.len());
+        assert!(a.surface.iter().zip(&b.surface).all(|(q, p)| q.face == p.face && (0..4).all(|c| near(q.stress[c], p.stress[c], 5e-4))));
     }
 
     #[test]
