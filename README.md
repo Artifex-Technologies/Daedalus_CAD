@@ -317,7 +317,7 @@ only starts with a file: none of its code is in Daedalus. File > Save As and Fil
 
 ## Version
 
-`VERSION` is Daedalus's own version (1.0.0 since 2026-11-11, its first numbered release); its package is `daedalus-cad-git` `VERSION-<build number>`. How the numbers work and how to make a release: [Labyrinth_OS docs/VERSIONING.md](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md).
+`VERSION` is Daedalus's own version (1.1.0 since 2026-12-16; 1.0.0, its first numbered release, came on 2026-11-11); its package is `daedalus-cad-git` `VERSION-<build number>`. How the numbers work and how to make a release: [Labyrinth_OS docs/VERSIONING.md](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md).
 
 ## Artifex Ecosystem
 
