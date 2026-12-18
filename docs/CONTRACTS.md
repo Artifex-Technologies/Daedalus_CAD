@@ -6,9 +6,9 @@ What other projects may rely on from Daedalus CAD, and what it uses from them. O
 
 ### The build for packages
 
-`cargo build --release --locked -p daedalus-viewer -p daedalus-app` gives the modeller (`daedalus-viewer`, installed as
-`daedalus`) and the command line (`daedalus-app`, installed as `daedalus-cli`); `cargo test --release --locked --workspace`
-must pass without a GPU. `packaging/` holds the desktop entry (`daedalus.desktop`), the icon (`daedalus.svg`) and the file
+`cargo build --release --locked -p daedalus-viewer -p daedalus-app --features daedalus-viewer/fbx` gives the modeller
+(`daedalus-viewer`, installed as `daedalus`, with FBX import) and the command line (`daedalus-app`, installed as
+`daedalus-cli`); `cargo test --release --locked --workspace --features daedalus-viewer/fbx` must pass without a GPU. `packaging/` holds the desktop entry (`daedalus.desktop`), the icon (`daedalus.svg`) and the file
 types (`daedalus-mime.xml`). `VERSION` is Daedalus's own version; the package version is `VERSION-<build number>`.
 Used by: Labyrinth OS's `daedalus-cad-git` recipe (and through it Agora's catalog).
 
