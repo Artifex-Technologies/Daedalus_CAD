@@ -271,9 +271,11 @@ SketchUp models (`.skp`) open with File > Open, groups and components kept (a pa
 
 ## Saving
 Files are meant to be shared, so they should not need Daedalus to be opened. File > Save (Ctrl+S) keeps the format a model
-was opened in when Daedalus writes it (STEP, `.ddls`, OBJ, STL, DAE, DXF) and writes the file in place, with no dialog; a
-`.daedalus` file is saved back under its own name. A new model asks where, with STEP chosen to start with; `.ddls` (keeps
-everything), OBJ, STL, DAE, DXF, glTF and 3MF are offered too. A SketchUp model (`.skp`, or `.dskp`) is saved beside itself as STEP,
+was opened in when Daedalus writes it (STEP, `.ddls`, OBJ, STL, DAE, DXF) and saves over the file, with no dialog: the new
+file is written beside the old one and takes its place only when it is whole and on the disk, so a full disk, a crash or a
+power cut never costs the model saved before. A `.daedalus` file is saved back under its own name. A new model asks where,
+with STEP chosen to start with; `.ddls` (keeps everything), OBJ, STL, DAE, DXF, glTF and 3MF are offered too. A SketchUp
+model (`.skp`, or `.dskp`) is saved beside itself as STEP,
 never over the `.skp`, and so are a PLY scan and a STEP file Daedalus read only in part (surfaces it does not read); after that, Save goes to the file
 chosen. When the format cannot hold everything, a notice says what was left out (STEP: notes, textures, Dynamic Component
 formulas, sheet-metal steps, scenes, empty layers; STL: groups and components, colours, lines, the faces' shapes, the unit, and so on), with a

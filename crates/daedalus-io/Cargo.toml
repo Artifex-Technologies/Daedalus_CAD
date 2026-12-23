@@ -13,6 +13,10 @@ roxmltree = "0.21.1"
 # FBX (meshes placed by their models): off by default so the plain build stays lean (MIT or Apache-2.0)
 fbxcel = { version = "0.9", default-features = false, features = ["tree"], optional = true }
 
+# a file's tags, kept when a save replaces it (save.rs); in the tree already
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 [features]
 fbx = ["dep:fbxcel"]
 

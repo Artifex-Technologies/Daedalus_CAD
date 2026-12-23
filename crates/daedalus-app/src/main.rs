@@ -132,7 +132,7 @@ fn flatten_command(args: &[String]) {
             b.allowance
         );
     }
-    if let Err(e) = std::fs::write(out, flat_pattern_dxf(&flat, units)) {
+    if let Err(e) = daedalus_io::write_file(Path::new(out), flat_pattern_dxf(&flat, units)) {
         eprintln!("error: could not write {out}: {e}");
         exit(1);
     }
