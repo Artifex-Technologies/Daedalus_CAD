@@ -578,7 +578,7 @@ impl State {
     /// Writes the whole document to a `.ddls` file; the document's own file and its saved state stay as they are.
     fn save_copy(&mut self, path: &Path) {
         let doc = self.document_with_stress();
-        match daedalus_io::finite_write(&doc).and_then(|()| Ok(std::fs::write(path, daedalus_io::native::write_scene(&doc))?)) {
+        match daedalus_io::finite_write(&doc).and_then(|()| Ok(daedalus_io::write_file(path, daedalus_io::native::write_scene(&doc))?)) {
             Ok(()) => {
                 self.message = Some(format!("Saved a full copy as {}.", short(path)));
                 self.notice = None;
@@ -771,7 +771,7 @@ impl State {
             Purpose::Texture => self.add_texture_from(&path),
             Purpose::BendTable => self.import_bend_table(&path),
             Purpose::Step => match daedalus_sheet::export::scene_step(&self.document()) {
-                Ok(r) => match std::fs::write(&path, r.text) {
+                Ok(r) => match daedalus_io::write_file(&path, r.text) {
                     Ok(()) => {
                         let mut note = format!("Exported {}: {} sheet-metal part(s), {} other solid(s).", short(&path), r.parts, r.solids);
                         if !r.skipped.is_empty() {
@@ -788,7 +788,7 @@ impl State {
                     let w = self.model.instance_world(i).unwrap_or_default();
                     p.solid_placed(&w).and_then(|b| daedalus_sheet::part::step(&[b])).map_err(|e| e.to_string())
                 });
-                self.message = Some(match made.and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string())) {
+                self.message = Some(match made.and_then(|t| daedalus_io::write_file(&path, t).map_err(|e| e.to_string())) {
                     Ok(()) => format!("Exported {}.", short(&path)),
                     Err(e) => format!("Not exported: {e}."),
                 });
@@ -799,7 +799,7 @@ impl State {
                     .sheet_part()
                     .ok_or_else(|| "select a sheet-metal part first".to_string())
                     .and_then(|(_, _, p)| p.flat_dxf(units).map_err(|e| e.to_string()));
-                self.message = Some(match made.and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string())) {
+                self.message = Some(match made.and_then(|t| daedalus_io::write_file(&path, t).map_err(|e| e.to_string())) {
                     Ok(()) => format!("Exported the flat pattern to {}.", short(&path)),
                     Err(e) => format!("Not exported: {e}."),
                 });
@@ -1564,7 +1564,7 @@ impl State {
         }
         let kept = settings::config_file("bend-table.csv").ok_or_else(|| "no home folder".to_string()).and_then(|to| {
             std::fs::create_dir_all(to.parent().unwrap_or(&to)).map_err(|e| e.to_string())?;
-            std::fs::write(&to, &text).map_err(|e| e.to_string())
+            daedalus_io::write_file(&to, &text).map_err(|e| e.to_string())
         });
         match kept {
             Ok(()) => {

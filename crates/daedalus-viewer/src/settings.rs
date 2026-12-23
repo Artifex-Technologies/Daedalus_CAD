@@ -60,7 +60,7 @@ pub fn save(key: &str, value: &str) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&p, set(&text, key, value));
+    let _ = daedalus_io::write_file(&p, set(&text, key, value));
 }
 
 pub fn load_units() -> Units {

@@ -22,12 +22,15 @@ pub mod image_io;
 pub mod native;
 pub mod obj;
 pub mod ply;
+mod save;
 pub mod skp;
 pub mod step;
 pub mod stl;
 pub mod threemf;
 mod weld;
 pub mod xyz;
+
+pub use save::write_file;
 
 #[derive(Debug)]
 pub enum IoError {
@@ -296,23 +299,23 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
     };
     match Format::of(path) {
         Some(Format::Native) => {
-            std::fs::write(path, native::write_scene_units(scene, opts.units))?;
+            write_file(path, native::write_scene_units(scene, opts.units))?;
             Ok(Vec::new())
         }
         Some(Format::Step) => {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let written = step::write(scene, &step::WriteOptions { units: opts.units, name })?;
-            std::fs::write(path, written.text)?;
+            write_file(path, written.text)?;
             Ok(written.left_out)
         }
         Some(Format::Dxf) => {
             let written = dxf::write_scene(scene, opts.units);
-            std::fs::write(path, written.text)?;
+            write_file(path, written.text)?;
             Ok(written.left_out)
         }
         Some(Format::ThreeMf) => {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            std::fs::write(path, threemf::write(scene, &threemf::WriteOptions { units: opts.units, name })?)?;
+            write_file(path, threemf::write(scene, &threemf::WriteOptions { units: opts.units, name })?)?;
             Ok(formats::left_out(Format::ThreeMf, scene))
         }
         Some(f) => {
@@ -357,7 +360,7 @@ pub fn export_mesh(mesh: &Mesh, path: &Path) -> Result<(), IoError> {
     if !mesh.positions.iter().flatten().all(|v| v.is_finite()) {
         return Err(IoError::Unsupported("a point in the model is not a finite number (NaN or an infinity)".into()));
     }
-    std::fs::write(path, exporter.export(mesh)?)?;
+    write_file(path, exporter.export(mesh)?)?;
     Ok(())
 }
 
