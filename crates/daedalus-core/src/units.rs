@@ -116,7 +116,7 @@ fn number(t: &str) -> Option<f64> {
         match p.split_once('/') {
             Some((a, b)) => {
                 let (a, b) = (plain(a)?, plain(b)?);
-                (b != 0.0).then(|| a / b)
+                (b != 0.0).then_some(a / b)
             }
             None => plain(p),
         }

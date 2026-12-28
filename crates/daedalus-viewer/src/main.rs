@@ -4018,230 +4018,6 @@ fn continues_a_value(c: &str) -> bool {
     !c.is_empty() && c.chars().all(|ch| "smcikfnt'\"/".contains(ch.to_ascii_lowercase()))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_click_away_from_words_being_typed_only_finishes_them() {
-        use TextRef::{Model, Screen};
-        let press = LeftPress::new;
-        assert_eq!(press(true, true, None), LeftPress::FinishTyping, "the Text tool on bare ground makes no more text");
-        assert_eq!(press(true, true, Some(Screen(1))), LeftPress::FinishTyping, "nor does Select or Move take hold of text");
-        assert_eq!(press(false, true, None), LeftPress::Tool(None));
-        assert_eq!(press(false, true, Some(Screen(1))), LeftPress::Tool(Some(Screen(1))), "screen text is offered to the tool");
-        assert_eq!(press(false, true, Some(Model(0))), LeftPress::Tool(Some(Model(0))), "and so is text with a leader");
-        assert_eq!(press(false, false, Some(Model(0))), LeftPress::Tool(None), "but not a read-only model's");
-    }
-
-    #[test]
-    fn every_unit_letter_can_be_typed_after_a_number() {
-        let typed = |text: &str| text.chars().all(|ch| ch.is_ascii_digit() || continues_a_value(&ch.to_string()));
-        for t in ["6in", "6IN", "2ft", "300mm", "30cm", "1km", "4'", "6\"", "1/2", "24s"] {
-            assert!(typed(t), "{t}");
-        }
-        assert!(!continues_a_value("r"), "a tool's letter is not part of a value");
-        assert!(!continues_a_value(""));
-    }
-
-    use super::*;
-
-    #[test]
-    fn what_is_hidden_inside_a_group_is_drawn_as_that_group_s_and_moves_with_it() {
-        // a square hidden inside group 3, and a hidden group (a triangle), drawn after one face already there
-        let square = |x: f64| {
-            let mut m = Mesh::new();
-            for p in [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x + 1.0, 1.0, 0.0], [x, 1.0, 0.0]] {
-                m.add_vertex(p);
-            }
-            m.add_face(vec![0, 1, 2, 3]);
-            m
-        };
-        let mut rest = square(5.0);
-        rest.faces[0].pop();
-        let hidden: HiddenParts = (vec![(3, square(0.0))], rest);
-        let draw = |moving: Option<&(Vec<usize>, daedalus_core::scene::Xform, bool)>| {
-            let (mut display, mut tris, mut edges) = (square(-5.0), vec![vec![[0, 1, 2], [0, 2, 3]]], Vec::new());
-            let owners = append_hidden(&mut display, &mut tris, &mut edges, &hidden, moving);
-            assert_eq!(tris.len(), display.faces.len(), "every face drawn");
-            (display, owners, edges.len())
-        };
-        let (display, owners, edges) = draw(None);
-        assert_eq!((display.faces.len(), edges), (3, 7), "the square and the triangle, with their outlines");
-        assert_eq!(owners, vec![3], "the square is group 3's; the hidden group's triangle after it is nobody's");
-        // moved with its group, and with a copy both
-        let shift = daedalus_core::scene::Xform::translation([0.0, 0.0, 2.0]);
-        let (display, owners, _) = draw(Some(&(vec![3], shift, false)));
-        assert_eq!(owners, vec![3]);
-        assert!(display.faces[1].iter().all(|&v| display.positions[v as usize][2] == 2.0));
-        let (display, owners, _) = draw(Some(&(vec![3], shift, true)));
-        assert_eq!((display.faces.len(), owners), (4, vec![3, 3]));
-        let (display, _, _) = draw(Some(&(vec![4], shift, false)));
-        assert!(display.faces[1].iter().all(|&v| display.positions[v as usize][2] == 0.0), "another group moving leaves it");
-    }
-
-    #[test]
-    fn shift_h_hides_and_the_arrow_keys_mirror_with_the_mirror_tool() {
-        let char_key = |c: &str| Key::Character(c.into());
-        assert_eq!(ui::HIDE_SHORTCUT, "Shift+H", "the key the menus and the toolbar name");
-        assert_eq!(key_command(&char_key("H"), Tool::Select, true, false), Some(KeyCommand::Hide));
-        assert_eq!(key_command(&char_key("h"), Tool::Line, true, false), Some(KeyCommand::Hide), "with any tool");
-        assert_eq!(key_command(&char_key("h"), Tool::Select, false, false), None, "H alone is Pan");
-        assert_eq!(Tool::from_key("h"), Some(Tool::Pan));
-        assert_eq!(key_command(&char_key("H"), Tool::Select, true, true), None);
-        // the Mirror tool's arrow keys: Right red, Left green, Up blue, Ctrl copies
-        let arrow = |k: NamedKey, ctrl: bool| key_command(&Key::Named(k), Tool::Mirror, false, ctrl);
-        assert_eq!(arrow(NamedKey::ArrowRight, false), Some(KeyCommand::Mirror { axis: 0, copy: false }));
-        assert_eq!(arrow(NamedKey::ArrowLeft, false), Some(KeyCommand::Mirror { axis: 1, copy: false }));
-        assert_eq!(arrow(NamedKey::ArrowUp, true), Some(KeyCommand::Mirror { axis: 2, copy: true }));
-        assert_eq!(arrow(NamedKey::ArrowDown, false), None);
-        assert_eq!(key_command(&Key::Named(NamedKey::ArrowRight), Tool::Walk, false, false), None, "Walk's own arrows");
-    }
-
-    #[test]
-    fn the_mirror_tool_s_first_click_selects_and_the_next_flips() {
-        assert_eq!(mirror_click(None, Tool::Mirror, false, false), Some(MirrorClick::Select));
-        assert_eq!(mirror_click(None, Tool::Mirror, true, false), Some(MirrorClick::Flip { copy: false }));
-        assert_eq!(mirror_click(None, Tool::Mirror, true, true), Some(MirrorClick::Flip { copy: true }));
-        // Edit > Mirror > across a face (its copy choice, or Ctrl) with whatever tool in hand
-        assert_eq!(mirror_click(Some(true), Tool::Select, true, false), Some(MirrorClick::Flip { copy: true }));
-        assert_eq!(mirror_click(Some(false), Tool::Move, true, true), Some(MirrorClick::Flip { copy: true }));
-        assert_eq!(mirror_click(None, Tool::Select, true, true), None, "an ordinary click");
-    }
-
-    #[test]
-    fn a_save_that_left_something_out_says_what_and_offers_a_full_copy() {
-        assert!(saved_notice(Path::new("/m/house.step"), &[]).is_none(), "nothing left out: no notice");
-        let n = saved_notice(Path::new("/m/house.step"), &["1 guide".to_string(), "2 textures".to_string()]).unwrap();
-        assert_eq!(n.title, "Saved house.step");
-        assert_eq!(n.lines[1..], ["•  1 guide".to_string(), "•  2 textures".to_string()]);
-        assert_eq!(n.copy, Some(PathBuf::from("/m/house.ddls")), "the copy goes beside the file, as .ddls");
-    }
-
-    #[test]
-    fn an_open_or_import_answered_after_the_model_changed_while_choosing_is_refused() {
-        let mut m = Model::new();
-        let saved = document_key(1, &m, None);
-        // a line not saved, asked about when Open was chosen
-        m.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
-        let asked = document_key(1, &m, None);
-        // another line drawn while the file chooser was open (the window still takes clicks)
-        m.add_line([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
-        let now = document_key(1, &m, None);
-        assert!(stale_choice(Purpose::Open, saved, asked, now), "the second line is not thrown away unasked");
-        assert!(stale_choice(Purpose::Import, saved, asked, now));
-        let save = Purpose::SaveAs(daedalus_io::formats::Format::Native);
-        assert!(!stale_choice(save, saved, asked, now), "a save keeps the lines: it goes ahead");
-        assert!(!stale_choice(Purpose::Open, now, asked, now), "saved meanwhile: nothing is lost");
-        assert!(!stale_choice(Purpose::Open, saved, now, now), "changes made before the chooser opened were asked about then");
-        assert!(m.undo());
-        assert!(!stale_choice(Purpose::Open, saved, asked, document_key(1, &m, None)), "undone: the model is as it was when asked");
-        // File > New meanwhile: nothing to lose until the new model is changed too
-        let mut new = Model::new();
-        let renewed = document_key(2, &new, None);
-        assert!(!stale_choice(Purpose::Open, renewed, asked, renewed));
-        new.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
-        assert!(stale_choice(Purpose::Open, renewed, asked, document_key(2, &new, None)), "a new document meanwhile, changed since");
-    }
-
-    #[test]
-    fn an_open_or_import_answered_after_the_stress_test_study_changed_while_choosing_is_refused() {
-        // a bar as a group, and its Stress Test study as saved with it
-        let mut m = Model::new();
-        m.add_rectangle([0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0]).unwrap();
-        m.push_pull(0, 0.01).unwrap();
-        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
-        let g = m.make_group(&all, &[], false).unwrap();
-        let mut study = stressui::Stress::new(&m, g).unwrap();
-        let saved = document_key(1, &m, Some(&study));
-        // the force changed in the Stress Test panel while the file chooser was open; the model itself is as it was
-        study.set_settings(stressui::Settings { force: 300.0, ..study.settings() });
-        let now = document_key(1, &m, Some(&study));
-        assert!(stale_choice(Purpose::Open, saved, saved, now), "the new force is not thrown away unasked");
-        assert!(stale_choice(Purpose::Import, saved, saved, now));
-    }
-
-    /// DAE-50: the faces the Solid Inspector flagged stay flagged through an edit that renumbers them, while they are there.
-    #[test]
-    fn flagged_faces_are_found_again_by_their_identities_after_an_edit() {
-        // a square on its own, then a box with its top erased: the inspector flags the square and the walls round the gap
-        let mut m = Model::new();
-        let lone = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        let lone = m.mesh().face_id(lone);
-        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        let top = m.push_pull(f, 1.0).unwrap();
-        m.erase_face(top).unwrap();
-        let active = m.mesh().to_mesh();
-        let flagged = inspect::inspect(&active, active.tolerance() * 10.0).flagged_faces();
-        assert_eq!(flagged.len(), 5, "the square and the walls round the gap");
-        let ids: Vec<daedalus_core::FaceId> = flagged.iter().map(|&f| active.face_id(f)).collect();
-        // the square, the first face, erased: it is flagged no longer, and the walls, numbered anew, still are
-        m.erase_face(m.mesh().face_index(lone).unwrap()).unwrap();
-        let now = flagged_faces(m.mesh(), &ids);
-        let walls: Vec<usize> = flagged.iter().copied().filter(|&f| active.face_id(f) != lone).collect();
-        assert_ne!(now, walls, "numbered anew");
-        let mut found: Vec<daedalus_core::FaceId> = now.iter().map(|&f| m.mesh().face_id(f)).collect();
-        found.sort_unstable();
-        let mut want: Vec<daedalus_core::FaceId> = ids.iter().copied().filter(|&id| id != lone).collect();
-        want.sort_unstable();
-        assert_eq!(found, want, "the same four walls");
-        // a wall erased is flagged no longer
-        m.erase_face(now[0]).unwrap();
-        assert_eq!(flagged_faces(m.mesh(), &ids).len(), 3);
-    }
-
-    #[test]
-    fn entity_info_on_a_read_only_import_s_edges_reads_the_import_and_offers_nothing_to_type_into() {
-        // a circle of 24 segments, radius 1 m, as one face
-        let mut circle = Mesh::new();
-        let ring = (0..24)
-            .map(|i| {
-                let a = i as f64 * std::f64::consts::TAU / 24.0;
-                circle.add_vertex([a.cos(), a.sin(), 0.0])
-            })
-            .collect();
-        circle.add_face(ring);
-        let whole = |mesh: &Mesh| {
-            let mut e = daedalus_core::curve::curve_through(mesh, 0, 1).unwrap().edges();
-            e.sort_unstable();
-            e
-        };
-        let units = daedalus_core::units::Units::Metres;
-        // in the model, the whole circle selected: its radius and segments can be typed
-        let model = Model::from_scene(Scene::from_mesh(circle.clone())).unwrap();
-        let shown = model.mesh().to_mesh();
-        let info = edge_info(Some(&model), &shown, &whole(&shown), units, 0);
-        assert!(matches!(info, Some(ui::Info::Curve { editable: true, segments: 24, .. })), "{info:?}");
-        // a read-only import (the model is empty then): its own edges are read, and only shown
-        assert_eq!(edge_info(None, &circle, &whole(&circle), units, 0), Some(ui::Info::Many(24)));
-        let side = daedalus_core::units::format(2.0 * (std::f64::consts::PI / 24.0).sin(), units);
-        assert_eq!(edge_info(None, &circle, &[[0, 1]], units, 0), Some(ui::Info::Edge { length: side }));
-        assert_eq!(edge_info(None, &circle, &[[0, 99]], units, 0), None, "an edge the import does not have shows nothing");
-    }
-
-    /// DAE-103: Entity Info on a group or component shows its paint: none, a colour (named by its hex code) or a texture
-    /// (named by the texture's name), as it changes.
-    #[test]
-    fn entity_info_on_a_group_shows_its_paint() {
-        let mut m = Model::new();
-        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        let g = m.make_group(&[f], &[], true).unwrap();
-        let units = daedalus_core::units::Units::Metres;
-        let paint = |m: &Model| match group_info(m, g, units) {
-            Some(ui::Info::Group { paint, component: true, .. }) => paint,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(paint(&m), None);
-        m.set_instance_paint(g, Some(daedalus_core::Paint::from([255, 128, 0]))).unwrap();
-        assert_eq!(paint(&m), Some(ui::PaintInfo { rgb: [255, 128, 0], texture: None, name: "#ff8000".into() }));
-        let brick = daedalus_core::scene::Texture { name: "Brick".into(), path: "brick.png".into(), size: [1.0, 1.0] };
-        let t = m.add_texture(brick);
-        m.set_instance_paint(g, Some(daedalus_core::Paint { rgb: [150, 60, 40], texture: Some(t as u16) })).unwrap();
-        assert_eq!(paint(&m), Some(ui::PaintInfo { rgb: [150, 60, 40], texture: Some(t), name: "Brick".into() }));
-        m.set_instance_paint(g, None).unwrap();
-        assert_eq!(paint(&m), None, "taken off");
-        assert_eq!(group_info(&m, 9, units), None, "a group that is not there shows nothing");
-    }
-}
-
 /// The faces of `mesh` with identities `ids` (the ones the last inspection flagged), wherever their numbers went; sorted, for
 /// drawing. A face that is gone is no longer flagged.
 fn flagged_faces(mesh: &HalfEdgeMesh, ids: &[daedalus_core::FaceId]) -> Vec<usize> {
@@ -4643,4 +4419,228 @@ fn step_text(p: &daedalus_sheet::part::SheetPart, f: &daedalus_sheet::part::Flan
 
 fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_click_away_from_words_being_typed_only_finishes_them() {
+        use TextRef::{Model, Screen};
+        let press = LeftPress::new;
+        assert_eq!(press(true, true, None), LeftPress::FinishTyping, "the Text tool on bare ground makes no more text");
+        assert_eq!(press(true, true, Some(Screen(1))), LeftPress::FinishTyping, "nor does Select or Move take hold of text");
+        assert_eq!(press(false, true, None), LeftPress::Tool(None));
+        assert_eq!(press(false, true, Some(Screen(1))), LeftPress::Tool(Some(Screen(1))), "screen text is offered to the tool");
+        assert_eq!(press(false, true, Some(Model(0))), LeftPress::Tool(Some(Model(0))), "and so is text with a leader");
+        assert_eq!(press(false, false, Some(Model(0))), LeftPress::Tool(None), "but not a read-only model's");
+    }
+
+    #[test]
+    fn every_unit_letter_can_be_typed_after_a_number() {
+        let typed = |text: &str| text.chars().all(|ch| ch.is_ascii_digit() || continues_a_value(&ch.to_string()));
+        for t in ["6in", "6IN", "2ft", "300mm", "30cm", "1km", "4'", "6\"", "1/2", "24s"] {
+            assert!(typed(t), "{t}");
+        }
+        assert!(!continues_a_value("r"), "a tool's letter is not part of a value");
+        assert!(!continues_a_value(""));
+    }
+
+    use super::*;
+
+    #[test]
+    fn what_is_hidden_inside_a_group_is_drawn_as_that_group_s_and_moves_with_it() {
+        // a square hidden inside group 3, and a hidden group (a triangle), drawn after one face already there
+        let square = |x: f64| {
+            let mut m = Mesh::new();
+            for p in [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x + 1.0, 1.0, 0.0], [x, 1.0, 0.0]] {
+                m.add_vertex(p);
+            }
+            m.add_face(vec![0, 1, 2, 3]);
+            m
+        };
+        let mut rest = square(5.0);
+        rest.faces[0].pop();
+        let hidden: HiddenParts = (vec![(3, square(0.0))], rest);
+        let draw = |moving: Option<&(Vec<usize>, daedalus_core::scene::Xform, bool)>| {
+            let (mut display, mut tris, mut edges) = (square(-5.0), vec![vec![[0, 1, 2], [0, 2, 3]]], Vec::new());
+            let owners = append_hidden(&mut display, &mut tris, &mut edges, &hidden, moving);
+            assert_eq!(tris.len(), display.faces.len(), "every face drawn");
+            (display, owners, edges.len())
+        };
+        let (display, owners, edges) = draw(None);
+        assert_eq!((display.faces.len(), edges), (3, 7), "the square and the triangle, with their outlines");
+        assert_eq!(owners, vec![3], "the square is group 3's; the hidden group's triangle after it is nobody's");
+        // moved with its group, and with a copy both
+        let shift = daedalus_core::scene::Xform::translation([0.0, 0.0, 2.0]);
+        let (display, owners, _) = draw(Some(&(vec![3], shift, false)));
+        assert_eq!(owners, vec![3]);
+        assert!(display.faces[1].iter().all(|&v| display.positions[v as usize][2] == 2.0));
+        let (display, owners, _) = draw(Some(&(vec![3], shift, true)));
+        assert_eq!((display.faces.len(), owners), (4, vec![3, 3]));
+        let (display, _, _) = draw(Some(&(vec![4], shift, false)));
+        assert!(display.faces[1].iter().all(|&v| display.positions[v as usize][2] == 0.0), "another group moving leaves it");
+    }
+
+    #[test]
+    fn shift_h_hides_and_the_arrow_keys_mirror_with_the_mirror_tool() {
+        let char_key = |c: &str| Key::Character(c.into());
+        assert_eq!(ui::HIDE_SHORTCUT, "Shift+H", "the key the menus and the toolbar name");
+        assert_eq!(key_command(&char_key("H"), Tool::Select, true, false), Some(KeyCommand::Hide));
+        assert_eq!(key_command(&char_key("h"), Tool::Line, true, false), Some(KeyCommand::Hide), "with any tool");
+        assert_eq!(key_command(&char_key("h"), Tool::Select, false, false), None, "H alone is Pan");
+        assert_eq!(Tool::from_key("h"), Some(Tool::Pan));
+        assert_eq!(key_command(&char_key("H"), Tool::Select, true, true), None);
+        // the Mirror tool's arrow keys: Right red, Left green, Up blue, Ctrl copies
+        let arrow = |k: NamedKey, ctrl: bool| key_command(&Key::Named(k), Tool::Mirror, false, ctrl);
+        assert_eq!(arrow(NamedKey::ArrowRight, false), Some(KeyCommand::Mirror { axis: 0, copy: false }));
+        assert_eq!(arrow(NamedKey::ArrowLeft, false), Some(KeyCommand::Mirror { axis: 1, copy: false }));
+        assert_eq!(arrow(NamedKey::ArrowUp, true), Some(KeyCommand::Mirror { axis: 2, copy: true }));
+        assert_eq!(arrow(NamedKey::ArrowDown, false), None);
+        assert_eq!(key_command(&Key::Named(NamedKey::ArrowRight), Tool::Walk, false, false), None, "Walk's own arrows");
+    }
+
+    #[test]
+    fn the_mirror_tool_s_first_click_selects_and_the_next_flips() {
+        assert_eq!(mirror_click(None, Tool::Mirror, false, false), Some(MirrorClick::Select));
+        assert_eq!(mirror_click(None, Tool::Mirror, true, false), Some(MirrorClick::Flip { copy: false }));
+        assert_eq!(mirror_click(None, Tool::Mirror, true, true), Some(MirrorClick::Flip { copy: true }));
+        // Edit > Mirror > across a face (its copy choice, or Ctrl) with whatever tool in hand
+        assert_eq!(mirror_click(Some(true), Tool::Select, true, false), Some(MirrorClick::Flip { copy: true }));
+        assert_eq!(mirror_click(Some(false), Tool::Move, true, true), Some(MirrorClick::Flip { copy: true }));
+        assert_eq!(mirror_click(None, Tool::Select, true, true), None, "an ordinary click");
+    }
+
+    #[test]
+    fn a_save_that_left_something_out_says_what_and_offers_a_full_copy() {
+        assert!(saved_notice(Path::new("/m/house.step"), &[]).is_none(), "nothing left out: no notice");
+        let n = saved_notice(Path::new("/m/house.step"), &["1 guide".to_string(), "2 textures".to_string()]).unwrap();
+        assert_eq!(n.title, "Saved house.step");
+        assert_eq!(n.lines[1..], ["•  1 guide".to_string(), "•  2 textures".to_string()]);
+        assert_eq!(n.copy, Some(PathBuf::from("/m/house.ddls")), "the copy goes beside the file, as .ddls");
+    }
+
+    #[test]
+    fn an_open_or_import_answered_after_the_model_changed_while_choosing_is_refused() {
+        let mut m = Model::new();
+        let saved = document_key(1, &m, None);
+        // a line not saved, asked about when Open was chosen
+        m.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        let asked = document_key(1, &m, None);
+        // another line drawn while the file chooser was open (the window still takes clicks)
+        m.add_line([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+        let now = document_key(1, &m, None);
+        assert!(stale_choice(Purpose::Open, saved, asked, now), "the second line is not thrown away unasked");
+        assert!(stale_choice(Purpose::Import, saved, asked, now));
+        let save = Purpose::SaveAs(daedalus_io::formats::Format::Native);
+        assert!(!stale_choice(save, saved, asked, now), "a save keeps the lines: it goes ahead");
+        assert!(!stale_choice(Purpose::Open, now, asked, now), "saved meanwhile: nothing is lost");
+        assert!(!stale_choice(Purpose::Open, saved, now, now), "changes made before the chooser opened were asked about then");
+        assert!(m.undo());
+        assert!(!stale_choice(Purpose::Open, saved, asked, document_key(1, &m, None)), "undone: the model is as it was when asked");
+        // File > New meanwhile: nothing to lose until the new model is changed too
+        let mut new = Model::new();
+        let renewed = document_key(2, &new, None);
+        assert!(!stale_choice(Purpose::Open, renewed, asked, renewed));
+        new.add_line([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        assert!(stale_choice(Purpose::Open, renewed, asked, document_key(2, &new, None)), "a new document meanwhile, changed since");
+    }
+
+    #[test]
+    fn an_open_or_import_answered_after_the_stress_test_study_changed_while_choosing_is_refused() {
+        // a bar as a group, and its Stress Test study as saved with it
+        let mut m = Model::new();
+        m.add_rectangle([0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.01, 0.0]).unwrap();
+        m.push_pull(0, 0.01).unwrap();
+        let all: Vec<usize> = (0..m.mesh().face_count()).collect();
+        let g = m.make_group(&all, &[], false).unwrap();
+        let mut study = stressui::Stress::new(&m, g).unwrap();
+        let saved = document_key(1, &m, Some(&study));
+        // the force changed in the Stress Test panel while the file chooser was open; the model itself is as it was
+        study.set_settings(stressui::Settings { force: 300.0, ..study.settings() });
+        let now = document_key(1, &m, Some(&study));
+        assert!(stale_choice(Purpose::Open, saved, saved, now), "the new force is not thrown away unasked");
+        assert!(stale_choice(Purpose::Import, saved, saved, now));
+    }
+
+    /// DAE-50: the faces the Solid Inspector flagged stay flagged through an edit that renumbers them, while they are there.
+    #[test]
+    fn flagged_faces_are_found_again_by_their_identities_after_an_edit() {
+        // a square on its own, then a box with its top erased: the inspector flags the square and the walls round the gap
+        let mut m = Model::new();
+        let lone = m.add_rectangle([5.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let lone = m.mesh().face_id(lone);
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let top = m.push_pull(f, 1.0).unwrap();
+        m.erase_face(top).unwrap();
+        let active = m.mesh().to_mesh();
+        let flagged = inspect::inspect(&active, active.tolerance() * 10.0).flagged_faces();
+        assert_eq!(flagged.len(), 5, "the square and the walls round the gap");
+        let ids: Vec<daedalus_core::FaceId> = flagged.iter().map(|&f| active.face_id(f)).collect();
+        // the square, the first face, erased: it is flagged no longer, and the walls, numbered anew, still are
+        m.erase_face(m.mesh().face_index(lone).unwrap()).unwrap();
+        let now = flagged_faces(m.mesh(), &ids);
+        let walls: Vec<usize> = flagged.iter().copied().filter(|&f| active.face_id(f) != lone).collect();
+        assert_ne!(now, walls, "numbered anew");
+        let mut found: Vec<daedalus_core::FaceId> = now.iter().map(|&f| m.mesh().face_id(f)).collect();
+        found.sort_unstable();
+        let mut want: Vec<daedalus_core::FaceId> = ids.iter().copied().filter(|&id| id != lone).collect();
+        want.sort_unstable();
+        assert_eq!(found, want, "the same four walls");
+        // a wall erased is flagged no longer
+        m.erase_face(now[0]).unwrap();
+        assert_eq!(flagged_faces(m.mesh(), &ids).len(), 3);
+    }
+
+    #[test]
+    fn entity_info_on_a_read_only_import_s_edges_reads_the_import_and_offers_nothing_to_type_into() {
+        // a circle of 24 segments, radius 1 m, as one face
+        let mut circle = Mesh::new();
+        let ring = (0..24)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 24.0;
+                circle.add_vertex([a.cos(), a.sin(), 0.0])
+            })
+            .collect();
+        circle.add_face(ring);
+        let whole = |mesh: &Mesh| {
+            let mut e = daedalus_core::curve::curve_through(mesh, 0, 1).unwrap().edges();
+            e.sort_unstable();
+            e
+        };
+        let units = daedalus_core::units::Units::Metres;
+        // in the model, the whole circle selected: its radius and segments can be typed
+        let model = Model::from_scene(Scene::from_mesh(circle.clone())).unwrap();
+        let shown = model.mesh().to_mesh();
+        let info = edge_info(Some(&model), &shown, &whole(&shown), units, 0);
+        assert!(matches!(info, Some(ui::Info::Curve { editable: true, segments: 24, .. })), "{info:?}");
+        // a read-only import (the model is empty then): its own edges are read, and only shown
+        assert_eq!(edge_info(None, &circle, &whole(&circle), units, 0), Some(ui::Info::Many(24)));
+        let side = daedalus_core::units::format(2.0 * (std::f64::consts::PI / 24.0).sin(), units);
+        assert_eq!(edge_info(None, &circle, &[[0, 1]], units, 0), Some(ui::Info::Edge { length: side }));
+        assert_eq!(edge_info(None, &circle, &[[0, 99]], units, 0), None, "an edge the import does not have shows nothing");
+    }
+
+    /// DAE-103: Entity Info on a group or component shows its paint: none, a colour (named by its hex code) or a texture
+    /// (named by the texture's name), as it changes.
+    #[test]
+    fn entity_info_on_a_group_shows_its_paint() {
+        let mut m = Model::new();
+        let f = m.add_rectangle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let g = m.make_group(&[f], &[], true).unwrap();
+        let units = daedalus_core::units::Units::Metres;
+        let paint = |m: &Model| match group_info(m, g, units) {
+            Some(ui::Info::Group { paint, component: true, .. }) => paint,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(paint(&m), None);
+        m.set_instance_paint(g, Some(daedalus_core::Paint::from([255, 128, 0]))).unwrap();
+        assert_eq!(paint(&m), Some(ui::PaintInfo { rgb: [255, 128, 0], texture: None, name: "#ff8000".into() }));
+        let brick = daedalus_core::scene::Texture { name: "Brick".into(), path: "brick.png".into(), size: [1.0, 1.0] };
+        let t = m.add_texture(brick);
+        m.set_instance_paint(g, Some(daedalus_core::Paint { rgb: [150, 60, 40], texture: Some(t as u16) })).unwrap();
+        assert_eq!(paint(&m), Some(ui::PaintInfo { rgb: [150, 60, 40], texture: Some(t), name: "Brick".into() }));
+        m.set_instance_paint(g, None).unwrap();
+        assert_eq!(paint(&m), None, "taken off");
+        assert_eq!(group_info(&m, 9, units), None, "a group that is not there shows nothing");
+    }
 }
