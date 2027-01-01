@@ -27,9 +27,9 @@ pub enum FitError {
 impl fmt::Display for FitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FitError::TooFewPoints { needed, got } => write!(f, "{needed} points are needed, {got} were chosen"),
-            FitError::Collinear => write!(f, "the points chosen lie on one line"),
-            FitError::Flat => write!(f, "the points chosen lie in one plane, which fixes no sphere"),
+            FitError::TooFewPoints { needed, got } => write!(f, "choose at least {needed} points. You chose {got}"),
+            FitError::Collinear => write!(f, "the chosen points are all on one line"),
+            FitError::Flat => write!(f, "the chosen points are all on one plane, so they don't make a sphere"),
         }
     }
 }

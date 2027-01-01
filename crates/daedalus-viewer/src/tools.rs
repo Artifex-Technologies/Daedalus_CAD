@@ -200,7 +200,7 @@ impl Tool {
             Tool::Flange => "Flange",
             Tool::SheetConvert => "Convert to Sheet Metal",
             Tool::Fold => "Fold or Jog",
-            Tool::Hole => "Hole or Cut-out",
+            Tool::Hole => "Hole or Cutout",
             Tool::Stress => "Stress Test",
             Tool::Chamfer => "Chamfer",
             Tool::Fillet => "Fillet",
@@ -823,16 +823,16 @@ impl Tools {
                 Ok(made) => {
                     self.show_made(vec![made]);
                     match kind {
-                        SolidTool::OuterShell => format!("Outer Shell: the {n} solids' outer shell is one group."),
-                        SolidTool::Intersect => format!("Intersect: what all {n} solids share is one group."),
-                        _ => format!("{label}: the {n} solids are joined into one group."),
+                        SolidTool::OuterShell => format!("Made one group from the outer shell of {n} solids."),
+                        SolidTool::Intersect => format!("Made one group from what all {n} solids share."),
+                        _ => format!("Joined {n} solids into one group."),
                     }
                 }
-                Err(e) => format!("{label}: {e}."),
+                Err(e) => format!("Couldn't use {label}: {e}."),
             });
         }
         if self.too_many_for_two() {
-            return Some(format!("{label}: pick two solids: it works on two at a time, and {selected} are selected (Esc lets them go)."));
+            return Some(format!("{label} works on two solids at a time, and {selected} are selected. Press Esc, then click two solids."));
         }
         match self.solid_first.take() {
             None => {
@@ -845,15 +845,15 @@ impl Tools {
             Some(first) => Some(match model.solid_tool(first, clicked, kind) {
                 Ok(made) => {
                     let msg = match made.len() {
-                        1 => format!("{label}: one solid group."),
-                        n => format!("{label}: {n} solid groups."),
+                        1 => "Made 1 solid group.".into(),
+                        n => format!("Made {n} solid groups."),
                     };
                     self.show_made(made);
                     msg
                 }
                 Err(e) => {
                     self.instances.clear();
-                    format!("{label}: {e}.")
+                    format!("Couldn't use {label}: {e}.")
                 }
             }),
         }
@@ -907,8 +907,9 @@ impl Tools {
     /// the same faces, lines and groups, and they stay selected; a copy lets the selection go.
     pub fn mirror_selection(&mut self, model: &mut Model, point: [f64; 3], normal: [f64; 3], copy: bool) -> Result<usize, String> {
         let keep = self.selected_ids(model);
-        let n =
-            model.mirror(&self.selected, &self.edges, &self.instances, point, normal, copy).map_err(|e| format!("Not mirrored: {e}."))?;
+        let n = model
+            .mirror(&self.selected, &self.edges, &self.instances, point, normal, copy)
+            .map_err(|e| format!("Couldn't mirror the selection: {e}."))?;
         self.model_changed();
         if !copy {
             self.reselect(model, &keep);
@@ -1057,10 +1058,10 @@ impl Tools {
     /// Returns the number of things flipped, or why nothing was.
     pub fn mirror_across(&mut self, model: &mut Model, hit: Option<&Hit>, copy: bool) -> Result<usize, String> {
         if !self.has_selection() {
-            return Err("Mirror: select what to flip first.".into());
+            return Err("Select what to mirror first.".into());
         }
         let Some(h) = hit.filter(|h| h.face.is_some() || h.instance.is_some() || h.snap == Snap::OnFace) else {
-            return Err("Mirror: click a face to flip across; nothing was changed.".into());
+            return Err("Nothing was mirrored. Click a face to mirror across.".into());
         };
         self.mirror_selection(model, h.point, h.plane.normal, copy)
     }
@@ -1104,11 +1105,11 @@ impl Tools {
     /// 3D Text: the words chosen in its window; the mouse now places them.
     pub fn begin_text3d(&mut self, text: &str, height: f64, depth: Option<f64>, font: Option<&std::path::Path>) -> Result<(), String> {
         if height.is_nan() || height <= 0.0 {
-            return Err("the letters need a height".into());
+            return Err("the text needs a height".into());
         }
-        let letters = crate::text3d::outlines(text, height, font).ok_or("that font could not be read")?;
+        let letters = crate::text3d::outlines(text, height, font).ok_or("the font can't be read")?;
         if letters.is_empty() {
-            return Err("there are no letters to make".into());
+            return Err("there's no text to draw".into());
         }
         self.set_tool(Tool::Text3D);
         self.op = Op::Place3D { text: text.to_string(), height, depth, font: font.map(|f| f.to_path_buf()), letters, at: None };
@@ -1137,11 +1138,11 @@ impl Tools {
             (n.parse::<u32>().ok()?, false)
         };
         if !(2..=1000).contains(&n) {
-            return Some(Err("an array needs 2 to 1000 copies".into()));
+            return Some(Err("an array can have 2 to 1000 copies".into()));
         }
         if state != model.state() {
             self.last_copy = None;
-            return Some(Err("the model changed after the copy: copy again to make an array".into()));
+            return Some(Err("the model has changed since the copy. To make an array, copy again".into()));
         }
         let steps: Vec<Xform> = if divide {
             (1..n).map(|k| Xform::translation(scale(d, k as f64 / n as f64))).collect()
@@ -1604,13 +1605,13 @@ impl Tools {
                 (b, _) => self.op = Op::RotRect { plane, a, b, cursor: None },
             },
             (Tool::FollowMe, Op::Idle) => {
-                let face = c.hit.and_then(|h| h.face).ok_or("click the face to sweep (the profile)")?;
+                let face = c.hit.and_then(|h| h.face).ok_or("click the face to sweep along the path")?;
                 self.op = Op::Follow { face };
             }
             (Tool::FollowMe, Op::Follow { face }) => {
                 let Some(line) = c.hit.and_then(|h| h.line) else {
                     self.op = Op::Follow { face };
-                    return Err("now click a line of the path to follow".into());
+                    return Err("now click a line of the path".into());
                 };
                 let mesh = model.mesh();
                 let centre = {
@@ -1621,7 +1622,7 @@ impl Tools {
                     }
                     scale(c, 1.0 / vs.len().max(1) as f64)
                 };
-                let (path, closed) = path_through(&mesh.lines, &mesh.positions, line, centre).ok_or("that line is not part of a path")?;
+                let (path, closed) = path_through(&mesh.lines, &mesh.positions, line, centre).ok_or("that line isn't part of a path")?;
                 model.follow_me(face, &path, closed).map_err(|e| e.to_string())?;
                 self.model_changed();
             }
@@ -1641,7 +1642,7 @@ impl Tools {
             (Tool::SectionPlane, _) => {
                 // on the face clicked, cutting away what is in front of it, in the open context: inside a group it cuts only
                 // that group
-                let face = c.hit.and_then(|h| h.face).ok_or("click a face to place the section plane on it")?;
+                let face = c.hit.and_then(|h| h.face).ok_or("click a face to put the section plane on it")?;
                 let n = model.mesh().face_normal(face);
                 if let (Some(h), true) = (c.hit, n != [0.0; 3]) {
                     model.edit_sections(|s| scene::add_section(s, h.point, n));
@@ -1676,7 +1677,7 @@ impl Tools {
                 self.instances = vec![i];
             }
             (Tool::Smoove, Op::Idle) => {
-                let h = c.hit.filter(|h| h.face.is_some()).ok_or("double-click the ground to edit it, then click on it")?;
+                let h = c.hit.filter(|h| h.face.is_some()).ok_or("double-click the ground first, then click on it")?;
                 self.op = Op::Smoove { center: h.point, height: 0.0 };
             }
             (Tool::Smoove, Op::Smoove { center, height }) => {
@@ -1784,7 +1785,7 @@ impl Tools {
                     // the grip moved only along the ways it scales
                     let start = std::array::from_fn(|i| if axes[i] { h.point[i] } else { anchor[i] });
                     if !axes.contains(&true) || dist(anchor, start) < 1e-9 {
-                        return Err("pick a point away from the middle of what is scaled".into());
+                        return Err("click a point farther from the middle of what you're scaling".into());
                     }
                     self.op = Op::Scale { t, anchor, start, factor: 1.0, axes };
                 }
@@ -1852,7 +1853,7 @@ impl Tools {
                     }
                     None => {
                         self.op = Op::Axes { origin, red: Some(red), cursor };
-                        return Err("pick the green direction away from the red axis".into());
+                        return Err("click a green direction that isn't along the red axis".into());
                     }
                 }
             }
@@ -1916,7 +1917,7 @@ impl Tools {
         if let Some(r) = self.array(model, text) {
             return r;
         }
-        let entry = parse_entry(text, self.units).ok_or_else(|| format!("cannot read \"{text}\""))?;
+        let entry = parse_entry(text, self.units).ok_or_else(|| format!("\"{text}\" isn't a size you can use here"))?;
         match (entry, std::mem::replace(&mut self.op, Op::Idle)) {
             (Entry::Sides(n), op) if matches!(self.tool, Tool::Circle | Tool::Polygon) => {
                 match self.tool {
@@ -1929,7 +1930,7 @@ impl Tools {
                 let dir = cursor.and_then(|c| normalize(sub(c, last)));
                 let Some(dir) = dir else {
                     self.op = Op::Line { plane, last, cursor, axis };
-                    return Err("move the mouse to show the direction first".into());
+                    return Err("move the mouse in the direction you want first".into());
                 };
                 self.add_line_point(model, plane, last, add(last, scale(dir, len)))?;
             }
@@ -1970,14 +1971,14 @@ impl Tools {
             // Fillet: a number followed by s sets the arc's segments
             (Entry::Sides(n), Op::Idle) if self.tool == Tool::Fillet => {
                 if n as usize > daedalus_core::fillet::MAX_SEGMENTS {
-                    return Err(format!("a fillet takes at most {} segments", daedalus_core::fillet::MAX_SEGMENTS));
+                    return Err(format!("a fillet can have up to {} segments", daedalus_core::fillet::MAX_SEGMENTS));
                 }
                 self.fillet_segments = n as usize;
             }
             // Chamfer and Fillet: the distance or radius, applied to the selected edges
             (Entry::Value(d), Op::Idle) if matches!(self.tool, Tool::Chamfer | Tool::Fillet) => {
                 if self.edges.is_empty() {
-                    return Err("click the edges to round first".into());
+                    return Err("click the edges first".into());
                 }
                 let edges = self.edges.clone();
                 match self.tool {
@@ -1989,13 +1990,13 @@ impl Tools {
             // Sandbox: typed before the first click, From Scratch's grid spacing and Smoove's radius; during Smoove, its height
             (Entry::Value(d), Op::Idle) if self.tool == Tool::SandboxScratch => {
                 if d <= 0.0 {
-                    return Err("the grid spacing must be more than zero".into());
+                    return Err("the grid spacing has to be more than 0".into());
                 }
                 self.grid_spacing = d;
             }
             (Entry::Value(d), Op::Idle) if self.tool == Tool::Smoove => {
                 if d <= 0.0 {
-                    return Err("the radius must be more than zero".into());
+                    return Err("the radius has to be more than 0".into());
                 }
                 self.smoove_radius = d;
             }
@@ -2041,12 +2042,12 @@ impl Tools {
                 self.commit(model, sketch::rotated_rectangle(&plane, a, b, add(a, scale(side, h.abs()))))?;
             }
             (Entry::Value(d), Op::Move { t, base, cursor, .. }) => {
-                let dir = cursor.and_then(|c| normalize(sub(c, base))).ok_or("move the mouse to show the direction first")?;
+                let dir = cursor.and_then(|c| normalize(sub(c, base))).ok_or("move the mouse in the direction you want first")?;
                 let v = scale(dir, d);
                 self.transform(model, &t, |q| add(q, v))?;
             }
             (Entry::Value(d), Op::Tape { start, cursor }) => {
-                let dir = cursor.and_then(|c| normalize(sub(c, start))).ok_or("move the mouse to show the direction first")?;
+                let dir = cursor.and_then(|c| normalize(sub(c, start))).ok_or("move the mouse in the direction you want first")?;
                 self.add_tape_guides(model, start, add(start, scale(dir, d)));
             }
             (Entry::Value(d), Op::Idle) if self.tool == Tool::PushPull && self.last_push.is_some() => {
@@ -2054,10 +2055,10 @@ impl Tools {
                 if state != model.state() {
                     // something else was done (or undone) since: taking back the last step would take back that
                     self.last_push = None;
-                    return Err("the model changed after the push: push a face to give its distance".into());
+                    return Err("the model has changed since the last Push/Pull. Push or pull a face first".into());
                 }
                 if d == 0.0 {
-                    return Err("a push of 0 changes nothing; type another distance".into());
+                    return Err("type a distance other than 0".into());
                 }
                 // the selection as it is now, found again once the push is taken back and made again: its edges as the
                 // undo leaves them known, which the new push then follows
@@ -2072,7 +2073,7 @@ impl Tools {
             }
             (_, op) => {
                 self.op = op;
-                return Err(format!("\"{text}\" does not apply here"));
+                return Err(format!("\"{text}\" doesn't work here"));
             }
         }
         Ok(())
@@ -2097,7 +2098,7 @@ impl Tools {
             }
             Op::Pie { plane, center, start: Some(st), .. } => self.commit(model, sketch::pie(&plane, center, st, rad, self.arc_segments)),
             Op::Scale { t, anchor, axes, .. } if n != 0.0 => self.transform(model, &t, |q| scale_axes(q, anchor, n, axes)),
-            Op::Scale { .. } => Err("a scale of 0 would flatten it to a point".into()),
+            Op::Scale { .. } => Err("the scale can't be 0".into()),
             op => {
                 self.op = op;
                 return None;
@@ -2110,10 +2111,10 @@ impl Tools {
         self.op = Op::Idle;
         if d < 0.0 {
             // outward: a ring face round the face, its hole the face's outline
-            let r = sketch::offset_ring(ring, normal, d).ok_or("that offset does not fit round this face")?;
+            let r = sketch::offset_ring(ring, normal, d).ok_or("that offset doesn't fit around this face")?;
             return model.offset_outward(face, &r).map(|_| ()).map_err(|e| e.to_string());
         }
-        let r = sketch::offset_ring(ring, normal, d).ok_or("that is too far in for this face")?;
+        let r = sketch::offset_ring(ring, normal, d).ok_or("that's too far in for this face")?;
         self.commit(model, Some(r))
     }
 
@@ -2180,7 +2181,7 @@ impl Tools {
                         Some(m)
                     }
                     Err(e) => {
-                        *refused = Some(format!("Cannot push or pull this far: {e}."));
+                        *refused = Some(format!("Can't push or pull this far: {e}."));
                         None
                     }
                 }
@@ -2381,122 +2382,122 @@ impl Tools {
     /// SketchUp-style hint for the status bar.
     pub fn status(&self) -> &'static str {
         match self.held_text {
-            Some(HeldText { carried: true, .. }) => return "Click where the text goes. Esc puts it back.",
-            Some(_) => return "Let go where the text goes. Esc puts it back.",
+            Some(HeldText { carried: true, .. }) => return "Click where the text should go. Press Esc to put it back.",
+            Some(_) => return "Let go where the text should go. Press Esc to put it back.",
             None => {}
         }
         match (self.tool, &self.op) {
-            (Tool::Select, _) => "Click or drag to select (left to right: wholly inside; right to left: touching). Ctrl adds, Shift toggles, a triple-click takes everything joined. Double-click a group to edit it.",
-            (Tool::RotatedRectangle, Op::Idle) => "Select first corner.",
-            (Tool::RotatedRectangle, Op::RotRect { b: None, .. }) => "Select second corner, or type a length. The first side may point any way.",
-            (Tool::RotatedRectangle, _) => "Select the height, or type it.",
-            (Tool::Pie | Tool::Arc, Op::Idle) => "Select center point. Type a number followed by s to set segments.",
-            (Tool::Arc, Op::Pie { start: None, .. }) => "Select start of the arc, or type a radius.",
-            (Tool::Arc, _) => "Select end of the arc, or type an angle in degrees.",
-            (Tool::TwoPointArc, Op::Idle) => "Select start point. Type a number followed by s to set segments.",
-            (Tool::TwoPointArc, Op::Arc2 { b: None, .. }) => "Select end point, or type the length.",
-            (Tool::TwoPointArc, _) => "Move to bow the arc and click, or type the bulge.",
-            (Tool::ThreePointArc, Op::Idle) => "Select start point.",
-            (Tool::ThreePointArc, Op::Arc3 { m: None, .. }) => "Select a point the arc passes through.",
-            (Tool::ThreePointArc, _) => "Select end point.",
-            (Tool::Freehand, _) => "Hold the button and draw.",
+            (Tool::Select, _) => "Click or drag to select (right to left also takes what the box touches). Ctrl adds, Shift toggles, and a triple-click takes everything connected. Double-click a group to edit it.",
+            (Tool::RotatedRectangle, Op::Idle) => "Click the first corner.",
+            (Tool::RotatedRectangle, Op::RotRect { b: None, .. }) => "Click the second corner, or type a length. This side can point in any direction.",
+            (Tool::RotatedRectangle, _) => "Click to set the height, or type it.",
+            (Tool::Pie | Tool::Arc, Op::Idle) => "Click the center. To set the segments, type a number followed by s.",
+            (Tool::Arc, Op::Pie { start: None, .. }) => "Click where the arc starts, or type a radius.",
+            (Tool::Arc, _) => "Click where the arc ends, or type an angle in degrees.",
+            (Tool::TwoPointArc, Op::Idle) => "Click the start point. To set the segments, type a number followed by s.",
+            (Tool::TwoPointArc, Op::Arc2 { b: None, .. }) => "Click the end point, or type the length.",
+            (Tool::TwoPointArc, _) => "Move to bend the arc and click, or type the bulge.",
+            (Tool::ThreePointArc, Op::Idle) => "Click the start point.",
+            (Tool::ThreePointArc, Op::Arc3 { m: None, .. }) => "Click a point on the arc.",
+            (Tool::ThreePointArc, _) => "Click the end point.",
+            (Tool::Freehand, _) => "Hold the mouse button and draw.",
             (Tool::Offset, Op::Idle) => "Click a face to offset its edges.",
-            (Tool::FollowMe, Op::Idle) => "Click the face to sweep (the profile). Draw the path as lines first.",
-            (Tool::FollowMe, _) => "Click a line of the path. The profile follows the whole chain of lines.",
-            (Tool::Dimensions, Op::Idle) => "Click the first point to measure (an endpoint snaps).",
+            (Tool::FollowMe, Op::Idle) => "Click the face to sweep along the path. Draw the path with lines first.",
+            (Tool::FollowMe, _) => "Click a line of the path. The face follows all the lines connected to it.",
+            (Tool::Dimensions, Op::Idle) => "Click the first point to measure. It snaps to endpoints.",
             (Tool::Dimensions, Op::Dim { b: None, .. }) => "Click the second point.",
-            (Tool::Dimensions, _) => "Move out to place the dimension line and click.",
-            (Tool::SectionPlane, _) => "Click a face: what is in front of it is cut away. Type a distance to move the plane in.",
+            (Tool::Dimensions, _) => "Click where the dimension line should go.",
+            (Tool::SectionPlane, _) => "Click a face to cut away everything in front of it. To move the plane in, type a distance.",
             (Tool::PaintBucket, _) => {
-                "Click a face, group or component to paint it (a click on the selection paints all of it; a group shows its paint \
-                 on faces of no colour). Alt+click picks up the colour that shows under the mouse."
+                "Click a face, group, or component to paint it, or click the selection to paint all of it. A group's paint shows on \
+                 its unpainted faces. Alt+click copies the color under the mouse."
             }
-            (Tool::Offset, _) => "Move in to set the distance and click, or type it.",
-            (Tool::Pie, Op::Pie { start: None, .. }) => "Select start of the arc, or type a radius.",
-            (Tool::Pie, _) => "Select end of the arc, or type an angle in degrees.",
-            (Tool::Move, Op::Idle) => "Pick a point to move from. Moves the selection, or the face under the mouse. Screen text: drag it, or click it.",
-            (Tool::Move, _) if self.copy => "Copy: pick where the copy goes, or type a distance. Then type x5 for an array, /5 to divide.",
-            (Tool::Move, _) => "Pick the point to move to, or type a distance. Close to an axis it locks onto it. Ctrl copies.",
-            (Tool::Rotate, Op::Idle) => "Pick the center of rotation. Turns the selection, or the face under the mouse.",
-            (Tool::Rotate, Op::Rotate { start: None, .. }) => "Pick a point to turn from.",
-            (Tool::Rotate, _) => "Turn to the angle and click, or type degrees. It snaps every 15 degrees.",
-            (Tool::Scale, Op::Idle) => "Pick a grip: a corner or edge point. It scales from the opposite corner.",
-            (Tool::Scale, _) => "Move to scale and click, or type a factor (2 doubles it) or a length.",
-            (Tool::Mirror, _) if !self.has_selection() => "Click what to mirror (or select it first).",
+            (Tool::Offset, _) => "Move to set the distance and click, or type it.",
+            (Tool::Pie, Op::Pie { start: None, .. }) => "Click where the arc starts, or type a radius.",
+            (Tool::Pie, _) => "Click where the arc ends, or type an angle in degrees.",
+            (Tool::Move, Op::Idle) => "Click a point to move the selection, or the face under the mouse, from there. You can also drag or click text.",
+            (Tool::Move, _) if self.copy => "Click where the copy should go, or type a distance. Then type x5 for five copies in a row, or /5 to divide the distance.",
+            (Tool::Move, _) => "Click the point to move to, or type a distance. It locks to an axis when you're close. Ctrl makes a copy.",
+            (Tool::Rotate, Op::Idle) => "Click the center of rotation. This turns the selection, or the face under the mouse.",
+            (Tool::Rotate, Op::Rotate { start: None, .. }) => "Click a point to turn from.",
+            (Tool::Rotate, _) => "Move to the angle and click, or type degrees. It snaps every 15 degrees.",
+            (Tool::Scale, Op::Idle) => "Click a corner, or the middle of an edge or face. It scales from the opposite side.",
+            (Tool::Scale, _) => "Move to scale and click, or type a factor (2 doubles the size) or a length.",
+            (Tool::Mirror, _) if !self.has_selection() => "Click what you want to mirror.",
             (Tool::Mirror, _) => {
-                "Click a face to flip the selection across its plane, or press the Right, Left or Up arrow key for the red, green or blue plane through its middle. Ctrl copies."
+                "Click a face to mirror across it, or press the Right, Left, or Up arrow key for the red, green, or blue plane through the middle of the selection. Ctrl makes a copy."
             }
-            (Tool::TapeMeasure, Op::Idle) => "Pick a point to measure from.",
-            (Tool::TapeMeasure, _) => "Pick the point to measure to, or type a length. Leaves a guide line and a guide point.",
-            (Tool::Protractor, Op::Idle) => "Pick the protractor's center.",
-            (Tool::Protractor, Op::Protract { start: None, .. }) => "Pick a point to measure the angle from.",
-            (Tool::Protractor, _) => "Turn to the angle and click, or type degrees. Leaves a guide line.",
-            (Tool::ZoomWindow, _) => "Drag a rectangle around what to zoom in on.",
+            (Tool::TapeMeasure, Op::Idle) => "Click a point to measure from.",
+            (Tool::TapeMeasure, _) => "Click the point to measure to, or type a length. This adds a guide line and a guide point.",
+            (Tool::Protractor, Op::Idle) => "Click the center of the angle.",
+            (Tool::Protractor, Op::Protract { start: None, .. }) => "Click a point to measure the angle from.",
+            (Tool::Protractor, _) => "Move to the angle and click, or type degrees. This adds a guide line.",
+            (Tool::ZoomWindow, _) => "Drag a box around what you want to zoom in on.",
             (Tool::Text, Op::Idle) => {
-                "Click what the text points at (a face shows its area, a corner its position), or empty space for text fixed to the view."
+                "Click what the text should point at (a face shows its area, a corner its position), or click empty space for text that stays on the screen."
             }
-            (Tool::Text, _) => "Click where the text goes. Type the words (Enter starts a new line), then click away or press Ctrl+Enter.",
-            (Tool::Axes, Op::Idle) => "Pick the new origin of the drawing axes. Tools > Reset Axes puts them back.",
-            (Tool::Axes, Op::Axes { red: None, .. }) => "Pick the direction of the red axis.",
-            (Tool::Axes, _) => "Pick the direction of the green axis (blue follows).",
-            (Tool::Text3D, Op::Idle) => "Type the words in the 3D Text window, then Place.",
-            (Tool::SandboxScratch, Op::Idle) => "Click a corner of the ground to make. Type a number first to set the grid spacing.",
-            (Tool::SandboxScratch, _) => "Click the opposite corner: a flat grid of triangles, as a group (Smoove shapes it).",
-            (Tool::Smoove, Op::Idle) => "In the ground being edited, click where to raise or lower it. Type a number first to set the radius.",
+            (Tool::Text, _) => "Click where the text should go, then type it. Enter starts a new line. To finish, click somewhere else or press Ctrl+Enter.",
+            (Tool::Axes, Op::Idle) => "Click the new origin of the drawing axes. To put them back, use Tools > Reset Axes.",
+            (Tool::Axes, Op::Axes { red: None, .. }) => "Click the direction of the red axis.",
+            (Tool::Axes, _) => "Click the direction of the green axis. The blue axis follows.",
+            (Tool::Text3D, Op::Idle) => "Type the text in the 3D Text window, then click Place.",
+            (Tool::SandboxScratch, Op::Idle) => "Click the first corner of the ground. To set the grid spacing, type a number first.",
+            (Tool::SandboxScratch, _) => "Click the opposite corner. This makes a flat grid as a group, which you can shape with Smoove.",
+            (Tool::Smoove, Op::Idle) => "Click where to raise or lower the ground. To set the radius, type a number first.",
             (Tool::Smoove, _) => "Move up or down and click, or type the height.",
-            (Tool::Stamp, _) => "Click the object to stamp with (it stands above the ground), then the ground.",
-            (Tool::Drape, _) => "Click the object whose edges to lay down, then the ground.",
-            (Tool::FlipEdge, _) => "In the ground being edited, click an edge between two triangles to turn it the other way.",
-            (Tool::Interact, _) => "Click a dynamic component to run its onClick actions (Component Attributes sets them).",
-            (Tool::Flange, _) => "Click an edge of a sheet-metal part to add a flange (height, angle and position in the Sheet Metal panel).",
-            (Tool::SheetConvert, _) => "Click a face of a solid group (it stays put), then each edge that becomes a bend; then Convert in the Sheet Metal panel.",
-            (Tool::Hole, _) => "Click a flat face of a sheet-metal part, bent or not: a hole or cut-out centred there (shape and size: Sheet Metal panel, 3D tab).",
-            (Tool::Fold, _) => "Click two points on a face of a sheet-metal part: the line to fold along (the side away from the larger part moves). Fold or jog, angle and step: Sheet Metal panel, 3D tab.",
-            (Tool::Chamfer, _) => "Click the edges of a solid to cut (click one again to let it go; Select picks edges too), then type the distance across the faces and press Enter. Edges that meet at a corner: pick them together.",
-            (Tool::Fillet, _) => "Click the edges of a solid to round (click one again to let it go), then type the radius and press Enter. A number followed by s sets the arc's segments. Edges that meet at a corner: pick them together.",
-            (Tool::Trim, _) => "Click a line or an edge where it is to go: the stretch between the crossings either side of the click is taken away (to the end of the line where nothing crosses that side), with the faces an edge bounded, as the Eraser takes them.",
-            (Tool::Extend, _) => "Click a line or an edge near the end to lengthen: it runs to the first line or edge it would meet, splits a face it runs across, and closes the face that completes.",
-            (Tool::Stress, _) => "Click a solid group or component to test, then the faces that hold it (supports) and the faces that are pushed (loads); then Run in the Stress Test panel.",
+            (Tool::Stamp, _) => "Click the object to stamp with, then the ground below it.",
+            (Tool::Drape, _) => "Click the object whose edges you want on the ground, then the ground.",
+            (Tool::FlipEdge, _) => "Click an edge between two triangles of the ground to turn it the other way.",
+            (Tool::Interact, _) => "Click a dynamic component to run its onClick actions. You can set them in Component Attributes.",
+            (Tool::Flange, _) => "Click an edge of a sheet-metal part to add a flange. Set its height, angle, and position in the Sheet Metal panel.",
+            (Tool::SheetConvert, _) => "Click the face of a solid group that stays in place, then each edge that should bend. Then click Convert in the Sheet Metal panel.",
+            (Tool::Hole, _) => "Click a flat face of a sheet-metal part to center a hole or cutout there. Set its shape and size on the 3D tab of the Sheet Metal panel.",
+            (Tool::Fold, _) => "Click two points on a face of a sheet-metal part to fold along that line. The smaller side moves. Choose fold or jog, and its size, on the 3D tab of the Sheet Metal panel.",
+            (Tool::Chamfer, _) => "Click the edges of a solid to cut, then type the distance across the faces and press Enter. Click an edge again to deselect it. If edges meet at a corner, choose them together.",
+            (Tool::Fillet, _) => "Click the edges of a solid to round, then type the radius and press Enter. Click an edge again to deselect it. To set the segments, type a number followed by s. If edges meet at a corner, choose them together.",
+            (Tool::Trim, _) => "Click the part of a line or edge to remove. It's removed up to the nearest crossing on each side, or to the end of the line. Faces that need the edge are erased too.",
+            (Tool::Extend, _) => "Click a line or edge near the end you want to extend. It runs to the next line or edge, splits any face it crosses, and closes a face it completes.",
+            (Tool::Stress, _) => "Click a solid group or component to test, then the faces that hold it (supports) and the faces that get pushed (loads). Then click Run in the Stress Test panel.",
             // with several groups selected, a click takes them all, or is refused by the tools that take two
             (t, _) if t.solid().is_some_and(|k| k.takes_many()) && self.instances.len() >= 2 => match t {
-                Tool::OuterShell => "Click one of the selected solids: their outer shell becomes one group (a solid clicked outside the selection joins them).",
-                Tool::SolidIntersect => "Click one of the selected solids: what they all share becomes one group (a solid clicked outside the selection counts too).",
-                _ => "Click one of the selected solids: they all join into one group (a solid clicked outside the selection joins them).",
+                Tool::OuterShell => "Click one of the selected solids to make one group from their outer shell. Click another solid to include it too.",
+                Tool::SolidIntersect => "Click one of the selected solids to keep only what they all share. Click another solid to include it too.",
+                _ => "Click one of the selected solids to join them into one group. Click another solid to include it too.",
             },
             (t, _) if t.solid().is_some() && self.too_many_for_two() => {
-                "This tool works on two solids at a time: Esc lets the selection go, then click the two."
+                "This tool works on two solids at a time. Press Esc, then click the two solids."
             }
             (t, _) if t.solid().is_some() && self.solid_first.is_none() => match t {
-                Tool::SolidSubtract => "Click the solid to take away (it goes), then the solid to take it from.",
-                Tool::SolidTrim => "Click the solid to trim with (it stays), then the solid to trim.",
+                Tool::SolidSubtract => "Click the solid to subtract, then the solid to subtract it from. The first one is removed.",
+                Tool::SolidTrim => "Click the solid to trim with, then the solid to trim. The first one stays.",
                 Tool::OuterShell => {
-                    "Click a solid group or component, then another. Or select several first, then click one of them: their outer shell becomes one group."
+                    "Click two solid groups or components to make one group from their outer shell. For more than two, select several first, then click one."
                 }
                 Tool::SolidUnion => {
-                    "Click a solid group or component, then another. Or select several first, then click one of them: they all join into one group."
+                    "Click two solid groups or components to join them into one group. For more than two, select several first, then click one."
                 }
                 Tool::SolidIntersect => {
-                    "Click a solid group or component, then another: what they share is kept. Or select several first, then click one of them: what they all share is kept."
+                    "Click two solid groups or components to keep only what they share. For more than two, select several first, then click one."
                 }
                 _ => "Click a solid group or component, then another.",
             },
             (Tool::OuterShell | Tool::SolidIntersect | Tool::SolidUnion | Tool::SolidSubtract | Tool::SolidTrim | Tool::SolidSplit, _) => {
                 "Now click the second solid."
             }
-            (Tool::Text3D, _) => "Click a face or the ground to place the text. It lies on the face and becomes a group.",
-            (Tool::PositionCamera, _) => "Click where to stand. The eye goes 1.68 m above it.",
-            (Tool::LookAround, _) => "Drag to look around. The eye stays where it is.",
-            (Tool::Walk, _) => "Drag up or down to walk, left or right to turn. Arrow keys work too.",
-            (Tool::Line, Op::Idle) => "Select start point.",
-            (Tool::Line, _) => "Select end point, or type a length. Esc stops; what is drawn stays. A closed outline becomes a face.",
-            (Tool::Rectangle, Op::Idle) => "Select first corner.",
-            (Tool::Rectangle, _) => "Select opposite corner, or type width,height.",
-            (Tool::Circle, Op::Idle) => "Select center point. Type a number followed by s to set segments.",
-            (Tool::Polygon, Op::Idle) => "Select center point. Type a number followed by s to set sides.",
-            (Tool::Circle | Tool::Polygon, _) => "Select radius point, or type a radius.",
-            (Tool::PushPull, Op::Idle) => "Pick a face to push or pull.",
-            (Tool::PushPull, _) => "Move to set the distance; click or type a value.",
-            (Tool::Eraser, _) => "Click an edge, line or group to erase it. Faces are erased from the right-click menu.",
+            (Tool::Text3D, _) => "Click a face or the ground to place the text. It becomes a group.",
+            (Tool::PositionCamera, _) => "Click where you want to stand. Your eye level is 1.68 m above that point.",
+            (Tool::LookAround, _) => "Drag to look around from where you are.",
+            (Tool::Walk, _) => "Drag up or down to walk, and left or right to turn. You can also use the arrow keys.",
+            (Tool::Line, Op::Idle) => "Click the start point.",
+            (Tool::Line, _) => "Click the end point, or type a length. A closed outline becomes a face. Press Esc to stop and keep what you've drawn.",
+            (Tool::Rectangle, Op::Idle) => "Click the first corner.",
+            (Tool::Rectangle, _) => "Click the opposite corner, or type width,height.",
+            (Tool::Circle, Op::Idle) => "Click the center. To set the segments, type a number followed by s.",
+            (Tool::Polygon, Op::Idle) => "Click the center. To set the sides, type a number followed by s.",
+            (Tool::Circle | Tool::Polygon, _) => "Click to set the radius, or type it.",
+            (Tool::PushPull, Op::Idle) => "Click a face to push or pull.",
+            (Tool::PushPull, _) => "Move to set the distance and click, or type it.",
+            (Tool::Eraser, _) => "Click an edge, line, or group to erase it. To erase a face, right-click it.",
             (Tool::Orbit, _) => "Drag to orbit.",
             (Tool::Pan, _) => "Drag to pan.",
             (Tool::Zoom, _) => "Drag up or down to zoom.",
@@ -4361,7 +4362,7 @@ mod tests {
                 t.set_tool(tool);
                 assert!(t.status().starts_with("Click one of the selected solids"), "{}", t.status());
                 let msg = t.solid_click(&mut m, ids[n - 1]).unwrap();
-                assert!(msg.starts_with(tool.label()) && msg.contains(&format!("{n} solids")), "{msg}");
+                assert!(msg.contains(&format!("{n} solids")) && !msg.starts_with("Couldn't"), "{msg}");
                 assert_eq!(m.instances().len(), 1, "{msg}");
                 assert_eq!((t.instances.clone(), t.solid_first), (vec![0], None), "the result is selected");
                 let v = volume_of(&m);
@@ -4387,7 +4388,7 @@ mod tests {
             assert!(t.status().contains("two solids at a time"), "{}", t.status());
             let state = m.state();
             let msg = t.solid_click(&mut m, ids[1]).unwrap();
-            assert!(msg.starts_with(&format!("{}: pick two solids", tool.label())) && msg.contains("3 are selected"), "{msg}");
+            assert!(msg.starts_with(&format!("{} works on two solids at a time", tool.label())) && msg.contains("3 are selected"), "{msg}");
             assert_eq!((m.state(), m.instances().len()), (state, 3), "nothing changed");
             assert_eq!((t.instances.clone(), t.solid_first), (ids.clone(), None), "the selection stays");
         }
@@ -4401,7 +4402,7 @@ mod tests {
         t.set_tool(Tool::SolidSubtract);
         assert_eq!(t.solid_click(&mut m, ids[0]), None);
         assert_eq!((t.solid_first, t.instances.clone()), (Some(ids[0]), vec![ids[0]]));
-        assert_eq!(t.solid_click(&mut m, ids[1]).as_deref(), Some("Subtract: one solid group."));
+        assert_eq!(t.solid_click(&mut m, ids[1]).as_deref(), Some("Made 1 solid group."));
         assert!((volume_of(&m) - 4.0).abs() < 1e-9);
     }
 
@@ -4417,7 +4418,7 @@ mod tests {
             t.set_tool(tool);
             let state = m.state();
             let msg = t.solid_click(&mut m, ids[0]).unwrap();
-            assert!(msg.starts_with(tool.label()) && msg.contains(&format!("{name} is not a solid")), "{msg}");
+            assert!(msg.starts_with(&format!("Couldn't use {}: {name} isn't a closed solid", tool.label())), "{msg}");
             assert_eq!((m.state(), m.instances().len()), (state, 3), "nothing changed");
             assert_eq!(t.instances, ids, "the selection stays, to be put right");
         }
@@ -4431,7 +4432,7 @@ mod tests {
         t.set_tool(Tool::SolidIntersect);
         let state = m.state();
         let msg = t.solid_click(&mut m, ids[0]).unwrap();
-        assert!(msg.starts_with("Intersect: they do not all overlap"), "{msg}");
+        assert!(msg.starts_with("Couldn't use Intersect: there's no space that all the solids share."), "{msg}");
         assert_eq!((m.state(), t.instances.clone(), t.solid_first), (state, ids, None), "nothing changed");
     }
 
@@ -4441,7 +4442,7 @@ mod tests {
         let (mut t, mut m, ids) = cube_row(3, 1.5);
         t.set_tool(Tool::SolidSplit);
         assert_eq!(t.solid_click(&mut m, ids[0]), None);
-        assert_eq!(t.solid_click(&mut m, ids[1]).as_deref(), Some("Split: 3 solid groups."));
+        assert_eq!(t.solid_click(&mut m, ids[1]).as_deref(), Some("Made 3 solid groups."));
         assert_eq!(t.instances.len(), 3, "the parts are selected");
         assert!(!t.status().contains("two solids at a time"), "{}", t.status());
         // the third cube, untouched, is the first group now: a click on it starts the next Split
@@ -4450,7 +4451,7 @@ mod tests {
         // the part at x 2..3.5 overlaps it at 3..3.5
         let corner = |m: &Model, i: usize| m.instances()[i].xf.apply([0.0; 3]);
         let part = (1..m.instances().len()).find(|&i| (corner(&m, i)[0] - 2.0).abs() < 1e-9).unwrap();
-        assert_eq!(t.solid_click(&mut m, part).as_deref(), Some("Split: 3 solid groups."));
+        assert_eq!(t.solid_click(&mut m, part).as_deref(), Some("Made 3 solid groups."));
         assert_eq!((m.instances().len(), t.instances.len()), (5, 3));
         // nothing lost or doubled: 1.5 + 0.5 + 1 + 0.5 + 1.5 m along x, 2 x 2 across
         assert!((volume_of(&m) - 20.0).abs() < 1e-9, "{}", volume_of(&m));
@@ -4654,7 +4655,7 @@ mod tests {
         let place = |m: &Model| (m.notes().screen_texts[0].x, m.notes().screen_texts[0].y);
         assert!(t.press_text(&m, Some(TextRef::Screen(0)), mouse(256.0, 256.0)));
         assert!(t.holds_text() && t.text_pressed());
-        assert_eq!(t.status(), "Let go where the text goes. Esc puts it back.");
+        assert_eq!(t.status(), "Let go where the text should go. Press Esc to put it back.");
         // while dragged it is drawn as far from where it was as the mouse went, kept inside the view; the model waits
         assert_eq!(t.held_text_at(mouse(512.0, 384.0)), Some((0, TextAt::Screen([0.5, 0.75]))));
         assert_eq!(t.held_text_at(mouse(5000.0, -50.0)), Some((0, TextAt::Screen([1.0, 0.0]))));
@@ -4735,7 +4736,7 @@ mod tests {
         assert!(t.press_text(&m, Some(TextRef::Screen(0)), mouse(256.0, 256.0)));
         assert!(t.release_text(&mut m, mouse(256.0, 256.0), false));
         assert!(t.holds_text() && !t.text_pressed());
-        assert_eq!(t.status(), "Click where the text goes. Esc puts it back.");
+        assert_eq!(t.status(), "Click where the text should go. Press Esc to put it back.");
         t.hover(&top);
         assert!(t.highlight().is_empty(), "the face under the mouse is not lit as what Move would take");
         assert_eq!(t.held_text_at(mouse(512.0, 384.0)), Some((0, TextAt::Screen([0.5, 0.75]))));
@@ -4789,7 +4790,7 @@ mod tests {
         assert!(t.press_text(&m, words, mouse(400.0, 112.0)));
         assert!(t.release_text(&mut m, mouse(400.0, 112.0), false));
         assert!(t.holds_text() && !t.text_pressed());
-        assert_eq!(t.status(), "Click where the text goes. Esc puts it back.");
+        assert_eq!(t.status(), "Click where the text should go. Press Esc to put it back.");
         assert_eq!(held(&t, mouse(500.0, 212.0)), Some([5.0, 3.0, 0.0]));
         assert_eq!(label(&m), ([1.0, 1.0, 2.0], [4.0, 4.0, 0.0]), "the model waits");
         assert!(t.press_text(&m, None, mouse(500.0, 212.0)));
@@ -4800,7 +4801,7 @@ mod tests {
         for tool in [Tool::Move, Tool::Select] {
             t.set_tool(tool);
             assert!(t.press_text(&m, words, mouse(500.0, 212.0)));
-            assert_eq!(t.status(), "Let go where the text goes. Esc puts it back.");
+            assert_eq!(t.status(), "Let go where the text should go. Press Esc to put it back.");
             assert!(t.release_text(&mut m, mouse(450.0, 262.0), true));
             assert_eq!(label(&m), ([1.0, 1.0, 2.0], [4.5, 2.5, 0.0]), "{tool:?}");
             assert!(m.undo());
@@ -5009,7 +5010,7 @@ mod tests {
         // three strips and the corner: a triangle, or a piece of a ball in 8 x 8 triangles
         for (tool, faces) in [(Tool::Chamfer, 6 + 3 + 1), (Tool::Fillet, 6 + 3 * 8 + 8 * 8)] {
             t.set_tool(tool);
-            assert!(t.status().contains("Edges that meet at a corner: pick them together."), "{}", t.status());
+            assert!(t.status().contains("If edges meet at a corner, choose them together."), "{}", t.status());
             for e in edges {
                 t.select_edge(e, true, true);
             }

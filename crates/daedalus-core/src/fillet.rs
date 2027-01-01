@@ -138,10 +138,6 @@ impl End {
 }
 
 impl Strip {
-    fn name(&self) -> String {
-        format!("{}-{}", self.a.min(self.b), self.a.max(self.b))
-    }
-
     /// Along the edge, away from its end `k` (0 at a, 1 at b).
     fn away(&self, k: usize) -> V {
         if k == 0 {
@@ -189,7 +185,7 @@ impl Strip {
     fn slide(&self, points: Vec<V>, at: V, normal: V) -> Result<Vec<V>, String> {
         let along = dot(self.e, normal);
         if along.abs() < 1e-9 {
-            return Err(format!("The edge {}: an end face lies along the edge.", self.name()));
+            return Err("Couldn't round the edge because a face at its end runs along it.".into());
         }
         Ok(points.into_iter().map(|p| add(p, scale(self.e, dot(sub(at, p), normal) / along))).collect())
     }
@@ -258,13 +254,13 @@ fn push_like(m: &mut Mesh, ring: Vec<u32>, like: usize) {
 pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> Result<Mesh, String> {
     let what = kind.name();
     if !(size.is_finite() && size > 0.0) {
-        return Err(format!("The {what} must be more than zero."));
+        return Err(format!("The {what} has to be more than 0."));
     }
     let n = match kind {
         Round::Chamfer => 1,
         Round::Fillet { segments } => {
             if !(3..=MAX_SEGMENTS).contains(&segments) {
-                return Err(format!("A fillet needs from 3 to {MAX_SEGMENTS} segments."));
+                return Err(format!("A fillet needs 3 to {MAX_SEGMENTS} segments."));
             }
             segments
         }
@@ -273,7 +269,7 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     edges.sort_unstable();
     edges.dedup();
     if edges.is_empty() {
-        return Err("Select the edges to round first.".into());
+        return Err("Select the edges first.".into());
     }
     // each edge as a face runs it, along its outline or round one of its openings
     let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
@@ -286,18 +282,17 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     }
     let tol = mesh.tolerance() * 10.0;
     let planar = |f: usize| -> Result<V, String> {
-        let (n, p) = face_plane(mesh, &mesh.faces[f]).ok_or_else(|| format!("Face {f} has no area."))?;
+        let (n, p) = face_plane(mesh, &mesh.faces[f]).ok_or("A face beside the edge has no area.")?;
         if loops(mesh, f).flatten().any(|&v| dot(sub(mesh.positions[v as usize], p), n).abs() > tol) {
-            return Err(format!("Face {f} is not flat: only edges between flat faces can be rounded."));
+            return Err("Couldn't round the edge because a face beside it isn't flat.".into());
         }
         Ok(n)
     };
-    let not_solid = "that edge is not between two faces of a solid";
     let pos = |v: u32| mesh.positions[v as usize];
     let mut strips = Vec::new();
     for &[x, y] in &edges {
         let (a, b) = if directed.contains_key(&(x, y)) { (x, y) } else { (y, x) };
-        let err = || format!("The edge {x}-{y}: {not_solid}.");
+        let err = || "Couldn't round the edge because it isn't between two faces of a solid.".to_string();
         let f1 = *directed.get(&(a, b)).ok_or_else(err)?;
         let f2 = *directed.get(&(b, a)).ok_or_else(err)?;
         let (n1, n2) = (planar(f1)?, planar(f2)?);
@@ -315,7 +310,7 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                 let ring = running(mesh, g, from, to).ok_or_else(err)?;
                 let next_far = if v == a { prev(ring, v) } else { next(ring, v) }.ok_or_else(err)?;
                 if g == f1 || g == f2 || end.faces.iter().any(|&(h, _)| h == g) {
-                    return Err(format!("The edge {x}-{y}: the faces round corner {v} do not close round it, so it cannot be rounded."));
+                    return Err("Couldn't round the edge because the faces around its corner leave a gap.".into());
                 }
                 end.faces.push((g, planar(g)?));
                 end.far.push(next_far);
@@ -324,13 +319,13 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
         };
         let ends = [fan(a, p1, p2)?, fan(b, q1, q2)?];
         // the edge's direction, and across each face away from it
-        let e = unit(sub(pos(b), pos(a))).ok_or_else(|| format!("The edge {x}-{y} has no length."))?;
+        let e = unit(sub(pos(b), pos(a))).ok_or("The edge has no length.")?;
         let u1 = unit(cross(n1, e)).ok_or_else(err)?;
         let u2 = unit(cross(n2, scale(e, -1.0))).ok_or_else(err)?;
         let phi = dot(u1, u2).clamp(-1.0, 1.0).acos();
         let eps = 1f64.to_radians();
         if phi < eps || phi > PI - eps {
-            return Err(format!("The edge {x}-{y} is between faces that lie (nearly) in one plane, so there is nothing to round."));
+            return Err("There's nothing to round because the faces beside the edge are on the same plane.".into());
         }
         strips.push(Strip { a, b, f1, f2, e, u1, u2, phi, convex: dot(u2, n1) < 0.0, ends });
     }
@@ -353,17 +348,11 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
         dot(sub(p, pos(from)), d) / dot(d, d)
     };
     let inside = |t: f64| (1e-9..1.0 - 1e-6).contains(&t);
-    let too_large = |s: &Strip, face: usize| {
-        format!("The {what} is too large: the cut at the edge {} runs past the end of an edge of face {face}.", s.name())
-    };
+    let too_large = || format!("The {what} is too large. The cut would run past the end of a face.");
     // a face across the end too narrow for the size and the end of a strip rounded before that this one cannot meet look the
     // same where a strip ends, so the reason names both
-    let too_large_or_earlier = |s: &Strip, face: usize| {
-        format!(
-            "{} Where that face is part of a strip rounded before, round the edges that meet there together instead.",
-            too_large(s, face)
-        )
-    };
+    let too_large_or_earlier =
+        || format!("{} If an edge there is already rounded, undo that and round the edges that meet there together.", too_large());
     for (&v, at) in &corners {
         let here = pos(v);
         // Points at a strip's end closer than this are one: rounding apart. A strip's own corners can lie much closer
@@ -391,11 +380,9 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                 let toward = unit(sub(s.u2, scale(s.u1, dot(s.u2, s.u1)))).expect("the faces are not in one plane");
                 let angle = |d: V| dot(d, toward).atan2(dot(d, s.u1));
                 let folded = || {
-                    format!(
-                        "The edge {}: more than three edges meet at corner {v}, and seen along the edge the faces there do not \
-                         lie across the end of its strip one after another, so it cannot end on them.",
-                        s.name()
-                    )
+                    "Couldn't round the edge because more than three edges meet at its corner, and the faces there don't close \
+                     off its end."
+                        .to_string()
                 };
                 let mut bounds = vec![0.0];
                 bounds.extend(end.far[1..m].iter().map(|&w| angle(seen(w))));
@@ -432,10 +419,10 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                     .enumerate()
                     .map(|(j, &p)| s.slide(vec![p], here, end.faces[face_of(j)].1).map(|x| x[0]))
                     .collect::<Result<Vec<V>, String>>()?;
-                for (g, (&c, &w)) in crossings.iter().zip(&end.far).enumerate() {
+                for (&c, &w) in crossings.iter().zip(&end.far) {
                     let t = along(v, w, slid[c]);
                     if !inside(t) {
-                        return Err(too_large_or_earlier(s, end.faces[g.min(m - 1)].0));
+                        return Err(too_large_or_earlier());
                     }
                     cuts.insert((v, w), t);
                 }
@@ -454,15 +441,10 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                     profiles[i][k] = p;
                     Join::Alone { crossings: vec![0, n] }
                 } else {
-                    let earlier =
-                        meet_earlier(mesh, &directed, s, k, size, kind, tol).ok_or_else(|| too_large_or_earlier(s, end.face()))?;
+                    let earlier = meet_earlier(mesh, &directed, s, k, size, kind, tol).ok_or_else(too_large_or_earlier)?;
                     // the earlier strip's corners this moves or ends on must not be where other selected edges end
                     if earlier.chain[1..].iter().any(|c| corners.contains_key(c)) {
-                        return Err(format!(
-                            "Round the edge {} on its own: at corner {v} it meets a strip rounded before, which other selected \
-                             edges touch too.",
-                            s.name()
-                        ));
+                        return Err("Round these edges one at a time. One of them meets an edge that's already rounded.".into());
                     }
                     // the slides along the earlier strip's lines are cuts too, which one from a line's other end must not meet
                     for ((&c, &f), &p) in earlier.chain.iter().zip(&earlier.far).zip(&earlier.moved) {
@@ -472,12 +454,7 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                     Join::Onto(earlier)
                 }
             }
-            _ if fanned => {
-                return Err(format!(
-                    "The edges at corner {v}: more than three edges meet there, so the edges ending there cannot be rounded \
-                     together."
-                ))
-            }
+            _ if fanned => return Err("Couldn't round these edges together because more than three edges meet at their corner.".into()),
             [(i, k), (j, _)] => {
                 // The strips meet where their surfaces cross. At a height off the face both run along, each strip's surface
                 // is a line along its edge, and the two lines meet in a point: the curve runs through those points at the
@@ -486,12 +463,7 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                 // stands taller, its end runs on across the other's second face to the edge left sharp.
                 let (si, sj) = (&strips[i], &strips[j]);
                 if si.convex != sj.convex {
-                    return Err(format!(
-                        "The edges {} and {} at corner {v}: one sticks out and the other goes in, so they cannot be rounded \
-                         together.",
-                        si.name(),
-                        sj.name()
-                    ));
+                    return Err("Couldn't round these edges together because one sticks out and the other goes in.".into());
                 }
                 let common = if si.f1 == sj.f1 || si.f1 == sj.f2 { si.f1 } else { si.f2 };
                 let other = |s: &Strip| if s.f1 == common { s.f2 } else { s.f1 };
@@ -551,7 +523,7 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
                 }
                 let t = along(v, third, points[points.len() - 1]);
                 if !inside(t) {
-                    return Err(too_large(si, other(si)));
+                    return Err(too_large());
                 }
                 cuts.insert((v, third), t);
                 // each strip's end from its first face to its second, and where its own corners are on it
@@ -568,11 +540,9 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
             }
             _ => {
                 if at.iter().any(|&(s, _)| strips[s].convex != strips[at[0].0].convex) {
-                    return Err(format!(
-                        "The three edges at corner {v} do not all stick out or all go in, so they cannot be rounded together."
-                    ));
+                    return Err("Couldn't round these edges together because some stick out and others go in.".into());
                 }
-                let joined = || format!("The three edges at corner {v}: their strips do not meet there.");
+                let joined = || "Couldn't round these three edges together because the cuts don't meet at their corner.".to_string();
                 // on each face round the corner, where the sides of the two strips along it meet
                 let mut points: Vec<(usize, V)> = Vec::new();
                 for &(i, _) in at {
@@ -614,12 +584,12 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     // a strip runs forward from one end to the other all across
     for ((s, [pa, pb]), [ma, mb]) in strips.iter().zip(&profiles).zip(&marks) {
         if ma.iter().zip(mb).any(|(&x, &y)| dot(sub(pb[y], pa[x]), s.e) <= tol) {
-            return Err(format!("The {what} is too large: the cuts at the two ends of the edge {} would cross.", s.name()));
+            return Err(format!("The {what} is too large. The cuts at the ends of an edge would cross."));
         }
     }
     // the cuts from both ends of one edge must not meet
     if cuts.iter().any(|(&(from, to), &t)| cuts.get(&(to, from)).is_some_and(|&u| t + u > 1.0 - 1e-6)) {
-        return Err(format!("The {what} is too large: cuts from the two ends of an edge would meet."));
+        return Err(format!("The {what} is too large. The cuts at the ends of an edge would meet."));
     }
     let mut out = mesh.clone();
     // each strip's vertices at a and at b, from its first face to its second
@@ -764,8 +734,8 @@ pub fn round_edges(mesh: &Mesh, edges: &[[u32; 2]], size: f64, kind: Round) -> R
     // the cuts must stay clear of the openings in the faces they change: each opening inside the face's outline still
     let clear = mesh.tolerance();
     let tangled = |m: &Mesh, f: usize| crate::inspect::tangled(m, f, clear).is_some();
-    if let Some(f) = (0..mesh.faces.len()).find(|&f| !mesh.holes_of(f).is_empty() && tangled(&out, f) && !tangled(mesh, f)) {
-        return Err(format!("The {what} is too large: the cut runs into an opening in face {f}."));
+    if (0..mesh.faces.len()).any(|f| !mesh.holes_of(f).is_empty() && tangled(&out, f) && !tangled(mesh, f)) {
+        return Err(format!("The {what} is too large. The cut would run into an opening."));
     }
     Ok(out)
 }
@@ -1205,22 +1175,22 @@ mod tests {
     fn what_cannot_be_rounded_is_refused_by_name() {
         let m = cube();
         let e = [vertex_at(&m, [1.0, 0.0, 0.0]), vertex_at(&m, [1.0, 0.0, 1.0])];
-        assert!(round_edges(&m, &[e], 0.0, Round::Chamfer).unwrap_err().contains("more than zero"));
+        assert!(round_edges(&m, &[e], 0.0, Round::Chamfer).unwrap_err().contains("more than 0"));
         assert!(round_edges(&m, &[], 0.1, Round::Chamfer).unwrap_err().contains("Select"));
         assert!(round_edges(&m, &[e], 0.1, Round::Fillet { segments: 2 }).unwrap_err().contains("segments"));
         // a face that is not an edge of the solid: a diagonal
         let diagonal = [vertex_at(&m, [0.0, 0.0, 0.0]), vertex_at(&m, [1.0, 1.0, 1.0])];
-        assert!(round_edges(&m, &[diagonal], 0.1, Round::Chamfer).unwrap_err().contains("not between two faces"));
+        assert!(round_edges(&m, &[diagonal], 0.1, Round::Chamfer).unwrap_err().contains("isn't between two faces"));
         // the open top of a box is a border, not an edge between two faces
         let mut open = m.clone();
         open.faces.retain(|r| !r.iter().all(|&v| (open.positions[v as usize][2] - 1.0).abs() < 1e-9));
         let rim = [vertex_at(&open, [0.0, 0.0, 1.0]), vertex_at(&open, [1.0, 0.0, 1.0])];
-        assert!(round_edges(&open, &[rim], 0.1, Round::Chamfer).unwrap_err().contains("not between two faces"));
+        assert!(round_edges(&open, &[rim], 0.1, Round::Chamfer).unwrap_err().contains("isn't between two faces"));
         // a face bent out of its plane
         let mut bent = cube();
         let p = vertex_at(&bent, [1.0, 1.0, 1.0]);
         bent.positions[p as usize][2] = 1.1;
-        assert!(round_edges(&bent, &[e], 0.1, Round::Chamfer).unwrap_err().contains("not flat"));
+        assert!(round_edges(&bent, &[e], 0.1, Round::Chamfer).unwrap_err().contains("isn't flat"));
     }
 
     /// A square pyramid on the unit square, its apex 1 over the middle: four edges meet at the apex.
@@ -1500,7 +1470,7 @@ mod tests {
         // a cut that would run into the opening is refused by name
         for (size, kind) in [(0.45, Round::Chamfer), (0.45, Round::Fillet { segments: 6 })] {
             let err = round_edges(&m, &[e], size, kind).unwrap_err();
-            assert!(err.contains("too large: the cut runs into an opening"), "{err}");
+            assert!(err.contains("too large. The cut would run into an opening"), "{err}");
         }
     }
 
@@ -1845,7 +1815,7 @@ mod tests {
             // nor does it with the third edge there (now ending on the first strip) at the same time
             let third = [vertex_at(&first, [1.0, 0.0, 1.0]), vertex_at(&first, [1.0, 1.0 - size, 1.0])];
             let err = round_edges(&first, &[next, third], size, kind).unwrap_err();
-            assert!(err.contains("on its own"), "{err}");
+            assert!(err.contains("one at a time"), "{err}");
         }
         // a smaller chamfer just ends on the first one's slanted face (x + y = 1.8): its section, the triangle of legs 0.1
         // at y = z = 1, runs from x = 0 to x = 1.8 - y, which is 0.8 plus the distance from the y = 1 face, so it takes off
@@ -2036,7 +2006,7 @@ mod tests {
         m.faces.push(ring[j..].iter().chain(&ring[..=i]).copied().collect());
         let inside = [vertex_at(&m, [1.0, 1.0, 0.0]), vertex_at(&m, [1.0, 1.0, 1.5])];
         let err = round_edges(&m, &[inside], 0.1, Round::Chamfer).unwrap_err();
-        assert!(err.contains("more than three edges") && err.contains("lie across the end of its strip"), "{err}");
+        assert!(err.contains("more than three edges") && err.contains("close off its end"), "{err}");
     }
 
     #[test]

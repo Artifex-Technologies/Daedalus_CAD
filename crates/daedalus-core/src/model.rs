@@ -96,9 +96,9 @@ impl SolidTool {
     /// nothing all of them share); for the others nothing is left.
     fn empty_result(self, all: bool) -> &'static str {
         match (self, all) {
-            (SolidTool::Intersect, false) => "they do not overlap: there is nothing they share",
-            (SolidTool::Intersect, true) => "they do not all overlap: there is nothing all of them share",
-            _ => "nothing is left",
+            (SolidTool::Intersect, false) => "the solids don't overlap",
+            (SolidTool::Intersect, true) => "there's no space that all the solids share",
+            _ => "nothing would be left",
         }
     }
 }
@@ -1035,10 +1035,10 @@ impl Model {
         let mut meshes = Vec::new();
         let mut bad = Vec::new();
         for &i in members {
-            let inst = *self.instances().get(i).ok_or("that is not a group or component here")?;
+            let inst = *self.instances().get(i).ok_or("it isn't a group or component")?;
             let name = self.scene.defs.get(inst.def).map(|d| d.name.clone()).unwrap_or_default();
             if inst.hidden {
-                return Err(format!("{name} is hidden (unhide it first)"));
+                return Err(format!("{name} is hidden. Unhide it first"));
             }
             let mut m = Mesh::new();
             self.scene.flatten_instance_whole(&inst, &w, &mut m);
@@ -1051,8 +1051,8 @@ impl Model {
         }
         match bad.len() {
             0 => Ok(meshes),
-            1 => Err(format!("{} is not a solid (it must be closed all round, every edge between two faces)", bad[0])),
-            _ => Err(format!("{} are not solids (each must be closed all round, every edge between two faces)", bad.join(", "))),
+            1 => Err(format!("{} isn't a closed solid. Each of its edges needs a face on both sides", bad[0])),
+            _ => Err(format!("{} aren't closed solids. Each of their edges needs a face on both sides", bad.join(", "))),
         }
     }
 
@@ -1065,10 +1065,10 @@ impl Model {
     pub fn solid_tool(&mut self, first: usize, second: usize, tool: SolidTool) -> Result<Vec<usize>, String> {
         use crate::csg::{boolean, Op};
         if first == second {
-            return Err("pick two different solids".into());
+            return Err("choose two different solids".into());
         }
         let mut both = self.solid_meshes(&[first, second])?.into_iter();
-        let (a, b) = (both.next().ok_or("nothing to join")?, both.next().ok_or("nothing to join")?);
+        let (a, b) = (both.next().ok_or("there's nothing to join")?, both.next().ok_or("there's nothing to join")?);
         let layer = |i: usize| self.instances().get(i).map_or(0, |inst| inst.layer);
         let (la, lb) = (layer(first), layer(second));
         let results: Vec<(Mesh, u16)> = match tool {
@@ -1095,7 +1095,7 @@ impl Model {
     pub fn solid_tool_all(&mut self, members: &[usize], tool: SolidTool) -> Result<usize, String> {
         use crate::csg::{boolean, Op};
         if !tool.takes_many() {
-            return Err("pick two solids: it works on two at a time, one after the other".into());
+            return Err("choose two solids. This tool works on two at a time".into());
         }
         let op = if tool == SolidTool::Intersect { Op::Intersect } else { Op::Union };
         let mut order: Vec<usize> = Vec::new();
@@ -1105,10 +1105,10 @@ impl Model {
             }
         }
         if order.len() < 2 {
-            return Err("pick two solids at least".into());
+            return Err("choose at least two solids".into());
         }
         let mut meshes = self.solid_meshes(&order)?.into_iter();
-        let first = meshes.next().ok_or("nothing to join")?;
+        let first = meshes.next().ok_or("there's nothing to join")?;
         let result = meshes.try_fold(first, |acc, m| {
             let r = boolean(&acc, &m, op);
             if r.faces.is_empty() {
@@ -1119,14 +1119,14 @@ impl Model {
         })?;
         let layer = order.first().and_then(|&i| self.instances().get(i)).map_or(0, |inst| inst.layer);
         let made = self.replace_with_solids(&mut order, &[(result, layer)])?;
-        made.first().copied().ok_or_else(|| "nothing is left".to_string())
+        made.first().copied().ok_or_else(|| "nothing would be left".to_string())
     }
 
     /// Instances `gone` of the open context become one new group for each of `results` (world frame), on the layer given
     /// with it, as one undo step. Returns the new instances' numbers.
     fn replace_with_solids(&mut self, gone: &mut [usize], results: &[(Mesh, u16)]) -> Result<Vec<usize>, String> {
         for (r, _) in results {
-            HalfEdgeMesh::from_mesh(r).map_err(|e| format!("the result is not a clean surface ({e}); nothing was changed"))?;
+            HalfEdgeMesh::from_mesh(r).map_err(|e| format!("the result wouldn't be a valid solid, so nothing was changed ({e})"))?;
         }
         gone.sort_unstable_by(|x, y| y.cmp(x));
         self.edit_scene(|_, s, open| {
@@ -1168,10 +1168,10 @@ impl Model {
         let mesh = self.mesh.to_mesh();
         let pts: Vec<[f64; 3]> = edges.iter().flatten().filter_map(|&v| mesh.positions.get(v as usize).copied()).collect();
         if pts.len() < 3 {
-            return Err("select contour lines first (three corners at least)".into());
+            return Err("select the contour lines first. They need at least three corners".into());
         }
         let t = crate::sandbox::from_contours(&pts, mesh.tolerance().max(1e-6) * 10.0)
-            .ok_or("those lines make no ground (are they all in a row?)")?;
+            .ok_or("these lines don't cover an area. Make sure they aren't all in a row")?;
         self.place_group(&t, false).map_err(|e| e.to_string())
     }
 
@@ -1180,7 +1180,7 @@ impl Model {
     pub fn sandbox_from_scratch(&mut self, a: [f64; 3], b: [f64; 3], spacing: f64) -> Result<usize, String> {
         let lo = [a[0].min(b[0]), a[1].min(b[1]), a[2]];
         let t = crate::sandbox::grid(lo, (a[0] - b[0]).abs(), (a[1] - b[1]).abs(), spacing)
-            .ok_or("drag out a rectangle, and keep the grid coarser than 250,000 corners")?;
+            .ok_or("the grid needs an area, and it can have up to 250,000 corners")?;
         self.place_group(&t, false).map_err(|e| e.to_string())
     }
 
@@ -1224,11 +1224,11 @@ impl Model {
             return Err("click the object first, then the ground".into());
         }
         let w = self.scene.world(&self.open);
-        let t_inst = *self.instances().get(terrain).ok_or("that is not a group here")?;
-        let o_inst = *self.instances().get(object).ok_or("that is not a group here")?;
+        let t_inst = *self.instances().get(terrain).ok_or("it isn't a group")?;
+        let o_inst = *self.instances().get(object).ok_or("it isn't a group")?;
         let place = w.after(&t_inst.xf);
-        let back = place.inverse().ok_or("the ground's group cannot be turned back")?;
-        let mut ground = self.scene.defs.get(t_inst.def).ok_or("no such group")?.ctx.mesh.transformed(&place);
+        let back = place.inverse().ok_or("the ground's group has no size")?;
+        let mut ground = self.scene.defs.get(t_inst.def).ok_or("the group isn't in the model")?.ctx.mesh.transformed(&place);
         let mut obj = Mesh::new();
         self.scene.flatten_instance(&o_inst, &w, &mut obj);
         if obj.faces.is_empty() && obj.lines.is_empty() {
@@ -1242,7 +1242,7 @@ impl Model {
                 runs.extend(crate::sandbox::drape(&ground, &[[pa[0], pa[1]], [pb[0], pb[1]]]));
             }
             if runs.is_empty() {
-                return Err("the object's edges are not over the ground".into());
+                return Err("the object's edges aren't over the ground".into());
             }
             let mut h = HalfEdgeMesh::from_mesh(&ground).map_err(|e| e.to_string())?;
             for run in runs {
@@ -1259,12 +1259,12 @@ impl Model {
                     let z = |f: usize| obj.faces[f].iter().map(|&v| obj.positions[v as usize][2]).fold(f64::MAX, f64::min);
                     z(a).total_cmp(&z(b))
                 })
-                .ok_or("the object has no face underneath to stamp with")?;
+                .ok_or("the object has no face on its underside")?;
             let ring: Vec<[f64; 2]> =
                 obj.faces[low].iter().map(|&v| [obj.positions[v as usize][0], obj.positions[v as usize][1]]).collect();
             let z = obj.positions[obj.faces[low][0] as usize][2];
             if crate::sandbox::stamp(&mut ground, &ring, z, offset) == 0 {
-                return Err("the object is not over the ground".into());
+                return Err("the object isn't over the ground".into());
             }
         }
         let local = ground.transformed(&back);
@@ -1283,7 +1283,7 @@ impl Model {
 
     /// The values of copy `i` (of the open context)'s attributes, the built-ins included (from where it is).
     pub fn attribute_values(&self, i: usize) -> Result<std::collections::HashMap<String, crate::dynamic::Value>, String> {
-        let inst = *self.instances().get(i).ok_or("that is not a component here")?;
+        let inst = *self.instances().get(i).ok_or("it isn't a component")?;
         let given = given_for(&self.scene, &inst, &owner_values(&self.scene, &self.open), 0);
         crate::dynamic::evaluate(&self.scene.defs[inst.def].attributes, &given)
     }
@@ -1292,7 +1292,7 @@ impl Model {
     /// placed and sized by them. One undo step; nothing changes when a formula goes wrong.
     pub fn set_attributes(&mut self, def: usize, attrs: Vec<crate::dynamic::Attribute>) -> Result<(), String> {
         if def >= self.scene.defs.len() {
-            return Err("no such component".into());
+            return Err("the component isn't in the model".into());
         }
         let mut trial = self.scene.clone();
         trial.defs[def].attributes = attrs;
@@ -1308,14 +1308,14 @@ impl Model {
     /// definition of its own first (`Door#2` beside `Door`, as SketchUp's dynamic components do), so the other copies keep
     /// their values. One undo step; nothing changes when a formula goes wrong.
     pub fn set_copy_attributes(&mut self, i: usize, attrs: Vec<crate::dynamic::Attribute>) -> Result<(), String> {
-        let inst = *self.instances().get(i).ok_or("that is not a component here")?;
+        let inst = *self.instances().get(i).ok_or("it isn't a component")?;
         let mut trial = self.scene.clone();
         let def = if trial.uses(inst.def) > 1 {
             let mut d = trial.defs[inst.def].clone();
             d.name = copy_name(&trial, &d.name);
             trial.defs.push(d);
             let def = trial.defs.len() - 1;
-            trial.ctx_mut(&self.open).ok_or("that is not a component here")?.instances[i].def = def;
+            trial.ctx_mut(&self.open).ok_or("it isn't a component")?.instances[i].def = def;
             def
         } else {
             inst.def
@@ -1841,7 +1841,7 @@ impl Model {
             return Err("a layer needs a name".into());
         }
         if self.scene.layers.iter().enumerate().any(|(i, l)| Some(i) != except && l.name.eq_ignore_ascii_case(name)) {
-            return Err(format!("there is a layer named {name} already"));
+            return Err(format!("there's already a layer called {name}"));
         }
         Ok(name.to_string())
     }
@@ -1850,7 +1850,7 @@ impl Model {
     pub fn add_layer(&mut self, name: &str) -> Result<usize, String> {
         let name = self.layer_name_ok(name, None)?;
         if self.scene.layers.len() > u16::MAX as usize {
-            return Err("too many layers".into());
+            return Err("the model can't have any more layers".into());
         }
         self.edit_scene(|_, s, _| {
             let color = s.new_layer_color();
@@ -1863,7 +1863,7 @@ impl Model {
     /// Renames layer `i` (not Layer0), as one undo step.
     pub fn rename_layer(&mut self, i: usize, name: &str) -> Result<(), String> {
         if i == 0 || i >= self.scene.layers.len() {
-            return Err("Layer0 cannot be renamed".into());
+            return Err("Layer0 can't be renamed".into());
         }
         let name = self.layer_name_ok(name, Some(i))?;
         self.edit_scene(|_, s, _| {
@@ -1876,7 +1876,7 @@ impl Model {
     /// Deletes layer `i` (not Layer0): what is on it moves to Layer0 (`delete` in SketchUp's dialog), as one undo step.
     pub fn delete_layer(&mut self, i: usize) -> Result<(), String> {
         if i == 0 || i >= self.scene.layers.len() {
-            return Err("Layer0 cannot be deleted".into());
+            return Err("Layer0 can't be deleted".into());
         }
         let cur = self.current_layer();
         self.edit_scene(|m, s, _| {
@@ -1903,7 +1903,7 @@ impl Model {
     /// drawn, picked, snapped to or exported; saved; still part of a solid for the Solid Tools).
     pub fn set_layer_visible(&mut self, i: usize, visible: bool) -> Result<(), String> {
         if i >= self.scene.layers.len() {
-            return Err("there is no such layer".into());
+            return Err("that layer isn't in the model".into());
         }
         self.edit_scene(|_, s, _| {
             s.layers[i].visible = visible;
@@ -1920,7 +1920,7 @@ impl Model {
     /// Gives layer `i` the colour View > Colour by Layer draws what is on it in, as one undo step; colours picked for the
     /// same layer one after another with nothing done between (dragging in a colour picker) are one step together.
     pub fn set_layer_color(&mut self, i: usize, color: [u8; 3]) -> Result<(), String> {
-        let layer = self.scene.layers.get(i).ok_or("there is no such layer")?;
+        let layer = self.scene.layers.get(i).ok_or("that layer isn't in the model")?;
         if layer.color != color {
             self.color_step(ColorRun::Layer(i), |s, _| s.layers[i].color = color);
         }
@@ -1974,7 +1974,7 @@ impl Model {
             return Err("a scene needs a name".into());
         }
         if self.scene.pages.iter().enumerate().any(|(i, p)| Some(i) != except && p.name == name) {
-            return Err(format!("there is a scene named {name} already"));
+            return Err(format!("there's already a scene called {name}"));
         }
         Ok(name.to_string())
     }
@@ -1995,7 +1995,7 @@ impl Model {
     /// Update on scene `i`: it takes the camera and style given and the layers that are on now, as one undo step.
     pub fn update_page(&mut self, i: usize, camera: PageCamera, style: &str, back_edges: bool) -> Result<(), String> {
         if i >= self.scene.pages.len() {
-            return Err("there is no such scene".into());
+            return Err("that scene isn't in the model".into());
         }
         let style = style.to_string();
         self.edit_scene(|_, s, _| {
@@ -2010,7 +2010,7 @@ impl Model {
     /// Renames scene `i`, as one undo step.
     pub fn rename_page(&mut self, i: usize, name: &str) -> Result<(), String> {
         if i >= self.scene.pages.len() {
-            return Err("there is no such scene".into());
+            return Err("that scene isn't in the model".into());
         }
         let name = self.page_name_ok(name, Some(i))?;
         self.edit_scene(|_, s, _| {
@@ -2023,7 +2023,7 @@ impl Model {
     /// Deletes scene `i`, as one undo step.
     pub fn delete_page(&mut self, i: usize) -> Result<(), String> {
         if i >= self.scene.pages.len() {
-            return Err("there is no such scene".into());
+            return Err("that scene isn't in the model".into());
         }
         self.edit_scene(|_, s, _| {
             s.pages.remove(i);
@@ -2239,7 +2239,7 @@ impl Model {
     /// (and changes nothing) once it has been pushed or pulled into walls, as in SketchUp.
     pub fn reshape_curve(&mut self, a: u32, b: u32, segments: usize, radius: f64) -> Result<crate::curve::Curve, String> {
         let mesh = self.mesh.to_mesh();
-        let c = crate::curve::curve_through(&mesh, a, b).ok_or("that edge is not part of an arc or circle")?;
+        let c = crate::curve::curve_through(&mesh, a, b).ok_or("that edge isn't part of an arc or circle")?;
         let mut trial = mesh.clone();
         let made = crate::curve::reshape(&mut trial, &c, segments, radius)?;
         HalfEdgeMesh::from_mesh(&trial).map_err(|e| e.to_string())?;
@@ -2268,7 +2268,7 @@ impl Model {
         let after = crate::fillet::round_edges(&before, edges, size, kind)?;
         let tol = before.tolerance();
         if crate::inspect::inspect(&before, tol).is_solid() && !crate::inspect::inspect(&after, tol).is_solid() {
-            return Err("That would not leave a valid solid (the cut runs into other faces).".into());
+            return Err("That wouldn't leave a valid solid because the cut runs into other faces.".into());
         }
         self.edit(|m| {
             *m = HalfEdgeMesh::from_mesh(&after)?;
@@ -3140,7 +3140,7 @@ mod tests {
         let (mut m, ids) = box_groups(&[([0.0; 3], [2.0; 3]), ([1.0, 0.0, 0.0], [2.0; 3]), ([2.5, 0.0, 0.0], [2.0; 3])]);
         let state = m.state();
         let err = m.solid_tool_all(&ids, SolidTool::Intersect).unwrap_err();
-        assert!(err.contains("all of them share"), "{err}");
+        assert!(err.contains("all the solids share"), "{err}");
         assert_eq!((m.instances().len(), m.state()), (3, state), "nothing changed");
         // two of them that overlap are fine
         let made = m.solid_tool_all(&ids[..2], SolidTool::Intersect).unwrap();
@@ -3155,7 +3155,7 @@ mod tests {
             assert!(!tool.takes_many());
             for members in [&ids[..], &ids[..2]] {
                 let err = m.solid_tool_all(members, tool).unwrap_err();
-                assert!(err.starts_with("pick two solids"), "{tool:?}: {err}");
+                assert!(err.starts_with("choose two solids"), "{tool:?}: {err}");
             }
         }
         assert_eq!((m.instances().len(), m.state()), (3, state), "nothing changed");
@@ -3167,10 +3167,10 @@ mod tests {
         // solids that do not overlap still join, so an empty join or shell is no matter of sharing (the operation failed)
         for all in [false, true] {
             let why = SolidTool::Intersect.empty_result(all);
-            assert!(why.contains("share"), "{why}");
-            assert_eq!(why.contains("all of them"), all, "{why}");
+            assert!(why.contains(if all { "share" } else { "overlap" }), "{why}");
+            assert_eq!(why.contains("all the solids"), all, "{why}");
             for tool in [SolidTool::OuterShell, SolidTool::Union, SolidTool::Subtract, SolidTool::Trim, SolidTool::Split] {
-                assert_eq!(tool.empty_result(all), "nothing is left", "{tool:?}");
+                assert_eq!(tool.empty_result(all), "nothing would be left", "{tool:?}");
             }
         }
     }
@@ -3224,7 +3224,7 @@ mod tests {
             let name = m.definition(m.instances()[g].def).unwrap().name.clone();
             let state = m.state();
             let err = m.solid_tool_all(&[ids[0], ids[1], g], tool).unwrap_err();
-            assert!(err.contains(&format!("{name} is not a solid")), "{tool:?}: {err}");
+            assert!(err.contains(&format!("{name} isn't a closed solid")), "{tool:?}: {err}");
             assert_eq!((m.instances().len(), m.state()), (3, state), "{tool:?}: nothing changed");
         }
     }
@@ -4495,7 +4495,7 @@ mod tests {
         let (mut m, ids) = box_groups(&[([10.0, 0.0, 0.0], [2.0, 4.0, 6.0])]);
         assert_eq!(m.selection_centre(&[], &[], &[ids[0]]), Some([11.0, 2.0, 3.0]));
         assert_eq!(m.selection_centre(&[], &[], &[]), None);
-        assert_eq!(m.selection_centre(&[], &[], &[7]), None, "no such group");
+        assert_eq!(m.selection_centre(&[], &[], &[7]), None, "the group isn't in the model");
         let f = m.add_rectangle([0.0; 3], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
         assert_eq!(m.selection_centre(&[f], &[], &[]), Some([1.0, 0.5, 0.0]));
         assert_eq!(m.selection_centre(&[f], &[], &[ids[0]]), Some([6.0, 2.0, 3.0]), "the box round both: x 0 to 12");
@@ -4681,7 +4681,7 @@ mod tests {
         assert!(m.mirror(&faces, &[], &[], [0.0; 3], [0.0; 3], false).is_err(), "no plane");
         assert!(m.mirror(&[], &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "nothing selected");
         assert!(m.mirror(&[99], &[], &[], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such face");
-        assert!(m.mirror(&[], &[], &[3], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "no such group");
+        assert!(m.mirror(&[], &[], &[3], [0.0; 3], [1.0, 0.0, 0.0], false).is_err(), "the group isn't in the model");
         assert_eq!(m.undo.len(), steps);
         assert_eq!(bounds_of(&m), ([0.0; 3], [2.0, 1.0, 1.0]));
     }

@@ -272,9 +272,9 @@ fn joined_lines(segs: impl IntoIterator<Item = Seg2>, tol: f64) -> Vec<Seg2> {
 /// face): the outer one is the outline, the others are its holes.
 fn outline(b: &Body, mesh: &Mesh, f: usize, tol: f64) -> Result<Face> {
     let Some(FaceSurface::Plane { normal: n, point }) = face_surface(b, f) else {
-        return err("not supported yet: curved faces in a converted sheet (only planar faces convert)");
+        return err("the solid has curved faces. Only flat faces can be converted so far");
     };
-    let plane = Plane::from_normal(point, n).ok_or_else(|| DocError::Invalid("a face of the body has no plane".into()))?;
+    let plane = Plane::from_normal(point, n).ok_or_else(|| DocError::Invalid("a face of the solid isn't flat".into()))?;
     // Its edges, each with the face on its other side.
     let mut edges: Vec<(&[Vec3], Option<usize>)> = mesh
         .edges
@@ -293,7 +293,7 @@ fn outline(b: &Body, mesh: &Mesh, f: usize, tol: f64) -> Result<Face> {
         while end.dist(start) > tol {
             let meets = |p: Option<&Vec3>| p.is_some_and(|p| p.dist(end) <= tol);
             let Some(k) = edges.iter().position(|(l, _)| meets(l.first()) || meets(l.last())) else {
-                return err("the outline of a face of the body does not close");
+                return err("the outline of a face of the solid has a gap");
             };
             let (l, g) = edges.swap_remove(k);
             let run: Vec<Vec3> = if meets(l.first()) { l.to_vec() } else { l.iter().rev().copied().collect() };
@@ -320,7 +320,7 @@ fn outline(b: &Body, mesh: &Mesh, f: usize, tol: f64) -> Result<Face> {
     let area = |segs: &[(Seg2, Option<u32>)]| segs.iter().map(|(seg, _)| seg.area_term()).sum::<f64>().abs();
     shaped.sort_by(|x, y| area(&y.0).total_cmp(&area(&x.0)));
     let mut it = shaped.into_iter();
-    let Some((outer, _)) = it.next() else { return err("a face of the body has no edges") };
+    let Some((outer, _)) = it.next() else { return err("a face of the solid has no edges") };
     let holes = it.map(|(segs, walls)| (Loop2 { segs: joined_lines(segs.into_iter().map(|(seg, _)| seg), tol) }, walls)).collect();
     // The outline's corners, where its segments start (an arc's in quarter turns at most, so that
     // the corners alone still make an outline), each with the face along it.
@@ -534,15 +534,15 @@ fn without_chamfers(b: &Body, mut face: Face, g: usize, chamfers: &[Chamfer], to
             continue;
         };
         let Some(FaceSurface::Plane { normal: n, point: o }) = face_surface(b, other) else {
-            return err("the face across a chamfer picked as a bend is not flat");
+            return err("the face across a chamfer you chose as a bend isn't flat");
         };
         let m = face.pts.len();
         let along: Vec<usize> = (0..m).filter(|i| face.across.get(*i).copied().flatten() == Some(c.strip)).collect();
         let &[k] = along.as_slice() else {
-            return err("not supported yet: a chamfer picked as a bend that runs along a face more than once");
+            return err("a chamfer can't be a bend yet when it touches the same face more than once");
         };
         let (Some(&p0), Some(&q0)) = (face.pts.get(k), face.pts.get((k + 1) % m)) else { return err("a face of the sheet has no outline") };
-        let Some(e) = (q0 - p0).normalized() else { return err("a face of the sheet has an edge without length") };
+        let Some(e) = (q0 - p0).normalized() else { return err("a face of the sheet has an edge with no length") };
         // Each end of the edge slides along the straight edge on its other side, out to the
         // other plane.
         let slide = |corner: usize, before: usize, edge: usize| -> Option<Vec3> {
@@ -560,7 +560,7 @@ fn without_chamfers(b: &Body, mut face: Face, g: usize, chamfers: &[Chamfer], to
         let w = face.n.cross(e);
         let drop = |p: Vec3| -> Result<Vec3> {
             let s = (o - p).dot(n) / w.dot(n);
-            if s.is_finite() { Ok(p + w * s) } else { err("a face beside a chamfer picked as a bend does not reach the face across it") }
+            if s.is_finite() { Ok(p + w * s) } else { err("a face beside a chamfer you chose as a bend doesn't reach the face across it") }
         };
         let (next_across, next_round) = (face.across.get((k + 1) % m).copied().flatten(), face.round.get((k + 1) % m).copied().flatten());
         let start: Vec<(Vec3, Option<usize>)> = match slide(k, k + m - 1, k + m - 1) {
@@ -628,7 +628,7 @@ fn inset(pts: &[Vec2], by: &[f64], tol: f64) -> Result<(Vec<Vec2>, Vec<Option<us
     let (mut out, mut from) = (Vec::new(), Vec::new());
     for i in 0..n {
         let (Some((p0, d0)), Some((p1, d1))) = (moved(i + n - 1), moved(i)) else {
-            return err("a face of the sheet has an edge without length");
+            return err("a face of the sheet has an edge with no length");
         };
         let cross = d0.cross(d1);
         if cross.abs() > 1e-9 {
@@ -661,7 +661,7 @@ fn inset(pts: &[Vec2], by: &[f64], tol: f64) -> Result<(Vec<Vec2>, Vec<Option<us
         _ => true,
     });
     if !kept || signed_area(&out).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || polys_cross(&out, &out) {
-        return err("the bends' setbacks and the gaps at the cut edges use up an edge of a face");
+        return err("an edge is too short for its bends and the gaps at the cut edges. Use a smaller bend radius or gap");
     }
     Ok((out, from))
 }
@@ -838,7 +838,7 @@ fn join_runs(
     let (o, Some(d)) = (corner(first), (corner(first + 1) - corner(first)).normalized()) else { return err("a bend edge has no length") };
     let off = |p: Vec2| (p - o).cross(d).abs();
     if runs.iter().any(|j| off(corner(*j)) > tol || off(corner(j + 1)) > tol || (corner(j + 1) - corner(*j)).dot(d) <= 0.0) {
-        return err("not supported yet: a face of the sheet that meets a bend along edges not in one line");
+        return err("a face that meets a bend along edges that aren't in one line can't be converted yet");
     }
     let mut order = runs.clone();
     order.sort_by(|x, y| (corner(*x) - o).dot(d).total_cmp(&(corner(*y) - o).dot(d)));
@@ -851,7 +851,7 @@ fn join_runs(
         let mut j = (ja + 1) % m;
         while j != jb {
             if along(j) || segs.len() > m {
-                return err("not supported yet: a face of the sheet that meets a bend along edges out of order");
+                return err("a face that meets a bend along edges out of order can't be converted yet");
             }
             segs.extend(drawn_edge(trimmed, from, pts, round, j)?);
             gone[j] = true;
@@ -878,7 +878,7 @@ fn drawn_edge(trimmed: &[Vec2], from: &[Option<usize>], pts: &[Vec2], round: &[O
     let Some((i, (c, mid))) = arc else { return Ok(Some(Seg2::Line { a: snap(a), b: snap(b) })) };
     let (Some(&p), Some(&q)) = (pts.get(i), pts.get((i + 1) % n)) else { return Ok(None) };
     if a.dist(p) > 1e-6 || b.dist(q) > 1e-6 {
-        return err("not supported yet: a round edge of a face that ends at a bend or a cut edge of the sheet");
+        return err("a round edge that ends at a bend or a cut edge can't be converted yet");
     }
     let (start, r) = ((p - c).angle(), c.dist(p));
     let half = ((mid - c).angle() - start + PI).rem_euclid(TAU) - PI;
@@ -901,18 +901,18 @@ pub fn convert_body(
 ) -> Result<(SheetBody, Vec<String>)> {
     let at = |p| at(apply_point(body_to_world, p));
     if bends.is_empty() || bends.len() > MAX_BENDS {
-        return err(format!("pick 1…{MAX_BENDS} bend edges"));
+        return err(format!("choose 1 to {MAX_BENDS} bend edges"));
     }
     let rv = values(None)?;
     let (b, mesh) = (&mb.body, mb.mesh());
     let size = b.size();
     if !(size.is_finite() && size > 0.0) {
-        return err("the body has no size");
+        return err("the solid has no size");
     }
     // Points closer than `tol` are one corner; a pick lies within `near` of what it picks.
     let (tol, near) = ((size * 1e-6).max(1e-6), (size * 2e-3).max(1e-3));
     let Some((_, f0)) = nearest_face(mb, face).filter(|(d, _)| *d <= near) else {
-        return err(format!("no face of the body at the fixed face point {}", at(face)));
+        return err(format!("there's no face of the solid at {}. Choose the fixed face again", at(face)));
     };
     // The two faces along each bend edge, or on either side of each chamfer or bend cylinder
     // (with a bend cylinder its other skin's too).
@@ -933,12 +933,12 @@ pub fn convert_body(
         let edge = mesh.edges.iter().zip(&mesh.edge_faces).map(|(e, faces)| (dist(e), faces)).min_by(|x, y| x.0.total_cmp(&y.0));
         match edge.filter(|(d, _)| *d <= near).map(|(_, faces)| faces.as_slice()) {
             Some(&[x, y]) if x != y => picks.push((*p, (x as usize, y as usize))),
-            Some(_) => return err(format!("the edge at the bend point {} does not lie between two faces", at(*p))),
-            None => return err(format!("no edge of the body at the bend point {}", at(*p))),
+            Some(_) => return err(format!("the edge at {} isn't between two faces", at(*p))),
+            None => return err(format!("there's no edge of the solid at {}. Choose the bend again", at(*p))),
         }
     }
     if let Some((p, _)) = picks.iter().find(|(_, (x, y))| chamfers.iter().any(|c| c.strip == *x || c.strip == *y)) {
-        return err(format!("the bend at {} is on a chamfer picked as a bend (pick the chamfer or its edges, not both)", at(*p)));
+        return err(format!("the bend at {} is on a chamfer you already chose as a bend. Choose either the chamfer or its edges", at(*p)));
     }
     let face_of = |f: usize| outline(b, &mesh, f, tol).and_then(|face| without_chamfers(b, face, f, &chamfers, tol));
     let fixed = face_of(f0).map_err(|e| DocError::Invalid(format!("the fixed face can't be a face of the sheet: {e}")))?;
@@ -962,7 +962,7 @@ pub fn convert_body(
     // bend radius of `Thickness`, the gap, the reliefs) follow the walls', not the rule's own.
     let rv = if shell.is_some() { values(Some(t))? } else { rv };
     if !(rv.gap >= 0.0 && rv.bend_radius >= 0.0) {
-        return err("the rule's gap and bend radius must not be negative");
+        return err("the gap and the bend radius can't be negative");
     }
     let r = rv.bend_radius;
     let joined = |x: usize, y: usize| {
@@ -994,14 +994,14 @@ pub fn convert_body(
                 if seen.parent == Some(from) || panels.get(&from).is_some_and(|k| k.parent == Some(to)) {
                     continue;
                 }
-                return err(format!("the bend at {} closes a loop of bends (leave one of its edges unpicked: it is cut open)", at(p)));
+                return err(format!("the bend at {} closes a loop of bends. Leave out one of the edges, and it will be cut open", at(p)));
             }
             let child = face_of(to)
                 .map_err(|e| DocError::Invalid(format!("the face across the bend at {} can't be a face of the sheet: {e}", at(p))))?;
             let Some(parent) = panels.get(&from) else { continue };
             let theta = parent.face.n.dot(child.n).clamp(-1.0, 1.0).acos();
             if !(theta > 1e-6 && theta < std::f64::consts::PI - 1e-6) {
-                return err(format!("the faces at the bend at {} must meet at an angle between 0 and 180°", at(p)));
+                return err(format!("the faces at the bend at {} have to meet at an angle between 0 and 180°", at(p)));
             }
             // Up: the child rises on the material side of its parent, which is behind its face.
             let o = parent.face.pts.first().copied().unwrap_or_default();
@@ -1016,7 +1016,7 @@ pub fn convert_body(
         }
     }
     if let Some((p, _)) = todo.first() {
-        return err(format!("the bend at {} does not connect to the fixed face through the other bends", at(*p)));
+        return err(format!("the bend at {} isn't connected to the fixed face by the other bends", at(*p)));
     }
     // The flat frame: on the fixed face, x along its longest edge, z into the material.
     let Some(base) = panels.get(&f0) else { return err("fixed face") };
@@ -1075,7 +1075,7 @@ pub fn convert_body(
         for (i, p) in panel.face.pts.iter().enumerate() {
             let q = apply_point(&inv, *p);
             if q.z.is_nan() || tol.is_nan() || q.z.abs() > tol {
-                return err(format!("the face at {} does not lie where its bend puts it ({:.6} mm off)", at(*p), q.z));
+                return err(format!("the face at {} doesn't lie where its bend puts it ({:.6} mm off)", at(*p), q.z));
             }
             pts.push(Vec2::new(q.x, q.y));
             let e = panel.face.pts.get((i + 1) % n).and_then(|b| (*b - *p).normalized()).unwrap_or(Vec3::X);
@@ -1152,18 +1152,16 @@ pub fn convert_body(
                 let ring = cut.outer.polyline(1e-3);
                 if !ring.iter().all(|q| bound.contains(*q)) || polys_cross(&bound, &ring) {
                     let kind = if through { "hole" } else { "pocket" };
-                    return err(format!("not supported yet: the {kind} at {} reaches into a bend (cut it after converting)", at(p)));
+                    return err(format!("the {kind} at {} reaches into a bend, which isn't supported yet. Cut it after converting", at(p)));
                 }
                 if through {
                     sh.holes.push(cut);
                     continue;
                 }
-                let pocket = |why: &str| {
-                    err(format!("not supported yet: the pocket at {} in a face of the sheet {why} (cut it after converting)", at(p)))
-                };
+                let pocket = |why: &str| err(format!("the pocket at {} {why}, which isn't supported yet. Cut it after converting", at(p)));
                 let eps = t * 1e-3;
                 if reach > t / 2.0 + eps {
-                    return pocket(&format!("ends {reach:.3} deep, more than half the sheet's {t:.3}"));
+                    return pocket(&format!("is {reach:.3} mm deep, more than half of the sheet's {t:.3} mm"));
                 }
                 if deepest - reach > eps {
                     return pocket("has walls of more than one depth");
@@ -1214,7 +1212,7 @@ pub fn convert_body(
                 (0..m).filter(|j| from.get(*j).copied().flatten().and_then(|i| across.get(i).copied().flatten()) == Some(g)).collect();
             let (a, b) = match runs.as_slice() {
                 &[j] => (trimmed.get(j).copied().map(snap), trimmed.get((j + 1) % m).copied().map(snap)),
-                _ => return err("not supported yet: two faces of the sheet that meet along more than one edge"),
+                _ => return err("two faces that meet along more than one edge can't be converted yet"),
             };
             let (Some(a), Some(b)) = (a, b) else { continue };
             let Some(d) = (b - a).normalized() else { return err("a bend edge has no length") };

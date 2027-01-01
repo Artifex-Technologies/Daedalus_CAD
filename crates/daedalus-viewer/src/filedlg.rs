@@ -32,14 +32,14 @@ impl Purpose {
         match self {
             Purpose::Open => "Open",
             Purpose::SaveAs(_) => "Save",
-            Purpose::Copy => "Save Copy",
+            Purpose::Copy => "Save copy",
             Purpose::Import => "Import",
             Purpose::Export => "Export",
-            Purpose::Texture => "Texture",
+            Purpose::Texture => "Choose texture",
             Purpose::Step => "Export STEP for Fabrication",
             Purpose::PartStep => "Export STEP",
             Purpose::FlatDxf => "Export flat pattern",
-            Purpose::BendTable => "Bend table",
+            Purpose::BendTable => "Choose bend table",
             Purpose::CalculixDeck => "Export for CalculiX",
         }
     }
@@ -150,7 +150,7 @@ impl FileDialog {
             }
             Err(e) => {
                 self.entries.clear();
-                self.error = Some(format!("This folder cannot be read: {e}"));
+                self.error = Some(format!("Couldn't open this folder: {}.", daedalus_io::io_reason(&e)));
             }
         }
     }
@@ -231,15 +231,18 @@ impl FileDialog {
                 // this browser has no list of formats: the name's ending chooses one
                 if let Purpose::SaveAs(f) = self.purpose {
                     ui.label(
-                        egui::RichText::new(format!("{}. Another ending saves in that format; .ddls keeps everything.", f.label()))
-                            .weak()
-                            .small(),
+                        egui::RichText::new(format!(
+                            "{}. For another format, change the file extension. Only .ddls keeps everything.",
+                            f.label()
+                        ))
+                        .weak()
+                        .small(),
                     );
                 }
                 if let Some(p) = &self.confirm_replace {
                     ui.colored_label(
                         egui::Color32::from_rgb(190, 110, 0),
-                        format!("{} already exists. Press Replace to overwrite it.", p.file_name().unwrap_or_default().to_string_lossy()),
+                        format!("{} already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy()),
                     );
                 }
                 ui.horizontal(|ui| {
@@ -261,7 +264,7 @@ impl FileDialog {
                     } else if self.purpose.writes() && path.exists() && self.confirm_replace.as_ref() != Some(&path) {
                         self.confirm_replace = Some(path);
                     } else if !self.purpose.writes() && !path.is_file() {
-                        self.error = Some(format!("There is no file {}.", path.display()));
+                        self.error = Some(format!("Couldn't find {}.", path.display()));
                     } else {
                         outcome = Some(Outcome::Chosen(path));
                     }

@@ -45,7 +45,7 @@ pub fn layers(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     ui.add_space(6.0);
     panel_head(ui, "Layers", UiAction::Layers, actions);
     let mut by_layer = v.color_by_layer;
-    if ui.checkbox(&mut by_layer, "Colour by Layer").on_hover_text("Draw each face in its layer's colour").clicked() {
+    if ui.checkbox(&mut by_layer, "Color by Layer").on_hover_text("Draw each face in its layer's color").clicked() {
         actions.push(UiAction::ColorByLayer);
     }
     let row = picked(ui, "layer-row").filter(|&r| r < v.layers.len());
@@ -57,11 +57,14 @@ pub fn layers(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
                     actions.push(UiAction::LayerVisible(i, on));
                 }
                 let mut rgb = *color;
-                if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).on_hover_text("Its colour with Colour by Layer").changed() {
+                if egui::color_picker::color_edit_button_srgb(ui, &mut rgb)
+                    .on_hover_text("The layer's color, shown with Color by Layer")
+                    .changed()
+                {
                     actions.push(UiAction::LayerColor(i, rgb));
                 }
                 let current = i == v.current_layer;
-                if ui.selectable_label(current, if current { "●" } else { "○" }).on_hover_text("New geometry goes on this layer").clicked()
+                if ui.selectable_label(current, if current { "●" } else { "○" }).on_hover_text("Put new geometry on this layer").clicked()
                 {
                     actions.push(UiAction::LayerCurrent(i));
                 }
@@ -79,10 +82,14 @@ pub fn layers(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
             actions.push(UiAction::LayerAdd);
         }
         let movable = row.is_some_and(|r| r != 0);
-        if ui.add_enabled(movable, egui::Button::new("Rename")).on_hover_text("Rename the layer picked").clicked() {
+        if ui.add_enabled(movable, egui::Button::new("Rename")).on_hover_text("Rename the selected layer").clicked() {
             actions.push(UiAction::LayerRename(row.unwrap_or(0)));
         }
-        if ui.add_enabled(movable, egui::Button::new("Delete")).on_hover_text("What is on it moves to Layer0").clicked() {
+        if ui
+            .add_enabled(movable, egui::Button::new("Delete"))
+            .on_hover_text("Delete the selected layer. Everything on it moves to Layer0.")
+            .clicked()
+        {
             actions.push(UiAction::LayerDelete(row.unwrap_or(0)));
             pick(ui, "layer-row", None);
         }
@@ -106,7 +113,7 @@ pub fn scene_tabs(ctx: &egui::Context, scenes: &[String], now: Option<usize>, ac
                     actions.push(UiAction::SceneGo(i));
                 }
                 r.context_menu(|ui| {
-                    if ui.button("Update").on_hover_text("Save the view, the layers that are on and the style over it").clicked() {
+                    if ui.button("Update").on_hover_text("Replace this scene with the current view, visible layers, and style").clicked() {
                         actions.push(UiAction::SceneUpdate(i));
                         ui.close_menu();
                     }
@@ -143,7 +150,7 @@ pub fn scenes(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     panel_head(ui, "Scenes", UiAction::Scenes, actions);
     let row = picked(ui, "scene-row").filter(|&r| r < v.scenes.len());
     if v.scenes.is_empty() {
-        ui.label(RichText::new("No scenes saved").weak());
+        ui.label(RichText::new("No scenes yet").weak());
     }
     egui::ScrollArea::vertical().id_salt("scenes").max_height(200.0).show(ui, |ui| {
         for (i, name) in v.scenes.iter().enumerate() {
@@ -159,10 +166,14 @@ pub fn scenes(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     ui.separator();
     let name = name_box(ui, "scene");
     name_buttons(ui, v.text_out, name, actions, |ui, actions| {
-        if ui.button("Add").on_hover_text("Save the view, the layers that are on and the style").clicked() {
+        if ui.button("Add").on_hover_text("Save the current view, visible layers, and style").clicked() {
             actions.push(UiAction::SceneAdd);
         }
-        if ui.add_enabled(row.is_some(), egui::Button::new("Update")).on_hover_text("Save them over the scene picked").clicked() {
+        if ui
+            .add_enabled(row.is_some(), egui::Button::new("Update"))
+            .on_hover_text("Replace the selected scene with the current view, visible layers, and style")
+            .clicked()
+        {
             actions.push(UiAction::SceneUpdate(row.unwrap_or(0)));
         }
         if ui.add_enabled(row.is_some(), egui::Button::new("Rename")).clicked() {

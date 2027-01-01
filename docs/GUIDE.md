@@ -38,7 +38,7 @@ Laid out like SketchUp: menus and toolbar on top, hints and the Measurements box
   hidden as Hide hides it (not drawn, picked or snapped to, still part of its solid for the Solid Tools and the Stress
   Test; `.ddls`, DXF and STEP keep it, on its layer switched off, and other formats leave it out) but View > Hidden Geometry
   does not show it; a group or component on a layer that is off cannot be opened, and one open is
-  closed when its layer goes off. Each layer has a colour (the swatch on its row); View > Colour by Layer (or the switch
+  closed when its layer goes off. Each layer has a colour (the swatch on its row); View > Color by Layer (or the switch
   in the panel) draws every face in its layer's colour, and what is on Layer0 inside a group in the group's layer's colour,
   as SketchUp's Color by tag. A face Push/Pull moves or stretches keeps its layer, as does an edge it stretches, in both
   pieces where it is cut (a block's foot pushed past the edge of the slab under it), and so does a face it cuts in two

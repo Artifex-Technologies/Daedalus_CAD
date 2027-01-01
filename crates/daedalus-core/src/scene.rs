@@ -983,11 +983,11 @@ impl Tally {
     fn check(&self) -> Result<(), String> {
         if self.copies > MAX_PLACED_COPIES {
             return Err(format!(
-                "the model places more than {MAX_PLACED_COPIES} copies of its groups and components (copies nested inside copies multiply)"
+                "the model has more than {MAX_PLACED_COPIES} copies of its groups and components, counting copies inside copies"
             ));
         }
         if self.vertices > MAX_PLACED_VERTICES {
-            return Err(format!("the model holds more than {MAX_PLACED_VERTICES} vertices once every copy is put in place"));
+            return Err(format!("the model has more than {MAX_PLACED_VERTICES} corners, counting every copy"));
         }
         Ok(())
     }
@@ -1244,6 +1244,6 @@ mod tests {
         let mut big = chain(1, false);
         big.defs[0].ctx.mesh.positions = vec![[0.0; 3]; 100];
         big.root.instances = vec![big.root.instances[0]; MAX_PLACED_VERTICES / 100 + 1];
-        assert!(big.check_placed().unwrap_err().contains("vertices"));
+        assert!(big.check_placed().unwrap_err().contains("corners"));
     }
 }

@@ -154,7 +154,7 @@ impl std::fmt::Display for SketchError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             SketchError::Conflict(ids) => {
-                write!(f, "These constraints cannot all hold:")?;
+                write!(f, "These constraints can't all be true:")?;
                 for id in ids {
                     write!(f, " #{}", id.0)?;
                 }
@@ -311,8 +311,9 @@ impl Sketch {
     /// Gives a dimension a new value (see [`Constraint`]) and solves the sketch for it.
     pub fn set_dimension(&mut self, id: ConstraintId, value: &str) -> Result<(), SketchError> {
         let mut new = self.clone();
-        let (_, c) = new.constraints.iter_mut().find(|(i, _)| *i == id).ok_or(SketchError::Invalid("there is no such constraint"))?;
-        *c.dimension_mut().ok_or(SketchError::Invalid("that constraint is not a dimension"))? = value.to_string();
+        let (_, c) =
+            new.constraints.iter_mut().find(|(i, _)| *i == id).ok_or(SketchError::Invalid("that constraint isn't in this sketch"))?;
+        *c.dimension_mut().ok_or(SketchError::Invalid("that constraint isn't a dimension"))? = value.to_string();
         self.settle(new, &[], None)
     }
 
@@ -322,7 +323,7 @@ impl Sketch {
         let mut chars = name.chars();
         let word = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(|c| c.is_alphanumeric() || c == '_');
         if !word || name.eq_ignore_ascii_case("pi") {
-            return Err(SketchError::Invalid("a parameter's name is a word of letters, digits and _, starting with a letter"));
+            return Err(SketchError::Invalid("a parameter name starts with a letter and has only letters, digits, and _"));
         }
         let mut new = self.clone();
         // as the evaluator looks names up
@@ -341,7 +342,7 @@ impl Sketch {
     /// Drags a point to `to` and solves the sketch around it: held there when the constraints let it be there, otherwise
     /// as near as they let it, the rest of the sketch staying as near where it was as it can.
     pub fn drag(&mut self, p: PointId, to: [f64; 2]) -> Result<(), SketchError> {
-        let i = *self.points.get(p.0).ok_or(SketchError::Invalid("that point is not in this sketch"))?;
+        let i = *self.points.get(p.0).ok_or(SketchError::Invalid("that point isn't in this sketch"))?;
         let mut new = self.clone();
         new.x[i] = to[0];
         new.x[i + 1] = to[1];
@@ -463,7 +464,7 @@ impl Sketch {
     /// Refuses a constraint that names what this sketch does not have, or an end of a full circle.
     fn check(&self, c: &Constraint) -> Result<(), SketchError> {
         let (pts, lines, circles) = c.names();
-        let missing = || SketchError::Invalid("the constraint names something not in this sketch");
+        let missing = || SketchError::Invalid("the constraint uses something that isn't in this sketch");
         let circle = |k: CircleId| self.circles.get(k.0).ok_or_else(missing);
         for p in pts {
             match p {
@@ -472,7 +473,7 @@ impl Sketch {
                 }
                 Pt::Start(k) | Pt::End(k) => {
                     if circle(k)?.angles.is_none() {
-                        return Err(SketchError::Invalid("a full circle has no ends: only an arc's can be used"));
+                        return Err(SketchError::Invalid("a full circle has no ends. Use an arc instead"));
                     }
                 }
             }
@@ -492,7 +493,7 @@ impl Sketch {
         let attrs: Vec<dynamic::Attribute> =
             self.parameters.iter().map(|p| dynamic::Attribute { name: p.name.clone(), formula: p.formula.clone(), label: None }).collect();
         let known = dynamic::evaluate(&attrs, &HashMap::new()).map_err(SketchError::Value)?;
-        let mut look = |n: &str| known.get(n).cloned().ok_or(format!("there is no parameter called {n}"));
+        let mut look = |n: &str| known.get(n).cloned().ok_or(format!("there's no parameter called {n}"));
         self.constraints
             .iter()
             .map(|(_, c)| {
@@ -501,7 +502,7 @@ impl Sketch {
                 match c {
                     Constraint::Angle(..) => Ok(v.to_radians()),
                     _ if v > 0.0 => Ok(v),
-                    _ => Err(SketchError::Value(format!("The dimension {text}: a size must be more than zero"))),
+                    _ => Err(SketchError::Value(format!("The dimension {text}: a size has to be more than 0"))),
                 }
             })
             .collect()

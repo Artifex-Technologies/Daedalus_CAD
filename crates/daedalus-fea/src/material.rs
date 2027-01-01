@@ -73,13 +73,13 @@ impl Material {
     /// Whether the numbers can be solved with (positive stiffness, Poisson's ratio below 0.5).
     pub fn check(&self) -> Result<(), String> {
         if self.youngs_modulus.is_nan() || self.youngs_modulus <= 0.0 {
-            return Err("the material's Young's modulus must be above zero".into());
+            return Err("the material's Young's modulus has to be more than 0".into());
         }
         if !(self.poissons_ratio > -0.99 && self.poissons_ratio < 0.49) {
-            return Err("the material's Poisson's ratio must be between -0.99 and 0.49".into());
+            return Err("the material's Poisson's ratio has to be between -0.99 and 0.49".into());
         }
         if self.yield_strength.is_nan() || self.yield_strength <= 0.0 {
-            return Err("the material's yield strength must be above zero".into());
+            return Err("the material's yield strength has to be more than 0".into());
         }
         Ok(())
     }
@@ -87,7 +87,7 @@ impl Material {
     /// Whether heat can be worked out with it: a conductivity, and for heat over time a density and specific heat.
     pub fn check_heat(&self, over_time: bool) -> Result<(), String> {
         if !(self.conductivity > 0.0 && self.conductivity.is_finite()) {
-            return Err("the material's thermal conductivity must be above zero".into());
+            return Err("the material's thermal conductivity has to be above zero".into());
         }
         if over_time && !(self.density > 0.0 && self.density.is_finite() && self.specific_heat > 0.0 && self.specific_heat.is_finite()) {
             return Err("heat over time needs the material's density and specific heat above zero".into());

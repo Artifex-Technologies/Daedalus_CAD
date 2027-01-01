@@ -21,11 +21,11 @@ impl MeshImporter for Ply {
     fn import(&self, bytes: &[u8]) -> Result<Mesh, IoError> {
         let ply = parse(bytes)?;
         if ply.faces.is_empty() && ply.face_records > 0 {
-            return Err(IoError::Parse("none of the PLY file's faces has three different corners".into()));
+            return Err(IoError::Parse("the PLY file has no face with three different corners".into()));
         }
         if ply.faces.is_empty() {
             return Err(IoError::Unsupported(
-                "the PLY file holds points and no faces: a point cloud, which Daedalus does not open as a model".into(),
+                "the PLY file is a point cloud, with points but no faces, so it can't be opened as a model".into(),
             ));
         }
         let mut mesh = Mesh { positions: ply.cloud.positions, faces: ply.faces, ..Mesh::default() };
@@ -121,14 +121,14 @@ struct Header {
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
 fn header(bytes: &[u8]) -> Result<Header, IoError> {
-    let bad = |what: String| IoError::Parse(format!("PLY header: {what}"));
+    let bad = |what: String| IoError::Parse(format!("the start of the PLY file can't be read ({what})"));
     let first = if bytes.starts_with(BOM) { BOM.len() } else { 0 };
     let (mut at, mut format, mut elements) = (first, None, Vec::<Element>::new());
     loop {
         let end = bytes[at..].iter().position(|&b| b == b'\n').map(|e| at + e).ok_or_else(|| bad("no end_header line".into()))?;
-        let line = std::str::from_utf8(&bytes[at..end]).map_err(|_| bad("a line that is not text".into()))?.trim();
+        let line = std::str::from_utf8(&bytes[at..end]).map_err(|_| bad("a line that isn't text".into()))?.trim();
         if at == first && line != "ply" {
-            return Err(IoError::Parse("not a PLY file (its first line is not \"ply\")".into()));
+            return Err(IoError::Parse("not a PLY file (its first line isn't \"ply\")".into()));
         }
         at = end + 1;
         let mut words = line.split_ascii_whitespace();
@@ -173,11 +173,11 @@ enum Body<'a> {
 
 impl Body<'_> {
     fn next(&mut self, ty: Scalar) -> Result<f64, IoError> {
-        let ended = || IoError::Parse("the PLY file ends before its data does".into());
+        let ended = || IoError::Parse("the PLY file is cut off".into());
         match self {
             Body::Text(words) => {
                 let w = words.next().ok_or_else(ended)?;
-                w.parse().map_err(|_| IoError::Parse(format!("not a number in the PLY data: {w}")))
+                w.parse().map_err(|_| IoError::Parse(format!("the PLY file has {w} where a number should be")))
             }
             Body::Binary { bytes, at, big_endian } => {
                 let size = ty.size();
@@ -208,7 +208,7 @@ impl Body<'_> {
         if x >= 0.0 && x <= f64::from(u32::MAX) && x.fract() == 0.0 {
             Ok(x as u32)
         } else {
-            Err(IoError::Parse(format!("{x} in the PLY data where a count or an index goes")))
+            Err(IoError::Parse(format!("the PLY file has {x} where a whole number should be")))
         }
     }
 
@@ -281,7 +281,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, IoError> {
     let h = header(bytes)?;
     let mut body = match h.format {
         Format::Ascii => Body::Text(
-            std::str::from_utf8(&bytes[h.body..]).map_err(|_| IoError::Parse("the PLY data is not text".into()))?.split_ascii_whitespace(),
+            std::str::from_utf8(&bytes[h.body..]).map_err(|_| IoError::Parse("the PLY data isn't text".into()))?.split_ascii_whitespace(),
         ),
         f => Body::Binary { bytes, at: h.body, big_endian: f == Format::BigEndian },
     };
@@ -376,10 +376,10 @@ fn parse(bytes: &[u8]) -> Result<Parsed, IoError> {
     }
     let n = cloud.positions.len();
     if let Some(&i) = faces.iter().flatten().find(|&&i| i as usize >= n) {
-        return Err(IoError::Parse(format!("a PLY face names vertex {i}, of {n}")));
+        return Err(IoError::Parse(format!("a face in the PLY file uses vertex {i}, but there are only {n}")));
     }
     if !cloud.positions.iter().flatten().all(|c| c.is_finite()) {
-        return Err(IoError::Parse("a point in the file is not a finite number (NaN or an infinity)".into()));
+        return Err(IoError::Parse("a point in the file isn't a valid number".into()));
     }
     Ok(Parsed { cloud, faces, face_colours, face_records })
 }
@@ -552,7 +552,7 @@ mod tests {
         let mesh = ply(&["6 0 1 2 0 3 4", "4 0 1 0 2", "5 1 1 2 3 1"]).unwrap();
         assert_eq!(mesh.faces, vec![vec![0, 1, 2], vec![0, 3, 4], vec![1, 2, 3]], "a spike of no area is no face");
         let Err(IoError::Parse(e)) = ply(&["3 0 0 1", "4 0 1 0 2"]) else { panic!("faces of fewer than three corners are none") };
-        assert!(e.contains("none of the PLY file's faces has three different corners"), "{e}");
+        assert!(e.contains("the PLY file has no face with three different corners"), "{e}");
     }
 
     #[test]
@@ -610,12 +610,12 @@ mod tests {
         refused(ok.replace("format ascii", "format utf16").as_bytes(), "unknown format");
         refused(ok.replace("property float x", "property quad x").as_bytes(), "unknown type");
         refused(ok.replace("property float x\n", "").as_bytes(), "no x, y and z");
-        refused(ok.replace("element vertex 4", "element vertex 5").as_bytes(), "ends before its data");
-        refused(ok.replace("\n3 0 1 2 7", "\n3 0 1 9 7").as_bytes(), "names vertex 9, of 4");
-        refused(ok.replace("\n0 0 0 255", "\nnan 0 0 255").as_bytes(), "not a finite number");
-        refused(ok.replace("\n0 0 0 255", "\nzero 0 0 255").as_bytes(), "not a number");
-        refused(ok.replace("\n3 0 1 2 7", "\n-3 0 1 2 7").as_bytes(), "count or an index");
+        refused(ok.replace("element vertex 4", "element vertex 5").as_bytes(), "is cut off");
+        refused(ok.replace("\n3 0 1 2 7", "\n3 0 1 9 7").as_bytes(), "uses vertex 9, but there are only 4");
+        refused(ok.replace("\n0 0 0 255", "\nnan 0 0 255").as_bytes(), "isn't a valid number");
+        refused(ok.replace("\n0 0 0 255", "\nzero 0 0 255").as_bytes(), "where a number should be");
+        refused(ok.replace("\n3 0 1 2 7", "\n-3 0 1 2 7").as_bytes(), "where a whole number should be");
         let bytes = binary(false);
-        refused(&bytes[..bytes.len() - 3], "ends before its data");
+        refused(&bytes[..bytes.len() - 3], "is cut off");
     }
 }

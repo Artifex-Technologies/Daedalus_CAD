@@ -18,7 +18,7 @@ pub fn load_raster(path: &Path) -> Result<Raster, IoError> {
     if is_psd {
         let bytes = std::fs::read(path)?;
         return psd_raster(&bytes)
-            .ok_or_else(|| IoError::Unsupported("a PSD whose composite is not whole, or not 8-bit RGB or greyscale, raw or RLE".into()));
+            .ok_or_else(|| IoError::Unsupported("only 8-bit RGB or grayscale PSD files with a full preview image are supported".into()));
     }
     let img = image::open(path).map_err(|e| IoError::Parse(e.to_string()))?.into_rgba8();
     Ok(Raster { width: img.width(), height: img.height(), rgba8: img.into_raw() })

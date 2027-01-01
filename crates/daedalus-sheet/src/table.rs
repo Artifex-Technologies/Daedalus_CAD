@@ -89,11 +89,11 @@ fn k_value(text: &str, thickness: f64, radius: f64) -> Result<f64, String> {
     for (tag, from) in [("bd", k_from_deduction as fn(f64, f64, f64) -> f64), ("ba", k_from_allowance)] {
         if let Some(rest) = lower.strip_prefix(tag) {
             let rest = rest.trim_start_matches([' ', '=', ':']);
-            let v = length(&t[t.len() - rest.len()..]).ok_or_else(|| format!("{} {:?} is not a length", tag.to_uppercase(), rest))?;
+            let v = length(&t[t.len() - rest.len()..]).ok_or_else(|| format!("{} {rest} isn't a length", tag.to_uppercase()))?;
             return Ok(from(thickness, radius, v));
         }
     }
-    t.parse::<f64>().map_err(|_| format!("{t:?} is not a K-factor (a number, or BD or BA and a length)"))
+    t.parse::<f64>().map_err(|_| format!("{t} isn't a K-factor. Use a number, or BD or BA with a length"))
 }
 
 /// The rows of a bend table, and what was passed over that looked like a row (line number and why).
@@ -114,23 +114,23 @@ pub fn read(text: &str) -> (Vec<TableRow>, Vec<String>) {
         let f = fields(line, sep);
         let at = |m: String| format!("line {}: {m}", n + 1);
         if f.len() < 4 {
-            skipped.push(at("needs four fields: material, thickness, inside radius, K-factor".into()));
+            skipped.push(at("it needs four fields: material, thickness, inside radius, and K-factor".into()));
             continue;
         }
         let (Some(thickness), Some(radius)) = (length(&f[1]), length(&f[2])) else {
             // a heading names its columns
             if !f[0].to_ascii_lowercase().contains("material") {
-                skipped.push(at(format!("the thickness {:?} or radius {:?} is not a length", f[1], f[2])));
+                skipped.push(at(format!("the thickness \"{}\" or the radius \"{}\" isn't a length", f[1], f[2])));
             }
             continue;
         };
         if f[0].is_empty() || thickness <= 0.0 {
-            skipped.push(at("a material and a thickness over 0 are needed".into()));
+            skipped.push(at("it needs a material and a thickness of more than 0".into()));
             continue;
         }
         match k_value(&f[3], thickness, radius) {
             Ok(k) if k > 0.0 && k <= 1.0 => rows.push(TableRow { material: f[0].clone(), thickness, radius, k_factor: k }),
-            Ok(k) => skipped.push(at(format!("that makes a K-factor of {k:.3}, outside 0 to 1"))),
+            Ok(k) => skipped.push(at(format!("the K-factor would be {k:.3}, but it has to be between 0 and 1"))),
             Err(e) => skipped.push(at(e)),
         }
     }

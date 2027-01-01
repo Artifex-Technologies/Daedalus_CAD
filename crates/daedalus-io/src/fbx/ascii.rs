@@ -68,7 +68,7 @@ impl Lexer<'_> {
                 b'"' => {
                     let n = self.run(|c| c != b'"');
                     if self.at == self.text.len() {
-                        return Err(self.error("a string is not closed"));
+                        return Err(self.error("a string isn't closed"));
                     }
                     self.at += 1;
                     let s = &self.text[start + 1..start + 1 + n];
@@ -116,13 +116,13 @@ fn parse_number(lex: &Lexer, text: &str) -> Result<Number, IoError> {
     if let Ok(i) = text.parse::<i64>() {
         return Ok(Number::Whole(i));
     }
-    text.parse::<f64>().map(Number::Real).map_err(|_| lex.error(&format!("{text} is not a number")))
+    text.parse::<f64>().map(Number::Real).map_err(|_| lex.error(&format!("{text} isn't a number")))
 }
 
 /// The array after a `*`: its count (not trusted), then `{ a: ... }`.
 fn array(lex: &mut Lexer) -> Result<AttributeValue, IoError> {
     if !matches!(lex.next()?, Some(Token::Num(_))) || !matches!(lex.next()?, Some(Token::Open)) {
-        return Err(lex.error("an array is not `*count {`"));
+        return Err(lex.error("an array isn't `*count {`"));
     }
     let (mut ints, mut floats): (Vec<i64>, Option<Vec<f64>>) = (Vec::new(), None);
     let mut named = false;
@@ -213,7 +213,7 @@ fn embedded(tree: &mut Tree, node: NodeId) {
 /// Refuses a file whose header says it is older than version 7 (`version` its `FBXVersion` node).
 fn refuse_before_7(version: NodeHandle) -> Result<(), IoError> {
     if version.attributes().first().and_then(super::number).is_some_and(|v| v < 7000.0) {
-        return Err(IoError::Unsupported("FBX before version 7".into()));
+        return Err(IoError::Unsupported("FBX files older than version 7 aren't supported".into()));
     }
     Ok(())
 }
@@ -252,7 +252,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Tree, IoError> {
         }
     }
     if open.len() > 1 {
-        return Err(lex.error("a '{' is not closed"));
+        return Err(lex.error("a '{' isn't closed"));
     }
     Ok(tree)
 }

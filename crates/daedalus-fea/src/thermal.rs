@@ -119,13 +119,13 @@ impl TemperatureField {
     /// number.
     pub fn check(&self) -> Result<(), String> {
         if !(self.h > 0.0 && self.h.is_finite()) || self.origin.iter().any(|v| !v.is_finite()) {
-            return Err("the temperatures are not laid out on a grid".into());
+            return Err("the temperatures aren't laid out on a grid".into());
         }
         if self.values.len() != self.n.iter().product::<usize>() {
-            return Err("the temperatures do not fill their grid".into());
+            return Err("the temperatures don't fill their grid".into());
         }
         if self.values.iter().flatten().any(|v| !v.is_finite()) {
-            return Err("every temperature must be a number".into());
+            return Err("every temperature has to be a number".into());
         }
         Ok(())
     }
@@ -358,10 +358,10 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
             .chain(case.heat.iter().map(|h| h.power))
             .chain([case.generation]);
         if numbers.any(|v| !v.is_finite()) {
-            return Err(format!("{}: every temperature, film coefficient and heat must be a number", case.name));
+            return Err(format!("{}: every temperature, film coefficient, and heat has to be a number", case.name));
         }
         if case.convection.iter().any(|c| c.coefficient < 0.0) {
-            return Err(format!("{}: a film coefficient cannot be below zero", case.name));
+            return Err(format!("{}: a film coefficient can't be below zero", case.name));
         }
         if study.transient.is_none() && case.temperatures.is_empty() && !case.convection.iter().any(|c| c.coefficient > 0.0) {
             return Err(format!(
@@ -891,10 +891,10 @@ mod tests {
         assert_eq!(field.at([-30.0, 0.0, 0.0], 4.0), None, "far beyond it");
         assert!(field.check().is_ok());
         let flat = TemperatureField { h: 0.0, ..field.clone() };
-        assert!(flat.check().unwrap_err().contains("not laid out"));
+        assert!(flat.check().unwrap_err().contains("aren't laid out"));
         let short = TemperatureField { values: vec![Some(1.0); 11], ..field.clone() };
-        assert!(short.check().unwrap_err().contains("do not fill"));
+        assert!(short.check().unwrap_err().contains("don't fill"));
         let nan = TemperatureField { values: vec![Some(f64::NAN); 12], ..field };
-        assert!(nan.check().unwrap_err().contains("must be a number"));
+        assert!(nan.check().unwrap_err().contains("has to be a number"));
     }
 }

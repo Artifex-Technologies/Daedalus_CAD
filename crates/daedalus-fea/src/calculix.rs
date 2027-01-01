@@ -93,7 +93,7 @@ pub fn deck(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> 
     let filled = fill(&part, study.divisions, FINDING_SUPPORTS, progress)?;
     let sys = filled.system(&part, study)?;
     let steps = study.cases.iter().map(|c| Step::of(&filled, &sys, c)).collect::<Result<Vec<_>, String>>()?;
-    progress(0.5, "writing the deck");
+    progress(0.5, "Writing the CalculiX file");
     Ok(write(&filled, &sys, study, &steps))
 }
 
@@ -276,7 +276,7 @@ impl<'a> Folder<'a> {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("daedalus-calculix-{}-{stamp}-{n}", std::process::id()));
         // a new folder, never one that is there already
-        std::fs::create_dir(&dir).map_err(|e| format!("no folder for CalculiX's files: {e}"))?;
+        std::fs::create_dir(&dir).map_err(|e| format!("couldn't create a temporary folder ({e})"))?;
         s.files_out = true;
         Ok(Folder { dir, stop })
     }
@@ -294,23 +294,23 @@ impl Drop for Folder<'_> {
 fn solve(ccx: &Path, job: &str, case: &str, deck: &str, stop: &Stop) -> Result<String, String> {
     let folder = Folder::new(stop)?;
     let file = |name: String| folder.dir.join(name);
-    std::fs::write(file(format!("{job}.inp")), deck).map_err(|e| format!("the deck for CalculiX was not written: {e}"))?;
+    std::fs::write(file(format!("{job}.inp")), deck).map_err(|e| format!("couldn't write the file for CalculiX ({e})"))?;
     // what CalculiX says goes to a file: a pipe nobody reads while it works would fill up and hold it
     let said_to = file("ccx-output.txt".into());
-    let out = std::fs::File::create(&said_to).map_err(|e| format!("no file for what CalculiX says: {e}"))?;
-    let err = out.try_clone().map_err(|e| format!("no file for what CalculiX says: {e}"))?;
+    let out = std::fs::File::create(&said_to).map_err(|e| format!("couldn't create a temporary file ({e})"))?;
+    let err = out.try_clone().map_err(|e| format!("couldn't create a temporary file ({e})"))?;
     let mut command = Command::new(ccx);
     command.arg("-i").arg(job).current_dir(&folder.dir).stdin(Stdio::null()).stdout(out).stderr(err);
     // CalculiX solves on one thread unless told otherwise
     if std::env::var_os("OMP_NUM_THREADS").is_none() {
         command.env("OMP_NUM_THREADS", std::thread::available_parallelism().map_or(1, |n| n.get()).to_string());
     }
-    let mut child = command.spawn().map_err(|e| format!("CalculiX did not start: {e}"))?;
+    let mut child = command.spawn().map_err(|e| format!("couldn't start CalculiX ({e})"))?;
     let status = loop {
         let waited = if stop.lock().asked {
             Err(STOPPED.to_string())
         } else {
-            child.try_wait().map_err(|e| format!("CalculiX could not be followed: {e}"))
+            child.try_wait().map_err(|e| format!("couldn't check on CalculiX ({e})"))
         };
         match waited {
             Ok(Some(status)) => break status,
@@ -324,9 +324,9 @@ fn solve(ccx: &Path, job: &str, case: &str, deck: &str, stop: &Stop) -> Result<S
     };
     let said = said(&std::fs::read_to_string(&said_to).unwrap_or_default());
     if !status.success() {
-        return Err(format!("CalculiX stopped on {case}: {said}"));
+        return Err(format!("CalculiX stopped with an error on {case}: {said}"));
     }
-    std::fs::read_to_string(file(format!("{job}.frd"))).map_err(|_| format!("CalculiX wrote no results for {case}: {said}"))
+    std::fs::read_to_string(file(format!("{job}.frd"))).map_err(|_| format!("CalculiX didn't write results for {case}: {said}"))
 }
 
 /// What CalculiX said when it stopped: its error lines, or else the last lines it wrote.
@@ -335,7 +335,7 @@ fn said(text: &str) -> String {
     let errors: Vec<&str> = lines.iter().copied().filter(|l| l.contains("ERROR")).take(3).collect();
     let shown = if errors.is_empty() { lines[lines.len().saturating_sub(3)..].to_vec() } else { errors };
     if shown.is_empty() {
-        "it wrote nothing".into()
+        "it gave no reason".into()
     } else {
         shown.join(" / ")
     }
@@ -356,7 +356,7 @@ pub fn run(part: &Part, study: &Study, ccx: &Path, stop: &Stop, progress: &mut d
     let mut reports = Vec::with_capacity(many);
     for (k, step) in steps.iter().enumerate() {
         let case = step.case;
-        let label = if many > 1 { format!("{}: CalculiX is solving", case.name) } else { "CalculiX is solving".into() };
+        let label = if many > 1 { format!("{}: solving with CalculiX", case.name) } else { "Solving with CalculiX".into() };
         progress(0.08 + 0.92 * k as f32 / many as f32, &label);
         let deck = write(&filled, &sys, study, std::slice::from_ref(step));
         let text = solve(ccx, &format!("case{}", k + 1), &case.name, &deck, stop)?;
@@ -367,7 +367,7 @@ pub fn run(part: &Part, study: &Study, ccx: &Path, stop: &Stop, progress: &mut d
         solution.reaction = std::array::from_fn(|d| -(step.forces.iter().skip(d).step_by(3).sum::<f64>() + weight * g[d]));
         reports.push(filled.report(&sys, study, &case.name, solution));
     }
-    progress(1.0, "done");
+    progress(1.0, "Finished");
     Ok(reports)
 }
 
@@ -381,16 +381,16 @@ fn solution(frd: &Frd, filled: &Filled, sys: &System) -> Result<Solution, String
         if let Some(i) = id.checked_sub(1).filter(|i| *i < n) {
             let q = filled.grid.node_position(sys.nodes[i]);
             if (0..3).any(|a| (p[a] - q[a]).abs() > 1e-5 * q[a].abs() + 1e-3 * filled.grid.h) {
-                return Err(format!("node {id} of CalculiX's results is not where the deck has it"));
+                return Err(format!("node {id} in CalculiX's results isn't where it was in the study"));
             }
             placed[i] = true;
         }
     }
     if let Some(i) = placed.iter().position(|p| !p) {
-        return Err(format!("CalculiX's results leave out node {} of the deck", i + 1));
+        return Err(format!("CalculiX's results are missing node {}", i + 1));
     }
-    let disp = frd.last("DISP").ok_or("CalculiX's results hold no displacements")?;
-    let stress = frd.last("STRESS").ok_or("CalculiX's results hold no stresses")?;
+    let disp = frd.last("DISP").ok_or("CalculiX's results have no displacements")?;
+    let stress = frd.last("STRESS").ok_or("CalculiX's results have no stresses")?;
     // each node's numbers, in the order of `names`; every node of the deck must have them
     let per_node = |r: &FrdResult, names: &[&str]| -> Result<Vec<Vec<f64>>, String> {
         let c = r.columns(names)?;
@@ -401,7 +401,7 @@ fn solution(frd: &Frd, filled: &Filled, sys: &System) -> Result<Solution, String
             }
         }
         match out.iter().position(Vec::is_empty) {
-            Some(i) => Err(format!("CalculiX's {} results leave out node {}", r.name, i + 1)),
+            Some(i) => Err(format!("CalculiX's {} results are missing node {}", r.name, i + 1)),
             None => Ok(out),
         }
     };
@@ -414,7 +414,7 @@ fn solution(frd: &Frd, filled: &Filled, sys: &System) -> Result<Solution, String
         iterations: 0,
         converged: true,
         reaction: [0.0; 3],
-        notes: vec!["worked out by CalculiX (C3D8I bricks on the same cubes)".into()],
+        notes: vec!["solved in CalculiX with the same cubes (C3D8I bricks)".into()],
     })
 }
 
@@ -439,7 +439,7 @@ impl FrdResult {
     fn columns(&self, names: &[&str]) -> Result<Vec<usize>, String> {
         names
             .iter()
-            .map(|n| self.components.iter().position(|c| c == n).ok_or_else(|| format!("CalculiX's {} results hold no {n}", self.name)))
+            .map(|n| self.components.iter().position(|c| c == n).ok_or_else(|| format!("CalculiX's {} results have no {n}", self.name)))
             .collect()
     }
 }
@@ -459,7 +459,7 @@ struct Lines<'a> {
 
 impl<'a> Lines<'a> {
     fn bad(&self, what: &str) -> String {
-        format!("CalculiX's results are not readable (line {}: {what})", self.at)
+        format!("CalculiX's results can't be read (line {}: {what})", self.at)
     }
 
     /// The next line of a block and its key (`-1`, `-2`, ...): the block must not end before its `-3`.
@@ -467,23 +467,23 @@ impl<'a> Lines<'a> {
         let line = *self
             .lines
             .get(self.at)
-            .ok_or_else(|| format!("CalculiX's results are not readable (the file ends inside a block, after line {})", self.at))?;
+            .ok_or_else(|| format!("CalculiX's results can't be read because the file ends inside a block, after line {}", self.at))?;
         self.at += 1;
         if !line.is_ascii() || line.len() < 3 {
-            return Err(self.bad("not a line of a block"));
+            return Err(self.bad("it isn't part of a block"));
         }
         Ok((line, line[..3].trim()))
     }
 
     /// A line of numbers after its key: the node's number, `width` wide (blank on a line that goes on), then numbers twelve wide.
     fn numbers(&self, line: &str, width: usize) -> Result<(usize, Vec<f64>), String> {
-        let id = line.get(3..3 + width).ok_or_else(|| self.bad("too short"))?.trim();
-        let id = if id.is_empty() { 0 } else { id.parse().map_err(|_| self.bad("not a node number"))? };
+        let id = line.get(3..3 + width).ok_or_else(|| self.bad("it's too short"))?.trim();
+        let id = if id.is_empty() { 0 } else { id.parse().map_err(|_| self.bad("it has no node number"))? };
         let values = line.as_bytes()[(3 + width).min(line.len())..]
             .chunks(12)
             .map(|c| std::str::from_utf8(c).unwrap_or("").trim())
             .filter(|c| !c.is_empty())
-            .map(|c| c.parse::<f64>().map_err(|_| self.bad(&format!("{c:?} is not a number"))))
+            .map(|c| c.parse::<f64>().map_err(|_| self.bad(&format!("{c} isn't a number"))))
             .collect::<Result<_, _>>()?;
         Ok((id, values))
     }
@@ -494,8 +494,8 @@ fn width(head: &str, lines: &Lines) -> Result<usize, String> {
     match head.split_whitespace().last() {
         Some("0") => Ok(5),
         Some("1") => Ok(10),
-        Some("2") => Err(lines.bad("the results are binary; CalculiX writes them as text unless told otherwise")),
-        _ => Err(lines.bad("a block's form is not given")),
+        Some("2") => Err(lines.bad("the results are binary, not text")),
+        _ => Err(lines.bad("a block doesn't give its format")),
     }
 }
 
@@ -512,11 +512,11 @@ pub fn read_frd(text: &str) -> Result<Frd, String> {
                 match lines.next_in_block()? {
                     (line, "-1") => {
                         let (id, p) = lines.numbers(line, w)?;
-                        let [x, y, z] = p[..] else { return Err(lines.bad("a node has three coordinates")) };
+                        let [x, y, z] = p[..] else { return Err(lines.bad("a node needs three coordinates")) };
                         frd.nodes.push((id, [x, y, z]));
                     }
                     (_, "-3") => break,
-                    _ => return Err(lines.bad("not a node")),
+                    _ => return Err(lines.bad("it isn't a node")),
                 }
             }
         } else if key.starts_with("3C") {
@@ -539,7 +539,7 @@ pub fn read_frd(text: &str) -> Result<Frd, String> {
                     (line, "-1") => block.values.push(lines.numbers(line, w)?),
                     (line, "-2") => {
                         let more = lines.numbers(line, w)?.1;
-                        block.values.last_mut().ok_or_else(|| lines.bad("numbers before their node"))?.1.extend(more);
+                        block.values.last_mut().ok_or_else(|| lines.bad("there are numbers before their node"))?.1.extend(more);
                     }
                     (_, "-3") => break,
                     _ => {}
@@ -547,11 +547,7 @@ pub fn read_frd(text: &str) -> Result<Frd, String> {
             }
             let k = block.components.len();
             if let Some((id, v)) = block.values.iter().find(|(_, v)| v.len() < k) {
-                return Err(format!(
-                    "CalculiX's results are not readable ({} of node {id} has {} of its {k} numbers)",
-                    block.name,
-                    v.len()
-                ));
+                return Err(format!("CalculiX's results can't be read ({} of node {id} has {} of its {k} numbers)", block.name, v.len()));
             }
             frd.results.push(block);
         }
@@ -937,13 +933,13 @@ S
         s.fixed = vec![9];
         broken.push((part.clone(), s, "supports are too small"));
         let apart = two([[0.0; 3], [0.04, 0.01, 0.01]], [[0.06, 0.0, 0.0], [0.1, 0.01, 0.01]]);
-        broken.push((apart, Study { divisions: 10, ..study.clone() }, "a piece of the part is not held"));
+        broken.push((apart, Study { divisions: 10, ..study.clone() }, "isn't held by any support"));
         let mut s = study.clone();
         s.cases[0].loads[0].faces = vec![9];
-        broken.push((part.clone(), s, "the faces of load 1 of Tip load are too small"));
+        broken.push((part.clone(), s, "the faces of load 1 in Tip load are too small"));
         let mut s = study.clone();
         s.cases[0].loads[0].force[2] = f64::NAN;
-        broken.push((part.clone(), s, "Tip load: every force and the gravity must be numbers"));
+        broken.push((part.clone(), s, "Tip load: the forces and gravity have to be numbers"));
         // a temperature with a material that does not expand, and a heat study's temperatures for another shape
         let mut s = study.clone();
         s.cases[0].temperature = Some(Temperature::Uniform(70.0));
@@ -951,16 +947,16 @@ S
         let mut s = Study { material: study.material.clone().with_heat(50.0, 486.0, 12.0), ..study.clone() };
         let elsewhere = TemperatureField { origin: [1.0; 3], h: 0.01, n: [2, 2, 2], values: vec![Some(70.0); 8] };
         s.cases[1].temperature = Some(Temperature::Field(elsewhere));
-        broken.push((part.clone(), s, "Own weight: the temperatures do not cover the part"));
+        broken.push((part.clone(), s, "Own weight: the temperatures don't cover the part"));
         // sliding supports on a face the part does not have, on a slanted face (the part turned 30° about z), and only on
         // faces it could slide along
-        broken.push((part.clone(), Study { sliding: vec![42], ..study.clone() }, "face 42, which the part does not have"));
+        broken.push((part.clone(), Study { sliding: vec![42], ..study.clone() }, "face 42, which the part doesn't have"));
         let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
         let turned = Part {
             triangles: part.triangles.iter().map(|t| t.map(|p| [p[0] * c - p[1] * sn, p[0] * sn + p[1] * c, p[2]])).collect(),
             face_of: part.face_of.clone(),
         };
-        broken.push((turned, Study { sliding: vec![2], ..study.clone() }, "square to the x, y or z axis"));
+        broken.push((turned, Study { sliding: vec![2], ..study.clone() }, "square to the x, y, or z axis"));
         broken.push((part.clone(), Study { fixed: vec![], sliding: vec![0, 1], ..study.clone() }, "slide freely"));
         // a ccx that is not there: a study refused before CalculiX is started never finds out
         let ccx = Path::new("daedalus-no-ccx-here");
@@ -1177,17 +1173,17 @@ S
         let weight = 7850.0 * 4e-6 * 9.81;
         assert!((reports[1].reaction[2] - weight).abs() < 1e-9, "{:?}", reports[1].reaction);
         assert!(r.notes.iter().any(|n| n.contains("CalculiX")), "{:?}", r.notes);
-        assert!(seen.iter().any(|(_, w)| w.starts_with("Own weight: CalculiX")) && seen.last().unwrap().0 == 1.0);
+        assert!(seen.iter().any(|(_, w)| w.starts_with("Own weight: solving with CalculiX")) && seen.last().unwrap().0 == 1.0);
 
         // results that are not this deck's: a node somewhere else, a node left out of the displacements
         let mut moved = nodes.clone();
         moved[19][0] += 0.001;
         std::fs::write(&answer, results_file(&moved, &disp, &stress)).unwrap();
         let e = run(&part, &study, &ccx, &Stop::default(), &mut |_, _| {}).unwrap_err();
-        assert!(e.starts_with("Tip load:") && e.contains("node 20") && e.contains("not where the deck has it"), "{e}");
+        assert!(e.starts_with("Tip load:") && e.contains("node 20") && e.contains("isn't where it was in the study"), "{e}");
         std::fs::write(&answer, results_file(&nodes, &disp[..19], &stress)).unwrap();
         let e = run(&part, &study, &ccx, &Stop::default(), &mut |_, _| {}).unwrap_err();
-        assert!(e.contains("DISP results leave out node 20"), "{e}");
+        assert!(e.contains("DISP results are missing node 20"), "{e}");
 
         // a ccx that stops with an error: its message is passed on
         runnable_file(&ccx, "#!/bin/sh\necho ' *ERROR reading *CLOAD: no such node'\nexit 201\n");

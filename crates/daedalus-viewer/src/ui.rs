@@ -589,7 +589,11 @@ fn component_options(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>)
     ui.label(&dc.name);
     let offered: Vec<usize> = (0..dc.attrs.len()).filter(|&i| dc.attrs[i].0.label.is_some()).collect();
     if offered.is_empty() {
-        ui.label(egui::RichText::new("It offers no options (give an attribute a label in Component Attributes).").weak().small());
+        ui.label(
+            egui::RichText::new("This component has no options. To add one, give an attribute a label in Component Attributes.")
+                .weak()
+                .small(),
+        );
         return;
     }
     for i in offered {
@@ -648,8 +652,9 @@ fn component_attributes(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiActio
             if let Some((_, now)) = dc.attrs.get(k).filter(|(a, _)| a.formula.trim_start().starts_with('=')) {
                 r.on_hover_text(format!("= {now}"));
             }
-            ui.add(egui::TextEdit::singleline(label).desired_width(60.0)).on_hover_text("A label here shows it in Component Options");
-            if ui.small_button("×").on_hover_text("Take it away").clicked() {
+            ui.add(egui::TextEdit::singleline(label).desired_width(60.0))
+                .on_hover_text("Add a label to show this attribute in Component Options");
+            if ui.small_button("×").on_hover_text("Remove").clicked() {
                 gone = Some(k);
             }
             ui.end_row();
@@ -684,7 +689,7 @@ fn component_attributes(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiActio
         }
     });
     ui.label(
-        egui::RichText::new("X Y Z place it, LenX LenY LenZ size it, RotZ turns it; onClick: SET(\"Name\", value); ALTER(\"Name\", a, b)")
+        egui::RichText::new("X, Y, and Z set the position, LenX, LenY, and LenZ the size, and RotZ the rotation. onClick: SET(\"Name\", value); ALTER(\"Name\", a, b)")
             .weak()
             .small(),
     );
@@ -796,10 +801,10 @@ fn entity_info(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
                 group_paint(ui, v, paint.as_ref(), actions);
                 if *component {
                     let (mut g, mut c) = (*glue, *cut);
-                    let a = ui.checkbox(&mut g, "Glue to faces").on_hover_text("Moved, it stays on the face it sits on").clicked();
+                    let a = ui.checkbox(&mut g, "Glue to faces").on_hover_text("Keeps it on its face when you move it").clicked();
                     let b = ui
                         .checkbox(&mut c, "Cut opening")
-                        .on_hover_text("Cuts a hole in that face where it touches it, as a window in a wall")
+                        .on_hover_text("Cuts a hole in the face it sits on, like a window in a wall")
                         .clicked();
                     if a || b {
                         // cutting needs gluing; no glue, no cut
@@ -842,9 +847,7 @@ fn entity_info(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
                 row(ui, "Length", length);
                 if !*editable {
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("Pushed or pulled into walls: its segments and radius can no longer change.").weak().small(),
-                    );
+                    ui.label(egui::RichText::new("You can't change its segments or radius after using Push/Pull on it.").weak().small());
                 }
             }
         }
@@ -857,11 +860,11 @@ fn group_paint(ui: &mut egui::Ui, v: &UiView, paint: Option<&PaintInfo>, actions
     ui.horizontal(|ui| {
         ui.label(RichText::new("Paint").weak());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if paint.is_some() && ui.small_button("Clear").on_hover_text("Take its paint off").clicked() {
+            if paint.is_some() && ui.small_button("Clear").on_hover_text("Remove its paint").clicked() {
                 actions.push(UiAction::GroupPaintOff);
             }
             let mut rgb = paint.map_or(PICKER_START, |p| p.rgb);
-            if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).on_hover_text("Paint it a colour").changed() {
+            if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).on_hover_text("Choose a color").changed() {
                 actions.push(UiAction::GroupColor(rgb));
             }
             ui.label(paint.map_or("None", |p| p.name.as_str()));
@@ -911,12 +914,12 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                 // OBJ and STL do not say which way is up (DAE does, and is turned by itself); FBX does, and is read that way
                 // until a choice here overrides it
                 let (title, own) = if cfg!(feature = "fbx") {
-                    ("Up axis for OBJ, STL and FBX", Some(("The file's own (Z up if it names none)", daedalus_io::UpAxis::File)))
+                    ("Up axis for OBJ, STL, and FBX", Some(("From the file (Z up if it doesn't say)", daedalus_io::UpAxis::File)))
                 } else {
                     ("Up axis for OBJ and STL", None)
                 };
                 ui.menu_button(title, |ui| {
-                    let choices = own.into_iter().chain([("Z up", daedalus_io::UpAxis::Z), ("Y up (turned to Z up)", daedalus_io::UpAxis::Y)]);
+                    let choices = own.into_iter().chain([("Z up", daedalus_io::UpAxis::Z), ("Y up (converted to Z up)", daedalus_io::UpAxis::Y)]);
                     for (label, up) in choices {
                         // without FBX the file's own is Z up
                         let on = v.import_up == up || (own.is_none() && up == daedalus_io::UpAxis::Z && v.import_up == daedalus_io::UpAxis::File);
@@ -931,14 +934,14 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     ui.close_menu();
                 }
                 // not the same as saving as STEP (the whole model, for any CAD program): exact solids for a shop
-                let fabrication = "Exact solids for a fabrication shop: sheet-metal parts with true bends, other closed groups and components as solids; open surfaces and loose lines are left out. Save (STEP) keeps the whole model.";
+                let fabrication = "Exports exact solids for a fabrication shop: sheet-metal parts with true bends, and other closed groups and components. Open surfaces and loose lines are left out. To keep them, save the model as STEP.";
                 if ui.button("Export STEP for Fabrication…").on_hover_text(fabrication).clicked() {
                     actions.push(UiAction::ExportStep);
                     ui.close_menu();
                 }
                 ui.separator();
                 let mut print = v.print_open;
-                let ready = "Is the model ready for a 3D printer: the bed, the filament it takes, overhangs and thin walls; and on to the slicer";
+                let ready = "Check the bed size, filament, overhangs, and thin walls before you print";
                 if ui.checkbox(&mut print, "3D Print").on_hover_text(ready).clicked() {
                     actions.push(UiAction::PrintPanel);
                     ui.close_menu();
@@ -966,8 +969,8 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                 ui.menu_button("Mirror", |ui| {
                     let on = v.editable && v.has_selection;
                     for (copy, head) in [(false, "Flip"), (true, "Copy")] {
-                        for (axis, name) in ["Red", "Green", "Blue"].into_iter().enumerate() {
-                            let text = format!("{head} across {name} plane");
+                        for (axis, name) in ["red", "green", "blue"].into_iter().enumerate() {
+                            let text = format!("{head} across the {name} plane");
                             if ui.add_enabled(on, egui::Button::new(text)).clicked() {
                                 actions.push(UiAction::MirrorAxis(axis, copy));
                                 ui.close_menu();
@@ -1114,7 +1117,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     ui.close_menu();
                 }
                 let mut by_layer = v.color_by_layer;
-                if ui.checkbox(&mut by_layer, "Colour by Layer").clicked() {
+                if ui.checkbox(&mut by_layer, "Color by Layer").clicked() {
                     actions.push(UiAction::ColorByLayer);
                     ui.close_menu();
                 }
@@ -1140,7 +1143,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                 });
                 if !v.sections.is_empty() {
                     ui.menu_button("Active Cut", |ui| {
-                        if ui.radio(!v.sections.contains(&true), "None cuts").clicked() {
+                        if ui.radio(!v.sections.contains(&true), "None").clicked() {
                             actions.push(UiAction::ActiveSection(None));
                             ui.close_menu();
                         }
@@ -1171,7 +1174,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                     }
                 }
                 ui.separator();
-                ui.label(egui::RichText::new("Type any unit whatever is shown: 300mm, 1.2m, 4' 6\"").weak());
+                ui.label(egui::RichText::new("You can type lengths in any unit: 300mm, 1.2m, 4' 6\"").weak());
             });
             ui.menu_button("Draw", |ui| {
                 tool_items(ui, v, &[Tool::Line, Tool::Freehand], &mut actions);
@@ -1202,7 +1205,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                 });
                 tool_items(ui, v, &[Tool::Interact], &mut actions);
                 ui.menu_button("Sheet Metal", |ui| {
-                    if ui.add_enabled(v.editable && v.face_for_part, egui::Button::new("Make Sheet Metal Part…")).on_hover_text("Select one face first").clicked() {
+                    if ui.add_enabled(v.editable && v.face_for_part, egui::Button::new("Make Sheet Metal Part…")).on_hover_text("Select a single face first").clicked() {
                         actions.push(UiAction::SheetMetal);
                         ui.close_menu();
                     }
@@ -1307,7 +1310,7 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
 
     // Paint Bucket's colours, while it is the tool
     if v.tool == Tool::PaintBucket {
-        egui::Window::new("Colours").anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0]).resizable(false).collapsible(true).show(ctx, |ui| {
+        egui::Window::new("Colors").anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0]).resizable(false).collapsible(true).show(ctx, |ui| {
             const SWATCHES: [[u8; 3]; 16] = [
                 [196, 92, 64],
                 [214, 150, 60],
@@ -1352,9 +1355,9 @@ pub fn draw(ctx: &egui::Context, v: &UiView) -> Vec<UiAction> {
                 if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
                     actions.push(UiAction::PaintColor(Some(rgb)));
                 }
-                ui.label("Any colour");
+                ui.label("Any color");
             });
-            if ui.radio(v.paint_color.is_none() && v.paint_texture.is_none(), "Default (takes paint off)").clicked() {
+            if ui.radio(v.paint_color.is_none() && v.paint_texture.is_none(), "Default (no paint)").clicked() {
                 actions.push(UiAction::PaintColor(None));
             }
             ui.add_space(4.0);

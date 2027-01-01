@@ -142,7 +142,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                 }
             }
             let t: String = c[start..i].iter().collect();
-            out.push(Tok::Num(t.parse().map_err(|_| format!("{t} is not a number"))?));
+            out.push(Tok::Num(t.parse().map_err(|_| format!("{t} isn't a number"))?));
         } else if ch == '"' {
             let mut t = String::new();
             i += 1;
@@ -151,7 +151,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             if i >= c.len() {
-                return Err("a text has no closing \"".into());
+                return Err("some text has no closing \"".into());
             }
             i += 1;
             out.push(Tok::Str(t));
@@ -183,7 +183,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                 out.push(Tok::Op(ch.to_string()));
                 i += 1;
             } else {
-                return Err(format!("{ch} does not belong in a formula"));
+                return Err(format!("you can't use {ch} in a formula"));
             }
         }
     }
@@ -262,7 +262,7 @@ impl Parser<'_, '_> {
             a = Value::Num(if times {
                 a.num() * b
             } else if b == 0.0 {
-                return Err("a division by zero".into());
+                return Err("it divides by zero".into());
             } else {
                 a.num() / b
             });
@@ -303,12 +303,12 @@ impl Parser<'_, '_> {
                     self.at += 1;
                     return Ok(out);
                 }
-                _ => return Err("a function's values are not closed with )".into()),
+                _ => return Err("a function is missing its closing )".into()),
             }
         }
     }
     fn primary(&mut self) -> Result<Value, String> {
-        let t = self.peek().cloned().ok_or("the formula ends too soon")?;
+        let t = self.peek().cloned().ok_or("the formula isn't finished")?;
         self.at += 1;
         match t {
             Tok::Num(n) => Ok(Value::Num(n)),
@@ -316,7 +316,7 @@ impl Parser<'_, '_> {
             Tok::Open => {
                 let v = self.compare()?;
                 if self.peek() != Some(&Tok::Close) {
-                    return Err("a ( is not closed".into());
+                    return Err("a ( has no closing )".into());
                 }
                 self.at += 1;
                 Ok(v)
@@ -332,7 +332,7 @@ impl Parser<'_, '_> {
                 }
                 (self.look)(&n.to_lowercase())
             }
-            other => Err(format!("{other:?} cannot start a value")),
+            other => Err(format!("{other:?} can't start a value")),
         }
     }
 }
@@ -366,7 +366,7 @@ fn call(name: &str, a: &[Value]) -> Result<Value, String> {
         "ASIN" => n(0).asin().to_degrees(),
         "ACOS" => n(0).acos().to_degrees(),
         "ATAN" => n(0).atan().to_degrees(),
-        _ => return Err(format!("{name} is not a function Daedalus knows")),
+        _ => return Err(format!("there's no function called {name}")),
     }))
 }
 
@@ -406,7 +406,7 @@ pub fn number(text: &str, look: &mut Lookup) -> Result<f64, String> {
     };
     match v {
         Value::Num(n) if n.is_finite() => Ok(n),
-        _ => Err(format!("{t} is not a number")),
+        _ => Err(format!("{t} isn't a number")),
     }
 }
 
@@ -425,10 +425,10 @@ pub fn evaluate(attrs: &[Attribute], given: &HashMap<String, f64>) -> Result<Has
             return Ok(v.clone());
         }
         let Some(a) = attrs.iter().find(|a| a.name.to_lowercase() == name) else {
-            return given.get(name).map(|&n| Value::Num(n)).ok_or(format!("there is no attribute called {name}"));
+            return given.get(name).map(|&n| Value::Num(n)).ok_or(format!("there's no attribute called {name}"));
         };
         if busy.iter().any(|b| b == name) {
-            return Err(format!("{} refers back to itself", a.name));
+            return Err(format!("{} depends on itself", a.name));
         }
         busy.push(name.to_string());
         let v = match a.formula.trim().strip_prefix('=') {
@@ -464,25 +464,25 @@ pub fn on_click(attrs: &mut Vec<Attribute>, given: &HashMap<String, f64>) -> Res
         if action.is_empty() {
             continue;
         }
-        let open = action.find('(').ok_or(format!("{action} is not an action"))?;
+        let open = action.find('(').ok_or(format!("{action} isn't an action"))?;
         let verb = action[..open].trim().to_ascii_uppercase();
-        let inner = action[open + 1..].trim_end().strip_suffix(')').ok_or(format!("{action} is not closed with )"))?;
+        let inner = action[open + 1..].trim_end().strip_suffix(')').ok_or(format!("{action} is missing its closing )"))?;
         let parts = split_top(inner, ',');
         let target = parts
             .first()
             .map(|t| t.trim().trim_matches('"').to_string())
             .filter(|t| !t.is_empty())
-            .ok_or("an action names no attribute")?;
+            .ok_or("an action doesn't name an attribute")?;
         let values = evaluate(attrs, given)?;
         let mut look = |n: &str| {
-            values.get(n).cloned().or_else(|| given.get(n).map(|&x| Value::Num(x))).ok_or(format!("there is no attribute called {n}"))
+            values.get(n).cloned().or_else(|| given.get(n).map(|&x| Value::Num(x))).ok_or(format!("there's no attribute called {n}"))
         };
         let new = match verb.as_str() {
             "SET" => eval(parts.get(1).ok_or("SET needs a value")?, &mut look)?,
             "ALTER" | "ANIMATE" | "ANIMATESLOW" | "ANIMATEFAST" => {
                 let choices: Vec<Value> = parts[1..].iter().map(|p| eval(p, &mut look)).collect::<Result<_, _>>()?;
                 if choices.is_empty() {
-                    return Err("ALTER needs values to go through".into());
+                    return Err("ALTER needs values to switch between".into());
                 }
                 let now = look(&target.to_lowercase()).unwrap_or(Value::Num(f64::NAN));
                 let at = choices.iter().position(|c| match (c, &now) {
@@ -491,7 +491,7 @@ pub fn on_click(attrs: &mut Vec<Attribute>, given: &HashMap<String, f64>) -> Res
                 });
                 choices[at.map_or(0, |k| (k + 1) % choices.len())].clone()
             }
-            other => return Err(format!("{other} is not an action Daedalus knows (SET, ALTER)")),
+            other => return Err(format!("there's no action called {other}. Use SET or ALTER")),
         };
         let text = new.text();
         match attrs.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&target)) {
@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(number("width/2", &mut look).unwrap(), 2.0, "a formula without its =");
         assert_eq!(number("=Width*2", &mut look).unwrap(), 8.0, "and with it, names in any case");
         assert!(number("depth", &mut look).unwrap_err().contains("depth"));
-        assert!(number("\"text\"", &mut look).is_err(), "text is not a number");
+        assert!(number("\"text\"", &mut look).is_err(), "text isn't a number");
         assert!(number("SQRT(-1)", &mut look).is_err(), "nor is what has no value");
         assert!(number("", &mut look).is_err());
     }

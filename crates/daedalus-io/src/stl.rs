@@ -34,7 +34,7 @@ impl MeshImporter for Stl {
                 triangles.push([corner(0), corner(1), corner(2)]);
             }
         } else {
-            let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("STL is neither valid binary nor UTF-8 ASCII".into()))?;
+            let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("the STL file can't be read as binary or as text".into()))?;
             let mut current: Vec<[f64; 3]> = Vec::new();
             for line in text.lines() {
                 let mut parts = line.split_whitespace();
@@ -42,13 +42,13 @@ impl MeshImporter for Stl {
                     Some("vertex") => {
                         let c: Vec<f64> = parts.filter_map(|s| s.parse().ok()).collect();
                         if c.len() != 3 {
-                            return Err(IoError::Parse(format!("bad vertex line: {line}")));
+                            return Err(IoError::Parse(format!("a vertex can't be read: {line}")));
                         }
                         current.push([c[0], c[1], c[2]]);
                     }
                     Some("endfacet") => {
                         if current.len() != 3 {
-                            return Err(IoError::Parse("facet without 3 vertices".into()));
+                            return Err(IoError::Parse("a triangle doesn't have three corners".into()));
                         }
                         triangles.push([current[0], current[1], current[2]]);
                         current.clear();
@@ -79,7 +79,7 @@ impl MeshImporter for Stl {
             }
         }
         if mesh.faces.is_empty() {
-            return Err(IoError::Parse("STL contains no triangles".into()));
+            return Err(IoError::Parse("the STL file has no triangles".into()));
         }
         Ok(mesh)
     }

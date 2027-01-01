@@ -27,6 +27,7 @@ use daedalus_core::model::Model;
 use daedalus_core::scene::Scene;
 use daedalus_fea::calculix::Stop;
 use daedalus_fea::{Load, LoadCase, Material, Part, Report, Study};
+use daedalus_io::formats::count;
 use egui::{Color32, RichText};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -221,12 +222,12 @@ type ReadPart = (String, Vec<String>, Mesh, Part, Option<f64>);
 /// Tools have it): it is tested, and kept hidden for drawing.
 fn read_part(model: &Model, open: &[usize], i: usize) -> Result<ReadPart, String> {
     let doc = model.document();
-    let inst = *doc.ctx(open).and_then(|c| c.instances.get(i)).ok_or("that is not a group or component here")?;
-    let def = doc.defs.get(inst.def).ok_or("that group has no definition")?;
+    let inst = *doc.ctx(open).and_then(|c| c.instances.get(i)).ok_or("it isn't a group or component")?;
+    let def = doc.defs.get(inst.def).ok_or("its geometry is missing")?;
     let within =
         (0..open.len()).filter_map(|k| Some(doc.defs.get(doc.ctx(&open[..k])?.instances.get(open[k])?.def)?.name.clone())).collect();
     let (inside, _) = doc.part_pieces(open);
-    let pieces = inside.into_iter().find(|(j, _)| *j == i).map(|(_, p)| p).ok_or("that group is not here")?;
+    let pieces = inside.into_iter().find(|(j, _)| *j == i).map(|(_, p)| p).ok_or("it isn't in the model anymore")?;
     let mut mesh = Mesh::new();
     for p in &pieces {
         mesh.append(&p.placed_whole());
@@ -236,10 +237,7 @@ fn read_part(model: &Model, open: &[usize], i: usize) -> Result<ReadPart, String
     mesh.face_ids = Scene::part_face_ids(&pieces);
     let closed = HalfEdgeMesh::from_mesh(&mesh).map(|h| h.is_closed()).unwrap_or(false);
     if !closed || mesh.faces.is_empty() {
-        return Err(format!(
-            "{} is not a solid (it must be closed all round, every edge between two faces); Tools > Solid Inspector finds the gaps",
-            def.name
-        ));
+        return Err(format!("{} isn't a closed solid. To find the gaps, use Tools > Solid Inspector", def.name));
     }
     let mut part = Part::default();
     for f in 0..mesh.faces.len() {
@@ -423,7 +421,7 @@ impl Stress {
 
     /// A click on the part: the face under it becomes a support or a load (or stops being one). Returns a message.
     pub fn pick(&mut self, point: [f64; 3]) -> String {
-        let Some(f) = daedalus_fea::nearest_face(&self.part, point) else { return "that part has no faces".into() };
+        let Some(f) = daedalus_fea::nearest_face(&self.part, point) else { return "This part has no faces.".into() };
         self.show = false;
         // a face holds the part or is pushed, never both: a support is no load in any case
         let (list, what) = if self.hold {
@@ -437,10 +435,13 @@ impl Stress {
         };
         if let Some(at) = list.iter().position(|x| *x == f) {
             list.remove(at);
-            format!("Stress Test: that face is no longer a {what}.")
+            format!("That face is no longer a {what}.")
         } else {
             list.push(f);
-            format!("Stress Test: {} {what} face(s); click more, or Run in the panel.", list.len())
+            format!(
+                "{}. Click more faces, or click Run in the panel.",
+                count(list.len(), &format!("{what} face"), &format!("{what} faces"))
+            )
         }
     }
 
@@ -483,11 +484,11 @@ impl Stress {
     /// The study as it is set up, or what is missing for a run.
     fn study(&self) -> Result<Study, String> {
         if self.supports.is_empty() {
-            return Err("click at least one face that holds the part (a support)".into());
+            return Err("choose at least one face that holds the part (a support)".into());
         }
         for c in &self.cases {
             if c.loads.is_empty() && !c.gravity {
-                return Err(format!("{}: click the faces that are pushed (a load), or tick the part's own weight", c.name));
+                return Err(format!("{}: choose the faces that get pushed (loads), or include the part's own weight", c.name));
             }
         }
         let material = Material::presets().get(self.material).cloned().unwrap_or_else(|| Material::presets()[0].clone());
@@ -519,7 +520,7 @@ impl Stress {
 
     /// Starts CalculiX on the study, on a thread of its own (it waits for CalculiX there).
     pub fn run_calculix(&mut self, model_state: u64) -> Result<(), String> {
-        let ccx = self.calculix.clone().ok_or("CalculiX is not installed")?;
+        let ccx = self.calculix.clone().ok_or("CalculiX isn't installed")?;
         self.start(model_state, Work::Calculix(ccx, Arc::default()))
     }
 
@@ -531,11 +532,11 @@ impl Stress {
     /// Starts a job on its own thread.
     fn start(&mut self, model_state: u64, work: Work) -> Result<(), String> {
         if self.job.is_some() {
-            return Err("it is running already".into());
+            return Err("a test is already running".into());
         }
         let study = self.study()?;
         let part = self.part.clone();
-        let progress = Arc::new(Mutex::new((0.0f32, "starting".to_string())));
+        let progress = Arc::new(Mutex::new((0.0f32, "Starting".to_string())));
         let done = Arc::new(Mutex::new(None));
         let (p, d) = (progress.clone(), done.clone());
         let stop = match &work {
@@ -556,7 +557,7 @@ impl Stress {
                     Work::Calculix(ccx, stop) => Finished::Run(daedalus_fea::calculix::run(&part, &study, &ccx, &stop, &mut report)),
                     Work::Export(path) => Finished::Export(
                         daedalus_fea::calculix::deck(&part, &study, &mut report)
-                            .and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()))
+                            .and_then(|text| std::fs::write(&path, text).map_err(|e| daedalus_io::io_reason(&e)))
                             .map(|()| path),
                     ),
                 };
@@ -564,7 +565,7 @@ impl Stress {
                     *g = Some(finished);
                 }
             })
-            .map_err(|e| format!("could not start the solver: {e}"))?;
+            .map_err(|e| format!("the solver didn't start ({e})"))?;
         if !export {
             self.error = None;
         }
@@ -589,14 +590,14 @@ impl Stress {
                 self.result_hash = self.part_hash;
                 self.show = true;
                 self.drawn = None;
-                "Stress Test: done.".into()
+                "Stress test finished.".into()
             }
             Finished::Run(Err(e)) => {
-                self.error = Some(e);
-                "Stress Test: done.".into()
+                self.error = Some(crate::sentence(&e));
+                "Couldn't finish the stress test.".into()
             }
-            Finished::Export(Ok(path)) => format!("Exported {}: the Stress Test as a CalculiX input deck.", crate::short(&path)),
-            Finished::Export(Err(e)) => format!("Not exported: {e}."),
+            Finished::Export(Ok(path)) => format!("Exported the stress test to {}.", crate::short(&path)),
+            Finished::Export(Err(e)) => format!("Couldn't export the stress test: {e}."),
         })
     }
 
@@ -740,12 +741,13 @@ impl Stress {
     }
 }
 
-/// Names as a sentence lists them: "A", "A and B", "A, B and C".
+/// Names as a sentence lists them: "A", "A and B", "A, B, and C".
 fn and_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [first, last] => format!("{first} and {last}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
     }
 }
 
@@ -756,18 +758,20 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     let Some(s) = &v.stress else {
         ui.label("Click a solid group or component to test.");
         ui.label(
-            RichText::new("Then click the faces that hold it and the faces that are pushed, give the force and the material, and Run.")
-                .weak()
-                .small(),
+            RichText::new(
+                "Then click the faces that hold it and the faces that get pushed, set the force and the material, and click Run.",
+            )
+            .weak()
+            .small(),
         );
-        if v.tool != crate::tools::Tool::Stress && ui.button("Pick a part").clicked() {
+        if v.tool != crate::tools::Tool::Stress && ui.button("Choose a part").clicked() {
             actions.push(UiAction::Tool(crate::tools::Tool::Stress));
         }
         return;
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(s.name.clone().unwrap_or_default()).strong());
-        if ui.small_button("Another part").clicked() {
+        if ui.small_button("Test another part").clicked() {
             actions.push(UiAction::StressNew);
         }
     });
@@ -776,45 +780,47 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     }
     if s.outdated {
         ui.label(
-            RichText::new(
-                "The part changed after this result was worked out: it shows the old shape. Check the supports and loads, and Run.",
-            )
-            .color(Color32::from_rgb(220, 140, 20))
-            .small(),
+            RichText::new("The part has changed, so this result shows its old shape. Check the supports and loads, then click Run.")
+                .color(Color32::from_rgb(220, 140, 20))
+                .small(),
         );
     } else if s.stale {
-        ui.label(RichText::new("The model changed: the part is read again at the next click or Run.").weak().small());
+        ui.label(RichText::new("The model has changed. Click the part again to update it here.").weak().small());
     }
     ui.add_space(4.0);
     // the load cases: one tab each, the one chosen is set up below and shown on the part
     ui.horizontal_wrapped(|ui| {
         for (i, name) in s.cases.iter().enumerate() {
-            if ui.selectable_label(i == s.active, name).on_hover_text("Show and set up this load case").clicked() {
+            if ui.selectable_label(i == s.active, name).on_hover_text("Show this load case and its settings").clicked() {
                 actions.push(UiAction::StressCase(i));
             }
         }
-        if ui.small_button("+ Case").on_hover_text("Another way of loading the same part, over the same supports").clicked() {
+        if ui.small_button("+ Case").on_hover_text("Add another set of loads for the same part and supports").clicked() {
             actions.push(UiAction::StressAddCase);
         }
-        if s.cases.len() > 1 && ui.small_button("Remove").on_hover_text("Remove the case shown (its results go too)").clicked() {
+        if s.cases.len() > 1 && ui.small_button("Remove").on_hover_text("Remove this case and its results").clicked() {
             actions.push(UiAction::StressRemoveCase);
         }
     });
     ui.add_space(2.0);
-    ui.label("Clicks on the part mark");
+    ui.label("Clicking the part marks");
     ui.horizontal(|ui| {
         ui.label(RichText::new("■").color(Color32::from_rgb(SUPPORT[0], SUPPORT[1], SUPPORT[2])));
-        if ui.selectable_label(s.hold, "Supports").on_hover_text("Faces held in place: bolted, welded or clamped").clicked() {
+        if ui.selectable_label(s.hold, "Supports").on_hover_text("Faces held in place, such as bolted, welded, or clamped ones").clicked() {
             actions.push(UiAction::StressPick(true));
         }
         ui.add_space(8.0);
         ui.label(RichText::new("■").color(Color32::from_rgb(LOAD[0], LOAD[1], LOAD[2])));
-        if ui.selectable_label(!s.hold, "Loads").on_hover_text("Faces this case's force pushes on (spread evenly over them)").clicked() {
+        if ui.selectable_label(!s.hold, "Loads").on_hover_text("Faces this case's force pushes on, spread evenly across them").clicked() {
             actions.push(UiAction::StressPick(false));
         }
     });
     ui.horizontal(|ui| {
-        ui.label(format!("{} support face(s), {} load face(s) in this case", s.supports, s.loads));
+        ui.label(format!(
+            "{} and {} in this case",
+            count(s.supports, "support face", "support faces"),
+            count(s.loads, "load face", "load faces")
+        ));
     });
     ui.horizontal(|ui| {
         if ui.add_enabled(s.supports > 0, egui::Button::new("Clear supports").small()).clicked() {
@@ -830,31 +836,32 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| format!("{} N", s.settings.force));
     ui.horizontal(|ui| {
         ui.label("Force");
-        let r =
-            ui.add(egui::TextEdit::singleline(&mut text).desired_width(90.0)).on_hover_text("The total, in N, kN, kg (its weight) or lb");
+        let r = ui
+            .add(egui::TextEdit::singleline(&mut text).desired_width(90.0))
+            .on_hover_text("Total force in N, kN, kg (as a weight), or lb");
         if r.changed() {
             if let Some(f) = parse_force(&text) {
                 set.force = f;
             }
         }
         if parse_force(&text).is_none() {
-            ui.label(RichText::new("N, kN, kg or lb").color(Color32::from_rgb(200, 60, 40)).small());
+            ui.label(RichText::new("Use N, kN, kg, or lb").color(Color32::from_rgb(200, 60, 40)).small());
         }
     });
     ui.data_mut(|d| d.insert_temp(id, text));
-    egui::ComboBox::from_label("direction").selected_text(DIRECTIONS[set.direction.min(DIRECTIONS.len() - 1)]).show_ui(ui, |ui| {
+    egui::ComboBox::from_label("Direction").selected_text(DIRECTIONS[set.direction.min(DIRECTIONS.len() - 1)]).show_ui(ui, |ui| {
         for (i, d) in DIRECTIONS.iter().enumerate() {
             ui.selectable_value(&mut set.direction, i, *d);
         }
     });
-    ui.checkbox(&mut set.gravity, "Add the part's own weight");
+    ui.checkbox(&mut set.gravity, "Include the part's own weight");
     let presets = Material::presets();
-    egui::ComboBox::from_label("material").selected_text(presets.get(set.material).map_or("", |m| m.name.as_str()).to_string()).show_ui(
+    egui::ComboBox::from_label("Material").selected_text(presets.get(set.material).map_or("", |m| m.name.as_str()).to_string()).show_ui(
         ui,
         |ui| {
             for (i, m) in presets.iter().enumerate() {
                 ui.selectable_value(&mut set.material, i, m.name.as_str()).on_hover_text(format!(
-                    "E {:.0} GPa, yield {:.0} MPa, {:.0} kg/m³ (typical values)",
+                    "Stiffness {:.0} GPa, yield {:.0} MPa, {:.0} kg/m³ (typical values)",
                     m.youngs_modulus / 1e9,
                     m.yield_strength / 1e6,
                     m.density
@@ -864,11 +871,11 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     );
     let mut auto = set.divisions == 0;
     if ui
-        .checkbox(&mut auto, if s.plate { "Choose the element size for me" } else { "Choose the cube size for me" })
+        .checkbox(&mut auto, if s.plate { "Automatic element size" } else { "Automatic cube size" })
         .on_hover_text(if s.plate {
-            "100 shell elements along the longest side"
+            "Uses 100 shell elements along the longest side"
         } else {
-            "The coarsest cubes that fill the part to within 3% of its volume, so thin walls keep their thickness"
+            "Uses the largest cubes that fill the part to within 3% of its volume, so thin walls keep their thickness"
         })
         .changed()
     {
@@ -882,13 +889,13 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         let cube = s.longest_mm / set.divisions.max(1) as f64;
         ui.label(
             RichText::new(match s.thickness_mm {
-                Some(t) if s.plate => format!("Elements of {cube:.2} mm on the {t} mm sheet's mid-surface"),
-                None if s.plate => format!("Elements of {cube:.2} mm on the plate's mid-surface"),
+                Some(t) if s.plate => format!("{cube:.2} mm elements through the middle of the {t} mm sheet"),
+                None if s.plate => format!("{cube:.2} mm elements through the middle of the plate"),
                 Some(t) if cube > t / 2.0 + 1e-9 => {
-                    format!("Cubes of {cube:.2} mm: fewer than two across the {t} mm sheet; raise the number for a true result")
+                    format!("{cube:.2} mm cubes. That's fewer than two across the {t} mm sheet, so use more cubes for an accurate result.")
                 }
-                Some(t) => format!("Cubes of {cube:.2} mm ({:.1} across the {t} mm sheet)", t / cube),
-                None => format!("Cubes of {cube:.2} mm; walls want two or more across"),
+                Some(t) => format!("{cube:.2} mm cubes ({:.1} across the {t} mm sheet)", t / cube),
+                None => format!("{cube:.2} mm cubes. Walls should be at least two cubes thick."),
             })
             .weak()
             .small(),
@@ -903,15 +910,15 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         ui.label(RichText::new(e).color(Color32::from_rgb(200, 60, 40)));
     }
     if s.result.is_none() && s.solved > 0 {
-        ui.label(RichText::new("This case has not been run yet: Run solves them all.").weak().small());
+        ui.label(RichText::new("This case hasn't been run yet. Run solves every case.").weak().small());
     }
     if let Some(r) = &s.result {
         ui.add_space(6.0);
         ui.separator();
         let (verdict, color) = if r.safety < 1.0 {
-            ("It would bend for good (the stress passes the yield strength)", Color32::from_rgb(210, 40, 30))
+            ("It would bend permanently. The stress is above the yield strength.", Color32::from_rgb(210, 40, 30))
         } else if r.safety < 2.0 {
-            ("It holds, with little margin", Color32::from_rgb(220, 140, 20))
+            ("It holds, but with little margin", Color32::from_rgb(220, 140, 20))
         } else {
             ("It holds", Color32::from_rgb(40, 150, 60))
         };
@@ -974,26 +981,23 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         });
         let (mut show, mut exaggerate) = (s.show, s.exaggerate);
         ui.checkbox(&mut show, "Show the result on the part");
-        ui.add_enabled(show, egui::Checkbox::new(&mut exaggerate, format!("Bend drawn larger (x{:.0})", r.scale)));
+        ui.add_enabled(show, egui::Checkbox::new(&mut exaggerate, format!("Exaggerate the bend (x{:.0})", r.scale)));
         if (show, exaggerate) != (s.show, s.exaggerate) {
             actions.push(UiAction::StressShow(show, exaggerate));
         }
         if !r.converged {
-            ui.label(
-                RichText::new("The solver stopped before it settled: the numbers are rough.")
-                    .color(Color32::from_rgb(220, 140, 20))
-                    .small(),
-            );
+            ui.label(RichText::new("The solver stopped early, so these numbers are rough.").color(Color32::from_rgb(220, 140, 20)).small());
         }
         for n in &r.notes {
-            ui.label(RichText::new(format!("Note: {n}.")).weak().small());
+            ui.label(RichText::new(crate::sentence(n)).weak().small());
         }
     }
     ui.add_space(6.0);
     ui.label(
         RichText::new(
-            "Linear and static: the material stays springy, deflections are small. Not modelled: buckling, fatigue, bolts, welds, \
-             contact. Sharp inside corners and the edges of supports read high. Material values are typical, not a supplier's.",
+            "This is a linear, static test. It assumes that the part bends only a little and springs back. It doesn't cover buckling, \
+             fatigue, bolts, welds, or contact. Results are too high at sharp inside corners and at the edges of supports. Material \
+             values are typical, not from a supplier.",
         )
         .weak()
         .small(),
@@ -1014,8 +1018,8 @@ fn run_buttons(ui: &mut egui::Ui, s: &StressView, editable: bool, actions: &mut 
             && ui
                 .add_enabled(editable, egui::Button::new("Run in CalculiX"))
                 .on_hover_text(
-                    "Solve the same cubes in CalculiX, the finite-element program installed here: a second solver's answer to \
-                     compare with Run's (it has Run's limits on the number of cubes)",
+                    "Solves the same cubes in CalculiX, so you can compare its result with Run's. The same limits on the number of cubes \
+                     apply.",
                 )
                 .clicked()
         {
@@ -1025,7 +1029,9 @@ fn run_buttons(ui: &mut egui::Ui, s: &StressView, editable: bool, actions: &mut 
     if s.calculix
         && ui
             .small_button("Export for CalculiX…")
-            .on_hover_text("The study as a CalculiX input deck (.inp): the cubes, the material, the supports and a step for each load case")
+            .on_hover_text(
+                "Saves the study as a CalculiX input file (.inp) with the cubes, the material, the supports, and a step for each load case",
+            )
             .clicked()
     {
         actions.push(UiAction::StressExportCalculix);
@@ -1765,12 +1771,12 @@ mod tests {
         let (texts, actions) = drawn_run_buttons(&without);
         assert_eq!(texts, ["Run"], "hidden, not greyed out");
         assert!(actions.is_empty());
-        assert_eq!(s.run_calculix(m.state()).unwrap_err(), "CalculiX is not installed");
+        assert_eq!(s.run_calculix(m.state()).unwrap_err(), "CalculiX isn't installed");
         s.calculix = Some(PathBuf::from("ccx"));
         let (texts, _) = drawn_run_buttons(&s.view(&m));
         assert_eq!(texts, ["Run", "Run in CalculiX", "Export for CalculiX…"]);
-        let busy = StressView { running: Some((0.5, "CalculiX is solving".into())), ..s.view(&m) };
-        assert_eq!(drawn_run_buttons(&busy).0, ["CalculiX is solving"], "while a job runs, its progress instead");
+        let busy = StressView { running: Some((0.5, "Solving with CalculiX".into())), ..s.view(&m) };
+        assert_eq!(drawn_run_buttons(&busy).0, ["Solving with CalculiX"], "while a job runs, its progress instead");
     }
 
     /// A bar of 100 mm held at one end, 100 N down on the other: its model and the stress test set up.
@@ -1786,6 +1792,16 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_fails_says_so_and_why() {
+        let (m, mut s) = held_bar();
+        s.calculix = Some(std::env::temp_dir().join(format!("daedalus-no-ccx-{}", std::process::id())));
+        s.run_calculix(m.state()).unwrap();
+        assert_eq!(solve(&mut s), "Couldn't finish the stress test.");
+        let why = s.view(&m).error.unwrap_or_default();
+        assert!(why.starts_with("Couldn't start CalculiX (") && why.ends_with('.'), "{why}");
+    }
+
+    #[test]
     fn the_study_set_up_in_the_panel_is_exported_for_calculix() {
         let path = std::env::temp_dir().join(format!("daedalus-calculix-export-{}.inp", std::process::id()));
         let (m, g) = bar(0.1);
@@ -1796,7 +1812,7 @@ mod tests {
         s.set_settings(Settings { gravity: true, divisions: 10, ..s.settings() });
         s.export_calculix(path.clone()).unwrap();
         assert!(s.view(&m).running.is_some(), "written on a thread of its own, its progress shown");
-        assert_eq!(solve(&mut s), format!("Exported {}: the Stress Test as a CalculiX input deck.", crate::short(&path)));
+        assert_eq!(solve(&mut s), format!("Exported the stress test to {}.", crate::short(&path)));
         let v = s.view(&m);
         assert!(v.result.is_none() && v.error.is_none(), "an export is not a result");
         let deck = std::fs::read_to_string(&path).unwrap();
@@ -1811,7 +1827,7 @@ mod tests {
         // a file that cannot be written: said on the status line
         s.export_calculix(path.join("x.inp")).unwrap();
         let said = solve(&mut s);
-        assert!(said.starts_with("Not exported: "), "{said}");
+        assert!(said.starts_with("Couldn't export the stress test: "), "{said}");
         // the stress test dropped while it writes (the app quits): the file is written whole first
         s.export_calculix(path.clone()).unwrap();
         drop(s);

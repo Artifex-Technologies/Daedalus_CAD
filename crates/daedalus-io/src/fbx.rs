@@ -358,7 +358,7 @@ impl<'a> Objects<'a> {
                 break;
             }
             if line.len() > MAX_DEPTH {
-                return Err(IoError::Parse("FBX models nest too deep (a model inside itself?)".into()));
+                return Err(IoError::Parse("the FBX file is nested too deeply".into()));
             }
             line.push(parent);
             at = parent;
@@ -430,7 +430,7 @@ fn geometry(node: NodeHandle<'_>) -> Result<Option<Geo<'_>>, IoError> {
         // the last corner of a polygon is written as its complement
         let (i, last) = if raw < 0 { (!raw, true) } else { (raw, false) };
         if i < 0 || i as usize >= positions.len() {
-            return Err(IoError::Parse(format!("FBX polygon index {i} out of range")));
+            return Err(IoError::Parse(format!("a face in the FBX file uses a corner that isn't there ({i})")));
         }
         polygon.push(i as u32);
         if last {
@@ -473,8 +473,8 @@ fn tree(bytes: &[u8]) -> Result<Tree, IoError> {
     }
     match AnyTree::from_seekable_reader(Cursor::new(bytes)) {
         Ok(AnyTree::V7400(_, tree, _)) => Ok(tree),
-        Ok(_) => Err(IoError::Unsupported("FBX before version 7".into())),
-        Err(e) => Err(IoError::Parse(format!("FBX: {e}"))),
+        Ok(_) => Err(IoError::Unsupported("FBX files older than version 7 aren't supported".into())),
+        Err(e) => Err(IoError::Parse(format!("the FBX file can't be read ({e})"))),
     }
 }
 
@@ -534,7 +534,7 @@ pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<Read, IoError> {
     // one FBX unit is `UnitScaleFactor` centimetres
     let unit = settings.and_then(|p| p.number("UnitScaleFactor")).filter(|f| *f > 0.0 && f.is_finite()).unwrap_or(1.0) * 0.01;
     let Some(objects) = root.first_child_by_name("Objects") else {
-        return Err(IoError::Parse("FBX has no objects".into()));
+        return Err(IoError::Parse("the FBX file has no objects".into()));
     };
 
     let by_id = |name: &str| -> HashMap<i64, NodeHandle> {
@@ -684,7 +684,7 @@ pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<Read, IoError> {
         }
     }
     if mesh.faces.is_empty() {
-        return Err(IoError::Parse("FBX contains no polygon mesh".into()));
+        return Err(IoError::Parse("the FBX file has no faces".into()));
     }
 
     let mut skipped = Vec::new();
@@ -695,26 +695,17 @@ pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<Read, IoError> {
             skipped.push(line);
         }
     };
-    say(curves, format!("{} (the model is read as it stands)", count(curves, "animation curve", "animation curves")));
+    say(curves, format!("{} (the model opens without moving)", count(curves, "animation curve", "animation curves")));
     let n = deformers("Skin");
-    say(n, format!("{} (joints and weights; the mesh is read in the pose it was bound in)", count(n, "skin", "skins")));
+    say(n, format!("{} with joints and weights (the mesh keeps its original pose)", count(n, "skin", "skins")));
     let n = deformers("BlendShape");
-    say(n, format!("{} (targets; the base mesh is read)", count(n, "blend shape", "blend shapes")));
+    say(n, format!("{} (only the base mesh is opened)", count(n, "blend shape", "blend shapes")));
     let image_textures = |n: usize| count(n, "material's image texture", "materials' image textures");
-    say(averaged, format!("{} (faces show each image's average colour)", image_textures(averaged)));
-    say(
-        unread,
-        format!(
-            "{} neither embedded nor found beside the file, or not readable (faces show the material's diffuse colour)",
-            image_textures(unread)
-        ),
-    );
+    say(averaged, format!("{} (faces show each image's average color)", image_textures(averaged)));
+    say(unread, format!("{} missing or unreadable (faces show the material's diffuse color)", image_textures(unread)));
     say(
         layers,
-        format!(
-            "{} (faces show the material's diffuse colour)",
-            count(layers, "material's layered texture", "materials' layered textures")
-        ),
+        format!("{} (faces show the material's diffuse color)", count(layers, "material's layered texture", "materials' layered textures")),
     );
     let n = other_textures.iter().map(|(t, m, _)| (t, m)).collect::<HashSet<_>>().len();
     let names = other_textures.iter().map(|(_, _, p)| *p).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
@@ -733,8 +724,7 @@ pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<Read, IoError> {
     let n = objs.tally.sheared.len();
     if n > 0 {
         notes.push(format!(
-            "{} the scale of a sheared or negatively scaled parent by RrSs or Rrs, which take the parent's turn apart from its scale; \
-             how the FBX SDK does that for such a parent is not documented, so the place may differ in Autodesk's programs",
+            "{} the scale of a skewed or mirrored parent (RrSs or Rrs). FBX doesn't document this case, so the position may differ in Autodesk's apps",
             count(n, "model takes", "models take")
         ));
     }
@@ -1185,7 +1175,7 @@ mod tests {
         f.connect(11, 10);
         f.connect(1, 10);
         let Err(IoError::Parse(e)) = read(&binary(&f.tree), None) else { panic!("refused") };
-        assert!(e.contains("nest too deep"), "{e}");
+        assert!(e.contains("nested too deeply"), "{e}");
     }
 
     /// The triangle on model 11, moved 1 along X and turned 45 about Z, under model 10 scaled (2, 1, 1); model 11's
@@ -1272,9 +1262,7 @@ mod tests {
         close(p[2], [-3.0, 0.0, 0.0]);
     }
 
-    const SHEARED_OR_NEGATIVE: &str = "the scale of a sheared or negatively scaled parent by RrSs or Rrs, which take the parent's \
-         turn apart from its scale; how the FBX SDK does that for such a parent is not documented, so the place may differ in \
-         Autodesk's programs";
+    const SHEARED_OR_NEGATIVE: &str = "the scale of a skewed or mirrored parent (RrSs or Rrs). FBX doesn't document this case, so the position may differ in Autodesk's apps";
 
     /// The notes of a file whose triangle is on model 12, under model 11 turned `turn` about Z and taking `inherit` from
     /// model 10, scaled `scale`; model 12 takes 11's place by `inner`.
@@ -1355,9 +1343,8 @@ mod tests {
         assert_eq!(colours(&f), [green; 2]);
     }
 
-    const AVERAGED: &str = "1 material's image texture (faces show each image's average colour)";
-    const UNREAD: &str =
-        "1 material's image texture neither embedded nor found beside the file, or not readable (faces show the material's diffuse colour)";
+    const AVERAGED: &str = "1 material's image texture (faces show each image's average color)";
+    const UNREAD: &str = "1 material's image texture missing or unreadable (faces show the material's diffuse color)";
 
     /// A 3 x 1 PNG: red, blue and a green that is wholly transparent, which average to purple.
     fn purple_png() -> Vec<u8> {
@@ -1514,7 +1501,7 @@ mod tests {
             r.skipped,
             [
                 UNREAD,
-                "1 material's layered texture (faces show the material's diffuse colour)",
+                "1 material's layered texture (faces show the material's diffuse color)",
                 "2 material textures other than diffuse (NormalMap, SpecularColor)"
             ]
         );
@@ -1544,7 +1531,7 @@ mod tests {
         let bytes = binary(&f.tree);
         let r = read(&bytes, Some(&dir)).unwrap();
         assert_eq!(r.mesh.color_of(0), purple());
-        assert_eq!(r.skipped, ["4 materials' image textures (faces show each image's average colour)"]);
+        assert_eq!(r.skipped, ["4 materials' image textures (faces show each image's average color)"]);
         // the four textures decode two images: the video's and the file
         let tree = tree(&bytes).unwrap();
         let objects = tree.root().first_child_by_name("Objects").unwrap();
@@ -1593,9 +1580,9 @@ mod tests {
         assert_eq!(
             f.read().skipped,
             [
-                "2 animation curves (the model is read as it stands)",
-                "1 skin (joints and weights; the mesh is read in the pose it was bound in)",
-                "1 blend shape (targets; the base mesh is read)",
+                "2 animation curves (the model opens without moving)",
+                "1 skin with joints and weights (the mesh keeps its original pose)",
+                "1 blend shape (only the base mesh is opened)",
                 "2 geometries of type NurbsSurface",
             ]
         );
@@ -1737,19 +1724,19 @@ Connections:  {
     #[test]
     fn text_before_version_7_and_damaged_text_are_refused() {
         let old = "; FBX 6.1.0 project file\nFBXHeaderExtension:  {\n\tFBXVersion: 6100\n}\n";
-        assert!(matches!(read(old.as_bytes(), None), Err(IoError::Unsupported(e)) if e.contains("before version 7")));
+        assert!(matches!(read(old.as_bytes(), None), Err(IoError::Unsupported(e)) if e.contains("older than version 7")));
         // refused for its version before its body, which lays values out in a way version 7 does not (a line that
         // carries on the one before it with a comma)
         let body = "Objects:  {\n\tModel: \"Model::Cube\", \"Mesh\" {\n\t\tVertices: 0,0,0,1,0,0\n\t\t,1,1,0\n\t}\n}\n";
         let old = format!("; FBX 6.1.0 project file\nFBXHeaderExtension:  {{\n\tFBXVersion: 6100\n}}\n{body}");
-        assert!(matches!(read(old.as_bytes(), None), Err(IoError::Unsupported(e)) if e.contains("before version 7")));
+        assert!(matches!(read(old.as_bytes(), None), Err(IoError::Unsupported(e)) if e.contains("older than version 7")));
         let Err(IoError::Parse(e)) = read(old.replace("6100", "7400").as_bytes(), None) else { panic!("refused") };
         assert!(e.contains("line 8: a value where a node's name belongs"), "{e}");
         let damaged: [(&[u8], &str); 7] = [
-            (b"Objects:  {\n\tGeometry: 1, \"G\", \"Mesh\" {\n", "line 3: a '{' is not closed"),
+            (b"Objects:  {\n\tGeometry: 1, \"G\", \"Mesh\" {\n", "line 3: a '{' isn't closed"),
             (b"Objects:  {\n}\n}\n", "line 3: a '}' closes nothing"),
             (b"Objects:  {\n}\n\"stray\"\n", "line 3: a value where a node's name belongs"),
-            (b"Objects:  {\n\tModel: 1, \"M\n", "a string is not closed"),
+            (b"Objects:  {\n\tModel: 1, \"M\n", "a string isn't closed"),
             (b"Objects:  {\n\tVertices: *3 {\n\t\ta: 1,\"x\",2\n\t}\n}\n", "line 3: an array holds something other than numbers"),
             // an image, say, named .fbx
             (b"\x89PNG\r\n", "belongs to no value or name"),

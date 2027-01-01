@@ -78,7 +78,7 @@ impl FlangePosition {
     pub fn label(self) -> &'static str {
         match self {
             FlangePosition::Inside => "Inside (keeps the outer size)",
-            FlangePosition::Outside => "Outside (added beyond the edge)",
+            FlangePosition::Outside => "Outside (adds to the outer size)",
             FlangePosition::Middle => "Middle",
         }
     }
@@ -202,8 +202,8 @@ impl FoldPosition {
 
     pub fn label(self) -> &'static str {
         match self {
-            FoldPosition::Centre => "Centre line on the line drawn",
-            FoldPosition::Mould => "Mould line on the line drawn",
+            FoldPosition::Centre => "Center line on the drawn line",
+            FoldPosition::Mould => "Mold line on the drawn line",
         }
     }
 }
@@ -369,7 +369,7 @@ fn jog_second(first: &SheetBody, i: usize, s: f64, angle: f64, radius: f64, flip
 /// two bends follows from the step; a step too small for the bends (they would overlap) is refused, saying the least.
 fn jog(sheet: &mut SheetBody, a: Vec3, b: Vec3, step: f64, angle: f64, radius: f64, down: bool) -> Result<()> {
     if !(step > 0.0 && step.is_finite()) {
-        return invalid("the jog's step must be more than 0");
+        return invalid("the jog's step has to be more than 0");
     }
     let mut first = sheet.clone();
     let mut warning = None;
@@ -381,20 +381,23 @@ fn jog(sheet: &mut SheetBody, a: Vec3, b: Vec3, step: f64, angle: f64, radius: f
     let flip = [!down, down]
         .into_iter()
         .find(|&fl| jog_second(&first, i, s0, angle, radius, fl).is_ok_and(|(_, _, par)| par > 0.999))
-        .ok_or_else(|| DocError::Invalid("the jog's second bend could not be made".into()))?;
+        .ok_or_else(|| DocError::Invalid("the jog's second bend didn't fit".into()))?;
     let (_, o1, _) = jog_second(&first, i, s0, angle, radius, flip)?;
     let (_, o2, _) = jog_second(&first, i, s0 + 5.0, angle, radius, flip)?;
     let slope = (o2.abs() - o1.abs()) / 5.0;
     if slope.is_nan() || slope <= 1e-9 {
-        return invalid("the jog's step does not grow with the flat between its bends (is the angle 0?)");
+        return invalid("the jog has no step at this angle. Use a larger angle");
     }
     if step < o1.abs() - 1e-9 {
-        return invalid(format!("a jog with these bends steps at least {} mm (a smaller radius or angle allows less)", fmt_mm(o1.abs())));
+        return invalid(format!(
+            "a jog with these bends needs a step of at least {} mm. For a smaller step, use a smaller radius or angle",
+            fmt_mm(o1.abs())
+        ));
     }
     let s = s0 + (step - o1.abs()) / slope;
     let (next, o, _) = jog_second(&first, i, s, angle, radius, flip)?;
     if (o.abs() - step).abs() > 1e-6 {
-        return invalid(format!("the jog came out {} mm instead of {} mm", fmt_mm(o.abs()), fmt_mm(step)));
+        return invalid(format!("the jog would be {} mm instead of {} mm", fmt_mm(o.abs()), fmt_mm(step)));
     }
     *sheet = next;
     Ok(())
@@ -417,10 +420,10 @@ fn flat_area(sheet: &SheetBody) -> Result<f64> {
 fn check_hole(h: &HoleAsked) -> Result<()> {
     let size_ok = |x: f64| x > 0.0 && x.is_finite();
     if !(size_ok(h.size[0]) && (h.round || size_ok(h.size[1]))) {
-        return invalid("a hole's size must be more than 0");
+        return invalid("the hole's size has to be more than 0");
     }
     if !h.at.iter().all(|x| x.is_finite()) {
-        return invalid("the hole's position is not a number");
+        return invalid("the hole's position isn't a number");
     }
     Ok(())
 }
@@ -429,7 +432,7 @@ fn check_hole(h: &HoleAsked) -> Result<()> {
 /// material (off the panel, or inside a hole already there) is refused.
 fn cut_hole(sheet: &mut SheetBody, h: &HoleAsked) -> Result<()> {
     check_hole(h)?;
-    let (o, d, n) = panel_frame(sheet, h.panel).ok_or_else(|| DocError::Invalid("the flange the hole was on is gone".into()))?;
+    let (o, d, n) = panel_frame(sheet, h.panel).ok_or_else(|| DocError::Invalid("the flange with the hole is gone".into()))?;
     let at = |u: f64, v: f64| o + d * u + n * v;
     let [u, v] = h.at;
     let outer = if h.round {
@@ -443,7 +446,7 @@ fn cut_hole(sheet: &mut SheetBody, h: &HoleAsked) -> Result<()> {
     let cut = before - flat_area(sheet)?;
     if cut.is_nan() || cut <= 1e-6 {
         sheet.holes.pop();
-        return invalid("the hole misses the sheet (it would cut no material)");
+        return invalid("the hole isn't on the sheet");
     }
     Ok(())
 }
@@ -454,10 +457,10 @@ fn check_path(legs: &[[f64; 2]]) -> Result<()> {
     }
     for (k, &[len, turn]) in legs.iter().enumerate() {
         if !(len > 0.0 && len.is_finite()) {
-            return invalid(format!("leg {} of the path flange must be longer than 0", k + 1));
+            return invalid(format!("leg {} of the path flange has to be longer than 0", k + 1));
         }
         if !(turn.abs() > 1e-6 && turn.abs() < 180.0 - 1e-6) {
-            return invalid(format!("leg {} of the path flange must turn, by less than 180 degrees either way", k + 1));
+            return invalid(format!("leg {} of the path flange has to turn by more than 0 and less than 180 degrees", k + 1));
         }
     }
     Ok(())
@@ -467,9 +470,9 @@ fn check_path(legs: &[[f64; 2]]) -> Result<()> {
 /// one before (heights from the outside of the bends, as SolidCraft's path flange does).
 fn path_flange(sheet: &mut SheetBody, pick: Vec3, legs: &[[f64; 2]], radius: f64) -> Result<()> {
     check_path(legs)?;
-    let (_, _, _, top, dist) = sheet.edge_at(pick).ok_or_else(|| DocError::Invalid("no sheet edge there".into()))?;
+    let (_, _, _, top, dist) = sheet.edge_at(pick).ok_or_else(|| DocError::Invalid("there's no edge of the sheet there".into()))?;
     if dist > sheet.t * 2.0 + 1e-3 {
-        return invalid("pick an edge of the sheet's top or bottom face");
+        return invalid("choose an edge of the sheet's top or bottom face");
     }
     let mut last = None;
     for (k, &[height, turn]) in legs.iter().enumerate() {
@@ -482,23 +485,23 @@ fn path_flange(sheet: &mut SheetBody, pick: Vec3, legs: &[[f64; 2]], radius: f64
         let (at, flip) = match last {
             None => (pick, top == (turn < 0.0)),
             Some(i) => (
-                sheet.far_edge_pick(i).ok_or_else(|| DocError::Invalid(format!("leg {}: the leg before has no far edge", k + 1)))?,
+                sheet.far_edge_pick(i).ok_or_else(|| DocError::Invalid(format!("leg {}: the leg before it has no far edge", k + 1)))?,
                 turn < 0.0,
             ),
         };
         let each = [sheet::EdgeFlange { pick: at, height, angle: turn.abs().to_radians(), from: sheet::HeightFrom::Outer }];
         let (made, _) = sheet.add_flanges_each(&each, radius, "inside", flip, sheet::ReliefOverride::default()).map_err(line)?;
-        last = Some(*made.last().ok_or_else(|| DocError::Invalid(format!("leg {} made no flange", k + 1)))?);
+        last = Some(*made.last().ok_or_else(|| DocError::Invalid(format!("leg {} didn't make a flange", k + 1)))?);
     }
     Ok(())
 }
 
 fn check_flange(height: f64, angle_deg: f64) -> Result<()> {
     if !(height > 0.0 && height.is_finite()) {
-        return invalid("the flange height must be more than 0");
+        return invalid("the flange height has to be more than 0");
     }
     if !(angle_deg > 0.0 && angle_deg <= 180.0) {
-        return invalid("the bend angle must be more than 0 and at most 180 degrees");
+        return invalid("the bend angle has to be more than 0 and no more than 180 degrees");
     }
     Ok(())
 }
@@ -555,13 +558,13 @@ impl SheetPart {
     /// renumbered to match, and a hole on one of its flanges that would go stops the change.
     fn renumber(&mut self, i: usize, count: usize) -> Result<()> {
         let (_, _, made) = self.build()?;
-        let Some(r) = made.get(i).cloned() else { return invalid("no such step") };
+        let Some(r) = made.get(i).cloned() else { return invalid("that step isn't in the part") };
         for (j, f) in self.flanges.iter_mut().enumerate().skip(i + 1) {
             let Some(h) = f.hole.as_mut() else { continue };
             match h.panel {
                 Some(p) if p >= r.end => h.panel = Some(p + count - r.len()),
                 Some(p) if p >= r.start && p - r.start >= count => {
-                    return invalid(format!("hole {} (step {}) is on it: take the hole away first", j + 1, j + 1));
+                    return invalid(format!("hole {} (step {}) is on it. Remove the hole first", j + 1, j + 1));
                 }
                 _ => {}
             }
@@ -583,7 +586,7 @@ impl SheetPart {
     pub fn set_flange(&mut self, i: usize, height: f64, angle_deg: f64, position: FlangePosition, down: bool) -> Result<()> {
         check_flange(height, angle_deg)?;
         let mut next = self.clone();
-        let Some(f) = next.flanges.get_mut(i) else { return invalid("no such flange") };
+        let Some(f) = next.flanges.get_mut(i) else { return invalid("that flange isn't in the part") };
         (f.height, f.angle_deg, f.position, f.down) = (height, angle_deg, position.key().into(), down);
         next.rebuild()?;
         *self = next;
@@ -594,10 +597,10 @@ impl SheetPart {
     /// The part is unchanged if it fails.
     pub fn set_fold(&mut self, i: usize, step: f64, angle_deg: f64, position: FoldPosition, down: bool) -> Result<()> {
         let mut next = self.clone();
-        let Some(f) = next.flanges.get_mut(i) else { return invalid("no such fold") };
+        let Some(f) = next.flanges.get_mut(i) else { return invalid("that fold isn't in the part") };
         let jog = match &f.fold {
             Some(line) => line.jog,
-            None => return invalid("that is not a fold or a jog"),
+            None => return invalid("it isn't a fold or a jog"),
         };
         if jog {
             check_flange(step, angle_deg)?;
@@ -616,7 +619,7 @@ impl SheetPart {
     pub fn remove_flange(&mut self, i: usize) -> Result<()> {
         let mut next = self.clone();
         if i >= next.flanges.len() {
-            return invalid("no such flange");
+            return invalid("that flange isn't in the part");
         }
         next.renumber(i, 0)?;
         next.flanges.remove(i);
@@ -630,9 +633,10 @@ impl SheetPart {
     }
 
     pub fn from_text(text: &str) -> Result<SheetPart> {
-        let p: SheetPart = serde_json::from_str(text).map_err(|e| DocError::Invalid(format!("the sheet-metal part does not read: {e}")))?;
+        let p: SheetPart =
+            serde_json::from_str(text).map_err(|e| DocError::Invalid(format!("the sheet-metal part can't be read ({e})")))?;
         if p.kind != KIND {
-            return invalid(format!("a part of kind {:?}, made by a newer Daedalus", p.kind));
+            return invalid(format!("the part was made by a newer version of Daedalus ({})", p.kind));
         }
         Ok(p)
     }
@@ -678,7 +682,7 @@ impl SheetPart {
     pub fn add_jog(&mut self, a: [f64; 3], b: [f64; 3], step: f64, angle_deg: f64, down: bool) -> Result<()> {
         check_flange(step, angle_deg)?;
         if angle_deg >= 179.0 {
-            return invalid("a jog's bends must be less than 179 degrees");
+            return invalid("a jog's bends have to be less than 179 degrees");
         }
         let fold = Some(FoldLine { a, b, jog: true });
         self.add(FlangeAsked { pick: a, height: step, angle_deg, position: "centerline".into(), down, fold, ..Default::default() })
@@ -703,7 +707,7 @@ impl SheetPart {
         check_path(legs)?;
         let mut next = self.clone();
         if next.flanges.get(i).is_none_or(|f| f.path.is_empty()) {
-            return invalid("that is not a path flange");
+            return invalid("it isn't a path flange");
         }
         next.renumber(i, legs.len())?;
         let f = &mut next.flanges[i];
@@ -753,7 +757,7 @@ impl SheetPart {
     /// Hole `i` moved or resized. The part is unchanged if it fails.
     pub fn set_hole(&mut self, i: usize, at: [f64; 2], round: bool, size: [f64; 2]) -> Result<()> {
         let mut next = self.clone();
-        let Some(h) = next.flanges.get_mut(i).and_then(|f| f.hole.as_mut()) else { return invalid("that is not a hole") };
+        let Some(h) = next.flanges.get_mut(i).and_then(|f| f.hole.as_mut()) else { return invalid("it isn't a hole") };
         (h.at, h.round, h.size) = (at, round, size);
         check_hole(h)?;
         next.rebuild()?;
@@ -803,7 +807,11 @@ impl SheetPart {
         let (t, r) = (self.sheet.t, self.rule.bend_radius);
         let mut out = Vec::new();
         if r < t {
-            out.push(format!("Bend radius {} mm is tighter than the {} mm thickness: some materials crack.", fmt_mm(r), fmt_mm(t)));
+            out.push(format!(
+                "The bend radius of {} mm is smaller than the thickness of {} mm, so some materials may crack.",
+                fmt_mm(r),
+                fmt_mm(t)
+            ));
         }
         for (i, f) in self.flanges.iter().enumerate() {
             let heights: Vec<f64> = match f.kind() {
@@ -813,7 +821,7 @@ impl SheetPart {
             };
             for h in heights.into_iter().filter(|&h| h < 4.0 * t) {
                 out.push(format!(
-                    "Flange {} is {} mm high, under 4 x thickness ({} mm): it may be too short to bend.",
+                    "Flange {} is {} mm high, which may be too short to bend. Make it at least 4 times the thickness ({} mm).",
                     i + 1,
                     fmt_mm(h),
                     fmt_mm(4.0 * t)
@@ -833,7 +841,7 @@ impl SheetPart {
                             - b.allowance / 2.0;
                     if d < near {
                         out.push(format!(
-                            "Hole {} is {} mm from bend {}: under 2.5 x thickness + radius ({} mm), it may pull out of shape.",
+                            "Hole {} is {} mm from bend {} and may pull out of shape. Keep it at least {} mm away (2.5 times the thickness plus the radius).",
                             h + 1,
                             fmt_mm(d.max(0.0)),
                             k + 1,
@@ -1047,7 +1055,7 @@ fn face_frame(mesh: &Mesh, f: usize) -> Option<FaceFrame> {
 /// A sheet-metal part made from face `f` of `mesh`: the face's outline and holes (circles and arcs drawn in Daedalus become
 /// true arcs), the sheet `rule`'s thickness growing out of the face's front. Returns the part and its placement in the model.
 pub fn part_from_face(mesh: &Mesh, f: usize, material: &str, rule: RuleValues) -> Result<(SheetPart, Xform)> {
-    let Some((o, x, y, n)) = face_frame(mesh, f) else { return invalid("that face has no plane") };
+    let Some((o, x, y, n)) = face_frame(mesh, f) else { return invalid("that face isn't flat") };
     let to2 = |p: [f64; 3]| {
         let d = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
         Vec2::new((d[0] * x[0] + d[1] * x[1] + d[2] * x[2]) * MM, (d[0] * y[0] + d[1] * y[1] + d[2] * y[2]) * MM)
@@ -1531,7 +1539,7 @@ mod tests {
         assert!(c.iter().any(|s| s.starts_with("Hole 1 is") && s.contains("bend 1")), "{c:?}");
         // a radius under the thickness
         close.set_rule("Tight", RuleValues { bend_radius: 1.0, ..close.rule }).unwrap();
-        assert!(close.shop_checks().iter().any(|s| s.starts_with("Bend radius 1 mm")), "{:?}", close.shop_checks());
+        assert!(close.shop_checks().iter().any(|s| s.starts_with("The bend radius of 1 mm")), "{:?}", close.shop_checks());
     }
 
     #[test]

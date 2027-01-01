@@ -223,11 +223,11 @@ impl Stress {
     /// Its result is as the file had it; when the part's shape is not the one it was made on, the result is out of date and
     /// only the picks found by their faces' identities are kept.
     pub fn from_text(model: &Model, text: &str) -> Result<Stress, String> {
-        let bad = |what: &str| format!("the saved Stress Test is not readable ({what})");
+        let bad = |what: &str| format!("its saved data is damaged ({what})");
         let mut lines = text.lines();
         let version = match lines.next().and_then(|l| l.strip_prefix("stress ")).and_then(|v| v.trim().parse::<u32>().ok()) {
             Some(v) if v <= VERSION => v,
-            Some(_) => return Err("the saved Stress Test is from a newer Daedalus".into()),
+            Some(_) => return Err("it was saved by a newer version of Daedalus".into()),
             None => return Err(bad("no version")),
         };
         let mut place: Vec<usize> = Vec::new();

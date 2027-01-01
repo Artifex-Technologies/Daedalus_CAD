@@ -1071,7 +1071,7 @@ mod tests {
         for (n, (positions, outer, holes)) in faces.iter().enumerate() {
             let (old_ring, old_pts) = old_bridged(positions, outer, holes);
             if (unfit..unfit + 2).contains(&n) {
-                assert!(old_pts.iter().flatten().any(|v| !v.is_finite()), "face {n} has a corner that is not a finite number");
+                assert!(old_pts.iter().flatten().any(|v| !v.is_finite()), "face {n} has a corner that isn't a valid number");
             }
             for fast in [false, true] {
                 let (ring, pts) = bridged_by(positions, outer, holes, fast);

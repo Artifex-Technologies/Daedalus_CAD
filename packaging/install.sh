@@ -13,7 +13,7 @@ MIME="$HOME/.local/share/mime"
 if [ "${1:-}" = "--uninstall" ]; then
     rm -f "$BIN" "$APPS/daedalus.desktop" "$ICONS/daedalus.svg" "$MIME/packages/daedalus.xml"
     update-mime-database "$MIME" 2>/dev/null || true
-    echo "Daedalus uninstalled."
+    echo "Removed Daedalus."
     exit 0
 fi
 
@@ -30,4 +30,4 @@ install -m 644 packaging/daedalus-mime.xml "$MIME/packages/daedalus.xml"
 update-mime-database "$MIME" 2>/dev/null || true
 update-desktop-database "$APPS" 2>/dev/null || true
 gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
-echo "Installed: $BIN (run 'daedalus' or find Daedalus CAD in the application menu)"
+echo "Installed Daedalus. Open Daedalus CAD from the app menu, or run $BIN."
