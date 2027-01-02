@@ -84,7 +84,7 @@ fn words(line: &str) -> Vec<String> {
 }
 
 fn num<T: std::str::FromStr>(w: Option<&String>, line: usize) -> Result<T, IoError> {
-    w.and_then(|s| s.parse().ok()).ok_or_else(|| IoError::Parse(format!("line {line}: a number is missing or unreadable")))
+    w.and_then(|s| s.parse().ok()).ok_or_else(|| IoError::Parse(format!("line {line}: a number is missing or wrong")))
 }
 
 /// Reads a `.dskp` file into a scene.
@@ -95,16 +95,16 @@ pub fn read(bytes: &[u8]) -> Result<Scene, IoError> {
 }
 
 fn read_any(bytes: &[u8]) -> Result<Scene, IoError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("not UTF-8 text".into()))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("the file isn't UTF-8 text".into()))?;
     let mut lines =
         text.lines().enumerate().map(|(i, l)| (i + 1, l)).filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
-    let (_, head) = lines.next().ok_or_else(|| IoError::Parse("empty file".into()))?;
+    let (_, head) = lines.next().ok_or_else(|| IoError::Parse("the file is empty".into()))?;
     let head = words(head);
     if head.first().map(String::as_str) != Some("daedalus-skp") {
-        return Err(IoError::Parse("not a .dskp file (from skp-convert)".into()));
+        return Err(IoError::Parse("it isn't a .dskp file from skp-convert".into()));
     }
     if num::<u32>(head.get(1), 1)? > 1 {
-        return Err(IoError::Unsupported("a .dskp file from a newer skp-convert".into()));
+        return Err(IoError::Unsupported("it was made by a newer version of skp-convert".into()));
     }
     let mut colors: HashMap<i64, [u8; 3]> = HashMap::new();
     let mut defs: Vec<(i64, Block)> = Vec::new();
@@ -139,7 +139,7 @@ fn read_any(bytes: &[u8]) -> Result<Scene, IoError> {
             ("v", Some(b)) => {
                 let c: Vec<f64> = (1..4).map(|i| num::<f64>(w.get(i), n)).collect::<Result<_, _>>()?;
                 if c.iter().any(|x| !x.is_finite()) {
-                    return Err(IoError::Parse(format!("line {n}: not a finite number")));
+                    return Err(IoError::Parse(format!("line {n}: not a valid number")));
                 }
                 b.positions.push([c[0], c[1], c[2]]);
             }
@@ -159,12 +159,12 @@ fn read_any(bytes: &[u8]) -> Result<Scene, IoError> {
                         return Err(IoError::Parse(format!("line {n}: a face has an empty loop")));
                     }
                     if len > w.len() - at {
-                        return Err(IoError::Parse(format!("line {n}: a loop names more corners than the line holds")));
+                        return Err(IoError::Parse(format!("line {n}: a loop has fewer corners than it should")));
                     }
                     let ring: Vec<u32> = (at..at + len).map(|i| num::<u32>(w.get(i), n)).collect::<Result<_, _>>()?;
                     at += len;
                     if ring.iter().any(|&i| i as usize >= b.positions.len()) {
-                        return Err(IoError::Parse(format!("line {n}: a face uses a vertex not defined above")));
+                        return Err(IoError::Parse(format!("line {n}: a face uses a vertex that isn't in the file yet")));
                     }
                     rings.push(ring);
                 }
@@ -173,7 +173,7 @@ fn read_any(bytes: &[u8]) -> Result<Scene, IoError> {
             ("l" | "s", Some(b)) => {
                 let (a, c): (u32, u32) = (num(w.get(1), n)?, num(w.get(2), n)?);
                 if a.max(c) as usize >= b.positions.len() {
-                    return Err(IoError::Parse(format!("line {n}: an edge uses a vertex not defined above")));
+                    return Err(IoError::Parse(format!("line {n}: an edge uses a vertex that isn't in the file yet")));
                 }
                 if kind == "l" {
                     b.lines.push([a, c])
@@ -190,7 +190,7 @@ fn read_any(bytes: &[u8]) -> Result<Scene, IoError> {
                 let material = if w.len() > 14 { num(w.get(14), n)? } else { -1 };
                 b.instances.push((def, m, material));
             }
-            (other, _) => return Err(IoError::Parse(format!("line {n}: unexpected {other:?}"))),
+            (other, _) => return Err(IoError::Parse(format!("line {n}: unknown entry \"{other}\""))),
         }
     }
     let top = top.ok_or_else(|| IoError::Parse("the file has no top level".into()))?;
@@ -688,7 +688,10 @@ end
     #[test]
     fn bad_files_are_refused() {
         assert!(read(b"hello\n").is_err());
-        assert!(read(b"daedalus-skp 1\ntop\nf -1 0 0 1 1 3 0 1 2\nend\n").unwrap_err().to_string().contains("vertex not defined"));
+        assert!(read(b"daedalus-skp 1\ntop\nf -1 0 0 1 1 3 0 1 2\nend\n")
+            .unwrap_err()
+            .to_string()
+            .contains("vertex that isn't in the file"));
         assert!(read(b"daedalus-skp 2\n").is_err());
         assert!(read(b"daedalus-skp 1\n").unwrap_err().to_string().contains("no top level"));
     }
@@ -704,7 +707,7 @@ end
         refused("1 0", "empty loop");
         refused("2 0 3 0 1 2", "empty loop");
         refused("2 3 0 1 2 0", "empty loop");
-        refused(&format!("1 {} 0 1 2", usize::MAX), "more corners than the line holds");
+        refused(&format!("1 {} 0 1 2", usize::MAX), "fewer corners than it should");
         // and a face with its loop is read
         assert_eq!(read(with_face("1 3 0 1 2").as_bytes()).unwrap().root.mesh.faces.len(), 1);
     }

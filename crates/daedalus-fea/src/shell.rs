@@ -471,7 +471,7 @@ fn mesh_plate(plate: &Plate, divisions: usize) -> Result<PlateMesh, String> {
         }
     }
     if nodes.is_empty() {
-        return Err("the plate is too thin for this many elements: raise the number of elements".into());
+        return Err("the plate is too thin for this many elements. Use more elements".into());
     }
     Ok(PlateMesh { nx, ny, hx, hy, cell, node, nodes })
 }
@@ -541,7 +541,7 @@ fn face_nodes(plate: &Plate, mesh: &PlateMesh, part: &Part, face: &[usize]) -> V
 
 /// Runs a study on a plate: an element mesh of its mid-surface, each load case solved on one factor of the stiffness.
 pub fn run(plate: &Plate, part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> Result<Vec<Report>, String> {
-    progress(0.02, "making shell elements of the plate");
+    progress(0.02, "Dividing the plate into elements");
     let m = &study.material;
     let mut divisions = if study.divisions == 0 { AUTO_ELEMENTS } else { study.divisions };
     // as fine as the factor's size allows
@@ -559,7 +559,7 @@ pub fn run(plate: &Plate, part: &Part, study: &Study, progress: &mut dyn FnMut(f
     let elements = mesh.cells().count();
     // which model axis each of the plate's x, y, normal is
     let ax = [(plate.axis + 1) % 3, (plate.axis + 2) % 3, plate.axis];
-    progress(0.05, "finding the supports");
+    progress(0.05, "Finding the supports");
     // supports: an edge face clamps its nodes, a top or bottom face holds their normal movement
     let mut fixed = vec![false; dofs];
     let mut held = 0;
@@ -576,9 +576,9 @@ pub fn run(plate: &Plate, part: &Part, study: &Study, progress: &mut dyn FnMut(f
         }
     }
     if held == 0 {
-        return Err("the faces chosen as supports are too small for this element size: raise the number of elements".into());
+        return Err("the faces chosen as supports are too small for this element size. Use more elements".into());
     }
-    progress(0.08, "factoring the plate's stiffness");
+    progress(0.08, "Working out the plate's stiffness");
     let mut k = Band { n: dofs, b: band, a: vec![0.0; dofs * (band + 1)] };
     for (i, j) in mesh.cells() {
         let c = mesh.corners(i, j);
@@ -605,13 +605,13 @@ pub fn run(plate: &Plate, part: &Part, study: &Study, progress: &mut dyn FnMut(f
         }
     }
     if !k.factor() {
-        return Err("a piece of the plate is not held by any support (it would move freely): add a support on it".into());
+        return Err("a piece of the plate isn't held by any support, so it would move freely. Add a support to it".into());
     }
     let area: f64 = elements as f64 * mesh.hx * mesh.hy;
     let true_volume = mesh_volume(&part.triangles).abs();
     let volume_error = (area * t - true_volume) / true_volume;
     let mut notes = vec![format!(
-        "worked out as a thin plate of shell elements ({} of {:.2} x {:.2} mm, {:.2} mm thick)",
+        "solved as a thin plate with {} shell elements ({:.2} x {:.2} mm, {:.2} mm thick)",
         elements,
         mesh.hx * 1e3,
         mesh.hy * 1e3,
@@ -619,14 +619,14 @@ pub fn run(plate: &Plate, part: &Part, study: &Study, progress: &mut dyn FnMut(f
     )];
     if volume_error.abs() > 0.05 {
         notes.push(format!(
-            "the elements' area differs from the plate's by {:.0}%: holes and edges are stepped to the element size; more elements give a truer result",
+            "the elements' area differs from the plate's by {:.0}% because holes and edges are rounded to the element size. More elements give a more accurate result",
             volume_error * 100.0
         ));
     }
     let many = study.cases.len();
     let mut reports = Vec::with_capacity(many);
     for (ci, case) in study.cases.iter().enumerate() {
-        progress(0.1 + 0.9 * ci as f32 / many as f32, &if many > 1 { format!("{}: solving", case.name) } else { "solving".to_string() });
+        progress(0.1 + 0.9 * ci as f32 / many as f32, &if many > 1 { format!("{}: Solving", case.name) } else { "Solving".to_string() });
         let f = case_forces(plate, &mesh, part, case, m, &ax)?;
         let mut rhs = f.clone();
         for (i, r) in rhs.iter_mut().enumerate() {
@@ -741,7 +741,7 @@ pub fn run(plate: &Plate, part: &Part, study: &Study, progress: &mut dyn FnMut(f
             shells: true,
         });
     }
-    progress(1.0, "done");
+    progress(1.0, "Finished");
     Ok(reports)
 }
 
@@ -762,11 +762,7 @@ fn case_forces(plate: &Plate, mesh: &PlateMesh, part: &Part, case: &LoadCase, m:
     for (li, load) in case.loads.iter().enumerate() {
         let nodes = face_nodes(plate, mesh, part, &load.faces);
         if nodes.is_empty() {
-            return Err(format!(
-                "the faces of load {} of {} are too small for this element size: raise the number of elements",
-                li + 1,
-                case.name
-            ));
+            return Err(format!("the faces of load {} in {} are too small for this element size. Use more elements", li + 1, case.name));
         }
         for (n, w) in nodes {
             for d in 0..3 {
@@ -929,6 +925,6 @@ mod tests {
         s.cases[0].loads = vec![Load { faces: vec![1], force: [0.0, 0.0, -1.0] }];
         s.divisions = 50;
         // the second plate is not held: the factor says so
-        assert!(run(&p, &part, &s, &mut |_, _| {}).unwrap_err().contains("not held"));
+        assert!(run(&p, &part, &s, &mut |_, _| {}).unwrap_err().contains("isn't held"));
     }
 }

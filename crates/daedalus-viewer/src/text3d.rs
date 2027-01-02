@@ -172,7 +172,7 @@ pub fn geometry(
     plane: &daedalus_core::Plane,
     font: Option<&Path>,
 ) -> Result<daedalus_core::Mesh, String> {
-    let letters = outlines(text, height, font).ok_or("the font could not be read")?;
+    let letters = outlines(text, height, font).ok_or("the font can't be read")?;
     let mut all = daedalus_core::Mesh::new();
     for rings in &letters {
         let cap = daedalus_core::profile::faces(rings, plane).map_err(|e| e.to_string())?;
@@ -183,7 +183,7 @@ pub fn geometry(
         all.append(&part);
     }
     if all.faces.is_empty() {
-        return Err("there are no letters to make".into());
+        return Err("there's no text to draw".into());
     }
     Ok(all)
 }

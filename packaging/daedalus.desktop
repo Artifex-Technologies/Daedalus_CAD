@@ -2,7 +2,7 @@
 Type=Application
 Name=Daedalus CAD
 GenericName=3D Modeler
-Comment=SketchUp-style 3D modeling, 2D drafting and sheet metal
+Comment=Draw 3D models, 2D plans, and sheet-metal parts
 Exec=daedalus %f
 Icon=daedalus
 Terminal=false

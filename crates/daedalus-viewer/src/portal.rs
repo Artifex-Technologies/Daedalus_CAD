@@ -37,7 +37,7 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
     let models = vec!["*.ddls", "*.daedalus", "*.step", "*.stp", "*.skp", "*.dskp", "*.stl", "*.obj", "*.dxf", "*.dae", "*.ply"];
     match purpose {
         Purpose::Open => vec![
-            ("Models Daedalus opens", models),
+            ("Supported models", models),
             ("Daedalus models (.ddls, .daedalus)", vec!["*.ddls", "*.daedalus"]),
             ("STEP (.step, .stp)", vec!["*.step", "*.stp"]),
             ("SketchUp models (.skp)", vec!["*.skp", "*.dskp"]),
@@ -59,7 +59,7 @@ fn filters(purpose: Purpose) -> Vec<(&'static str, Vec<&'static str>)> {
         Purpose::Step | Purpose::PartStep => vec![("STEP (.step)", vec!["*.step", "*.stp"])],
         Purpose::FlatDxf => vec![("DXF flat pattern (.dxf)", vec!["*.dxf"])],
         Purpose::BendTable => vec![("Bend tables (.csv)", vec!["*.csv", "*.txt"]), ("All files", vec!["*"])],
-        Purpose::CalculixDeck => vec![("CalculiX input deck (.inp)", vec!["*.inp"])],
+        Purpose::CalculixDeck => vec![("CalculiX input file (.inp)", vec!["*.inp"])],
         Purpose::Export => vec![
             ("STL", vec!["*.stl"]),
             ("OBJ", vec!["*.obj"]),
@@ -78,7 +78,7 @@ fn title(purpose: Purpose) -> &'static str {
         Purpose::SaveAs(_) => "Save the model",
         Purpose::Copy => "Save a full copy of the model (.ddls)",
         Purpose::Import => "Import a model",
-        Purpose::Export => "Export the model as",
+        Purpose::Export => "Export the model",
         Purpose::Texture => "Choose an image for the texture",
         Purpose::Step => "Export exact solids for fabrication (STEP)",
         Purpose::PartStep => "Export the part as STEP",
@@ -201,7 +201,7 @@ mod tests {
         assert_eq!(f.len(), 8);
         assert_eq!(f[0], (Format::Obj.label(), vec!["*.obj"]));
         assert_eq!(f[1].1, vec!["*.step", "*.stp"]);
-        assert_eq!(filters(Purpose::SaveAs(Format::Step))[0].0, "STEP (.step): opens in every CAD program");
+        assert_eq!(filters(Purpose::SaveAs(Format::Step))[0].0, "STEP (.step): opens in most CAD apps");
         assert!(filters(Purpose::Open)[0].1.contains(&"*.ddls") && filters(Purpose::Open)[0].1.contains(&"*.stp"));
         assert_eq!(filter_ending(&[(0, "*.step".into()), (0, "*.stp".into())]).as_deref(), Some("step"));
         assert_eq!(filter_ending(&[(0, "*".into())]), None);

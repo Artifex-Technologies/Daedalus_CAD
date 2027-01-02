@@ -37,7 +37,7 @@ pub fn scene_step(scene: &Scene) -> Result<StepReport> {
     }
     walk(scene, &scene.root, &Xform::IDENTITY, &mut bodies, &mut report, 0)?;
     if bodies.is_empty() {
-        return Err(crate::util::DocError::Invalid("there is no closed solid or sheet-metal part to export".into()));
+        return Err(crate::util::DocError::Invalid("there's no closed solid or sheet-metal part to export".into()));
     }
     report.text = part::step(&bodies)?;
     Ok(report)

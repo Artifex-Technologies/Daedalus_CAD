@@ -24,17 +24,17 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
 /// Convert to Sheet Metal under way: what is picked, the material, Convert.
 fn convert_form(ui: &mut egui::Ui, v: &UiView, (name, fixed, bends): &(String, bool, usize), actions: &mut Vec<UiAction>) {
     ui.label(format!("Convert {name} to sheet metal"));
-    ui.label(RichText::new(if *fixed { "✔ the face that stays put" } else { "Click the face that stays put" }).weak());
+    ui.label(RichText::new(if *fixed { "✔ Fixed face chosen" } else { "Click the face that stays in place" }).weak());
     ui.label(
         RichText::new(match bends {
-            0 => "Click each edge that becomes a bend".to_string(),
-            1 => "✔ 1 bend edge (click more, or Convert)".to_string(),
-            n => format!("✔ {n} bend edges (click more, or Convert)"),
+            0 => "Click each edge that should bend".to_string(),
+            1 => "✔ 1 bend edge. Click more, or click Convert.".to_string(),
+            n => format!("✔ {n} bend edges. Click more, or click Convert."),
         })
         .weak(),
     );
     ui.label(
-        RichText::new("A solid with thin walls keeps their thickness; any other gets the thickness below inside its outer faces.")
+        RichText::new("If the solid has thin walls, the part keeps their thickness. Otherwise it gets the thickness below, measured inward from its outer faces.")
             .weak()
             .small(),
     );
@@ -88,13 +88,13 @@ fn material_fields(ui: &mut egui::Ui, v: &UiView, id: egui::Id, start: (usize, f
     let (mut preset, mut t, mut k, mut r) = ui
         .data_mut(|d| d.get_temp::<(usize, String, String, String)>(id))
         .unwrap_or_else(|| (start.0, fmt(start.1), fmt(start.2), fmt(start.3)));
-    let shown = v.materials.get(preset).map(|m| m.0.as_str()).unwrap_or("Typed in");
+    let shown = v.materials.get(preset).map(|m| m.0.as_str()).unwrap_or("Custom");
     let first_table = v.materials.len() - v.table_rows;
     egui::ComboBox::from_id_salt((id, "material")).selected_text(shown).width(ui.available_width() - 8.0).show_ui(ui, |ui| {
         for (i, m) in v.materials.iter().enumerate() {
             if i == first_table {
                 ui.separator();
-                ui.label(RichText::new("From my bend table").weak().small());
+                ui.label(RichText::new("From your bend table").weak().small());
             }
             if ui.selectable_label(preset == i, &m.0).clicked() {
                 preset = i;
@@ -104,14 +104,14 @@ fn material_fields(ui: &mut egui::Ui, v: &UiView, id: egui::Id, start: (usize, f
         if first_table == v.materials.len() {
             ui.separator();
         }
-        if ui.selectable_label(preset == usize::MAX, "Typed in").clicked() {
+        if ui.selectable_label(preset == usize::MAX, "Custom").clicked() {
             preset = usize::MAX;
         }
     });
     let (t0, k0, r0) = (t.clone(), k.clone(), r.clone());
-    let mut enter = field(ui, "Thickness", &mut t, "Sheet thickness, mm (or with a unit: 0.125\")");
-    enter |= field(ui, "K-factor", &mut k, "Where the neutral line sits in the bend, 0 to 1: use your fabricator's value");
-    enter |= field(ui, "Bend radius", &mut r, "Inside bend radius, mm: use your fabricator's value");
+    let mut enter = field(ui, "Thickness", &mut t, "Sheet thickness in mm, or with a unit: 0.125\"");
+    enter |= field(ui, "K-factor", &mut k, "Where the neutral line sits in the bend, from 0 to 1. Use your fabricator's value.");
+    enter |= field(ui, "Bend radius", &mut r, "Inside bend radius in mm. Use your fabricator's value.");
     if (&t, &k, &r) != (&t0, &k0, &r0) {
         preset = usize::MAX; // a value typed over the preset's
     }
@@ -126,29 +126,25 @@ fn material_fields(ui: &mut egui::Ui, v: &UiView, id: egui::Id, start: (usize, f
 /// No part selected: make one of the selected face.
 fn make_form(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     if !v.face_for_part {
-        ui.label(RichText::new("Select a sheet-metal part to edit it, or one face to make a part of it.").weak());
-        ui.label(
-            RichText::new("The face's outline and holes become the flat part; it grows out of the face's front by the thickness.")
-                .weak()
-                .small(),
-        );
+        ui.label(RichText::new("Select a sheet-metal part to edit it, or a single face to make a new part.").weak());
+        ui.label(RichText::new("The part takes the face's outline and holes. Its thickness is added in front of the face.").weak().small());
         ui.add_space(4.0);
         if ui
             .add_enabled(v.editable, egui::Button::new("Convert a solid…").selected(v.tool == Tool::SheetConvert))
-            .on_hover_text("A solid group or component you modelled (say, with 2 mm walls) into a part with bends")
+            .on_hover_text("Turn a solid group or component, such as a box with 2 mm walls, into a part with bends")
             .clicked()
         {
             actions.push(UiAction::Tool(Tool::SheetConvert));
         }
         return;
     }
-    ui.label("Make a sheet-metal part of the selected face");
+    ui.label("Make a sheet-metal part from the selected face");
     ui.add_space(4.0);
     let first = &v.materials[0];
     let (values, preset, enter) = material_fields(ui, v, egui::Id::new("sheet-make"), (0, first.1, first.2, first.3));
     ui.add_space(4.0);
-    ui.label(RichText::new("Presets are typical values only: check your fabricator's K-factor and bend radius.").weak().small());
-    let clicked = ui.add_enabled(v.editable && values.is_some(), egui::Button::new("Make Part")).clicked();
+    ui.label(RichText::new("Presets are typical values. Check the K-factor and bend radius with your fabricator.").weak().small());
+    let clicked = ui.add_enabled(v.editable && values.is_some(), egui::Button::new("Make part")).clicked();
     if let Some((t, k, r)) = values.filter(|_| clicked || enter) {
         actions.push(UiAction::MakeSheetPart(t, k, r, preset));
     }
@@ -187,7 +183,7 @@ fn drawing_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<U
         material_fields(ui, v, egui::Id::new(("sheet-rule", s.key)), (preset, s.thickness, s.k_factor, s.bend_radius));
     let clicked = ui
         .add_enabled(v.editable && values.is_some(), egui::Button::new("Apply"))
-        .on_hover_text("The part is made again with these values; its flanges stay")
+        .on_hover_text("Rebuilds the part with these values and keeps its flanges")
         .clicked();
     if let Some((t, k, r)) = values.filter(|_| clicked || enter) {
         actions.push(UiAction::SheetRule(t, k, r, preset));
@@ -196,9 +192,9 @@ fn drawing_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<U
     ui.add_space(6.0);
     reliefs(ui, v, s, actions);
     ui.add_space(6.0);
-    ui.strong("Flanges, folds, jogs and holes");
+    ui.strong("Flanges, folds, jogs, and holes");
     if s.flanges.is_empty() {
-        ui.label(RichText::new("None yet: the Flange, Fold and Hole tools (3D tab) add them.").weak());
+        ui.label(RichText::new("None yet. Add them with the Flange, Fold, and Hole tools on the 3D tab.").weak());
         return;
     }
     egui::Grid::new(("sheet-flanges", s.key)).num_columns(6).spacing([4.0, 3.0]).show(ui, |ui| {
@@ -225,11 +221,11 @@ fn drawing_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<U
                 None
             } else {
                 let hint = if hem {
-                    "Hem length to its outer face, mm"
+                    "Hem length to its outer face, in mm"
                 } else if jog {
-                    "The jog's step, face to face, mm"
+                    "Jog step, measured face to face, in mm"
                 } else {
-                    "Height from the outside of the bend, mm"
+                    "Height from the outside of the bend, in mm"
                 };
                 Some(ui.add(egui::TextEdit::singleline(&mut th).desired_width(56.0)).on_hover_text(hint))
             };
@@ -238,12 +234,13 @@ fn drawing_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<U
                 ui.label(RichText::new("hem").weak());
                 ui.label("");
             } else {
-                r2 =
-                    Some(ui.add(egui::TextEdit::singleline(&mut ta).desired_width(40.0)).on_hover_text("Bend angle, degrees (90: square)"));
+                r2 = Some(
+                    ui.add(egui::TextEdit::singleline(&mut ta).desired_width(40.0)).on_hover_text("Bend angle in degrees. 90 is square."),
+                );
                 if jog {
                     ui.label(RichText::new("jog").weak());
                 } else if fold {
-                    egui::ComboBox::from_id_salt((id, "pos")).selected_text(if tp == 1 { "Mould" } else { "Centre" }).width(64.0).show_ui(
+                    egui::ComboBox::from_id_salt((id, "pos")).selected_text(if tp == 1 { "Mold" } else { "Center" }).width(64.0).show_ui(
                         ui,
                         |ui| {
                             for (k, p) in FoldPosition::ALL.iter().enumerate() {
@@ -269,7 +266,7 @@ fn drawing_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<U
                 td = !td;
                 changed = true;
             }
-            if ui.small_button("×").on_hover_text("Take it away").clicked() {
+            if ui.small_button("×").on_hover_text("Remove").clicked() {
                 actions.push(UiAction::SheetRemoveFlange(i));
             }
             let enter = (r1.as_ref().is_some_and(|r| r.lost_focus()) || r2.as_ref().is_some_and(|r| r.lost_focus()))
@@ -289,16 +286,16 @@ fn drawing_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<U
             ui.end_row();
         }
     });
-    ui.label(RichText::new("Enter applies a change.").weak().small());
+    ui.label(RichText::new("Press Enter to apply a change.").weak().small());
 }
 
 /// The reliefs: what is cut where two flanges meet at a corner, and where a bend ends short of an edge.
 fn reliefs(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<UiAction>) {
     const SHAPES: [(&str, &str); 4] = [
-        ("None", "Nothing cut: the bends end square at the corner"),
-        ("Round", "A round cut about the corner of the bends"),
-        ("Square", "A square cut on the corner of the bends (what cutting shops such as SendCutSend ask for)"),
-        ("Tear", "Both bends run to the corner; each end is cut straight from there"),
+        ("None", "No cut. The bends end square at the corner."),
+        ("Round", "A round cut around the corner of the bends"),
+        ("Square", "A square cut at the corner of the bends. Cutting shops such as SendCutSend ask for this one."),
+        ("Tear", "Both bends run to the corner, and each end is cut straight from there"),
     ];
     ui.strong("Reliefs");
     let id = egui::Id::new(("sheet-relief", s.key));
@@ -315,9 +312,10 @@ fn reliefs(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<UiAct
             }
         }
     });
-    changed |= field(ui, "Corner size", &mut tc, "How far across the corner relief is, mm (Enter sets it)");
-    changed |= field(ui, "Bend relief width", &mut tw, "Width of the cut where a bend stops short of an edge, mm (Enter sets it)");
-    changed |= field(ui, "Bend relief depth", &mut td, "How far that cut runs past the bend, mm (Enter sets it)");
+    changed |= field(ui, "Corner size", &mut tc, "Width of the corner relief in mm. Press Enter to apply.");
+    changed |=
+        field(ui, "Bend relief width", &mut tw, "Width of the cut where a bend stops short of an edge, in mm. Press Enter to apply.");
+    changed |= field(ui, "Bend relief depth", &mut td, "How far that cut goes past the bend, in mm. Press Enter to apply.");
     if let (Some(c), Some(w), Some(d)) = (mm(&tc), mm(&tw), mm(&td)) {
         if changed && v.editable && (shape, c, w, d) != s.relief && c >= 0.0 && w >= 0.0 && d >= 0.0 {
             actions.push(UiAction::SheetRelief(shape, c, w, d));
@@ -337,7 +335,7 @@ fn position_short(i: usize) -> &'static str {
 /// 3D: the part in the model bent or flat, the Flange tool and what it adds, STEP of the part.
 fn model_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<UiAction>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Show it").weak());
+        ui.label(RichText::new("Show").weak());
         if ui.selectable_label(!s.flat, "Bent").clicked() && s.flat {
             actions.push(UiAction::SheetFlat(false));
         }
@@ -364,11 +362,11 @@ fn model_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<UiA
         ui.data_mut(|d| d.get_temp::<(bool, String)>(path_id)).unwrap_or_else(|| (on0, daedalus_sheet::part::legs_text(&legs0)));
     let mut path_changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Kind").weak());
+        ui.label(RichText::new("Type").weak());
         for (hem, path, name, hint) in [
             (false, false, "Flange", "Bent up to the angle"),
-            (true, false, "Hem", "Folded right back onto the sheet"),
-            (false, true, "Path", "Several flanges, one on the next: a lip, a channel, a Z"),
+            (true, false, "Hem", "Folded flat back onto the sheet"),
+            (false, true, "Path", "Several flanges in a row, such as a lip, a channel, or a Z"),
         ] {
             if ui.selectable_label(thm == hem && on == path, name).on_hover_text(hint).clicked() {
                 (thm, on) = (hem, path);
@@ -387,10 +385,10 @@ fn model_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<UiA
         }
     });
     if on {
-        path_changed |= field(ui, "Legs", &mut tl, "Each leg's length (mm, from the outside of its bend) and turn (degrees), legs apart by commas: 20 90, 12 90 is a lip turned back over the part; 12 -90 turns it out. The first turn is from the sheet (positive: toward its top face), each after it from the leg before (Enter sets it)");
+        path_changed |= field(ui, "Legs", &mut tl, "For each leg, type its length in mm (from the outside of its bend) and its turn in degrees, with a comma between legs. 20 90, 12 90 makes a lip turned back over the part, and 12 -90 turns it outward. The first turn is measured from the sheet (positive is toward its top face), and the others from the leg before. Press Enter to apply.");
         let legs = parse_legs(&tl).and_then(|l| Legs::new(&l));
         if legs.is_none() {
-            ui.label(RichText::new(format!("Type each leg as a length and a turn, at most {}: 20 90, 12 90", Legs::MAX)).weak().small());
+            ui.label(RichText::new(format!("Type up to {} legs, each as a length and a turn: 20 90, 12 90", Legs::MAX)).weak().small());
         }
         if let Some(legs) = legs.filter(|l| path_changed && (true, l.get()) != (on0, &legs0[..])) {
             actions.push(UiAction::PathDefaults(true, legs));
@@ -409,9 +407,10 @@ fn model_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<UiA
         actions.push(UiAction::PathDefaults(false, legs));
     }
     ui.data_mut(|d| d.insert_temp(path_id, (on, tl)));
-    changed |= field(ui, if thm { "Length" } else { "Height" }, &mut th, "From the outside of the bend, mm (Enter sets it)");
+    changed |=
+        field(ui, if thm { "Length" } else { "Height" }, &mut th, "Measured from the outside of the bend, in mm. Press Enter to apply.");
     if !thm {
-        changed |= field(ui, "Angle", &mut ta, "Bend angle, degrees, 90 is square (Enter sets it)");
+        changed |= field(ui, "Angle", &mut ta, "Bend angle in degrees. 90 is square. Press Enter to apply.");
         ui.horizontal(|ui| {
             ui.label(RichText::new("Position").weak());
             for (k, p) in FlangePosition::ALL.iter().enumerate() {
@@ -439,7 +438,7 @@ fn model_tab(ui: &mut egui::Ui, v: &UiView, s: &SheetView, actions: &mut Vec<UiA
 fn step_button(ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
     if ui
         .button("Export part as STEP…")
-        .on_hover_text("The bent part as an exact solid, for the fabricator or another CAD program")
+        .on_hover_text("Exports the bent part as an exact solid for your fabricator or another CAD app")
         .clicked()
     {
         actions.push(UiAction::ExportPartStep);
@@ -462,7 +461,7 @@ fn hole_section(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Shape").weak());
         for (r, name, hint) in
-            [(true, "Round", "A round hole"), (false, "Rectangle", "A rectangular cut-out, its sides along and across the panel's bend")]
+            [(true, "Round", "A round hole"), (false, "Rectangle", "A rectangular cutout, lined up with the panel's bend")]
         {
             if ui.selectable_label(round == r, name).on_hover_text(hint).clicked() {
                 round = r;
@@ -471,10 +470,10 @@ fn hole_section(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         }
     });
     if round {
-        changed |= field(ui, "Diameter", &mut tw, "Hole diameter, mm (Enter sets it)");
+        changed |= field(ui, "Diameter", &mut tw, "Hole diameter in mm. Press Enter to apply.");
     } else {
-        changed |= field(ui, "Along the bend", &mut tw, "The cut-out's width along the panel's bend, mm (Enter sets it)");
-        changed |= field(ui, "Across", &mut th, "The cut-out's height across the panel, mm (Enter sets it)");
+        changed |= field(ui, "Along the bend", &mut tw, "Width of the cutout along the panel's bend, in mm. Press Enter to apply.");
+        changed |= field(ui, "Across", &mut th, "Height of the cutout across the panel, in mm. Press Enter to apply.");
     }
     if let (Some(w), Some(h)) = (mm(&tw), mm(&th)) {
         let size = [w, if round { w } else { h }];
@@ -490,20 +489,20 @@ fn bend_table(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     ui.horizontal(|ui| {
         let text = match v.table_rows {
             0 => "No bend table yet".to_string(),
-            1 => "1 material from my bend table".to_string(),
-            n => format!("{n} materials from my bend table"),
+            1 => "1 material from your bend table".to_string(),
+            n => format!("{n} materials from your bend table"),
         };
         ui.label(RichText::new(text).weak().small());
         if ui
             .small_button("Bend table…")
-            .on_hover_text("Choose your fabricator's bend table: a CSV with one row per material, thickness, inside radius and K-factor (or BD for the 90 degree bend deduction, or BA for its allowance). Lengths in mm, or with a unit: 0.060\". Its rows join the materials above; the file is kept in ~/.config/daedalus/bend-table.csv.")
+            .on_hover_text("Choose your fabricator's bend table. It's a CSV file with a material, thickness, inside radius, and K-factor in each row. Instead of the K-factor, a row can have BD and the bend deduction, or BA and the bend allowance, both for a 90° bend. Lengths are in mm, or add a unit: 0.060\". The materials are added to the list above. A copy is kept in ~/.config/daedalus/bend-table.csv and replaces the last one.")
             .clicked()
         {
             actions.push(UiAction::ImportBendTable);
         }
     });
     for n in v.table_note.iter().take(3) {
-        ui.label(RichText::new(format!("Bend table {n}")).weak().small());
+        ui.label(RichText::new(format!("Bend table, {n}")).weak().small());
     }
 }
 
@@ -522,22 +521,22 @@ fn text_row(
     let (mut ta, mut tb) = ui.data_mut(|d| d.get_temp::<(String, String)>(id)).unwrap_or_else(|| (first.clone(), second.clone()));
     ui.label(format!("{}", i + 1));
     let hint = if hole {
-        "Size, mm: a diameter (6) or along the bend x across (10 x 5)"
+        "Size in mm: a diameter (6), or along the bend x across it (10 x 5)"
     } else {
-        "Legs: length (mm) and turn (degrees) each, apart by commas"
+        "Each leg's length in mm and turn in degrees, with commas between legs"
     };
     let r1 = ui.add(egui::TextEdit::singleline(&mut ta).desired_width(if hole { 56.0 } else { 140.0 })).on_hover_text(hint);
     let mut r2 = None;
     if hole {
         r2 = Some(ui.add(egui::TextEdit::singleline(&mut tb).desired_width(64.0)).on_hover_text(format!(
-            "Its centre on {on}, mm: along the bend, then across the panel from where the bend ends (on the base: the flat's own x, y)"
+            "Center on {on}, in mm: along the bend, then across the panel from the end of the bend. On the base, it's x and y on the flat part."
         )));
         ui.label(RichText::new(format!("hole, {on}")).weak().small());
     } else {
         ui.label(RichText::new("path").weak());
         ui.label("");
     }
-    if ui.add_enabled(v.editable, egui::Button::new("×").small()).on_hover_text("Take it away").clicked() {
+    if ui.add_enabled(v.editable, egui::Button::new("×").small()).on_hover_text("Remove").clicked() {
         actions.push(UiAction::SheetRemoveFlange(i));
     }
     let enter = (r1.lost_focus() || r2.as_ref().is_some_and(|r| r.lost_focus())) && ui.input(|k| k.key_pressed(egui::Key::Enter));
@@ -581,9 +580,9 @@ fn fold_section(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         }
         ui.label(
             RichText::new(if v.tool == Tool::Fold && v.fold_first {
-                "now the line's second point"
+                "then click the second point"
             } else {
-                "then two points on a face: the line"
+                "then click two points on a face"
             })
             .weak(),
         );
@@ -594,11 +593,10 @@ fn fold_section(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
         ui.data_mut(|d| d.get_temp::<(bool, String, String, usize, bool)>(id)).unwrap_or_else(|| (j0, fmt(a0), fmt(s0), p0, d0));
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Kind").weak());
-        for (jog, name, hint) in [
-            (false, "Fold", "One bend along the line"),
-            (true, "Jog", "Two bends the opposite way: the far side steps aside and stays parallel"),
-        ] {
+        ui.label(RichText::new("Type").weak());
+        for (jog, name, hint) in
+            [(false, "Fold", "One bend along the line"), (true, "Jog", "Two opposite bends. The far side steps over and stays parallel.")]
+        {
             if ui.selectable_label(tj == jog, name).on_hover_text(hint).clicked() {
                 tj = jog;
                 changed = true;
@@ -612,14 +610,14 @@ fn fold_section(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
             }
         }
     });
-    changed |= field(ui, "Angle", &mut ta, "Bend angle, degrees, 90 is square (Enter sets it)");
+    changed |= field(ui, "Angle", &mut ta, "Bend angle in degrees. 90 is square. Press Enter to apply.");
     if tj {
-        changed |= field(ui, "Step", &mut ts, "How far the far side moves, face to face, mm (Enter sets it)");
+        changed |= field(ui, "Step", &mut ts, "How far the far side moves, face to face, in mm. Press Enter to apply.");
     } else {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Line").weak());
             for (k, p) in FoldPosition::ALL.iter().enumerate() {
-                if ui.selectable_label(tp == k, if k == 0 { "Centre" } else { "Mould" }).on_hover_text(p.label()).clicked() {
+                if ui.selectable_label(tp == k, if k == 0 { "Center" } else { "Mold" }).on_hover_text(p.label()).clicked() {
                     tp = k;
                     changed = true;
                 }
@@ -644,14 +642,14 @@ fn flat_tab(ui: &mut egui::Ui, s: &SheetView, actions: &mut Vec<UiAction>) {
     if !s.bends.is_empty() {
         ui.add_space(4.0);
         egui::Grid::new(("bend-table", s.key)).num_columns(6).spacing([10.0, 2.0]).striped(true).show(ui, |ui| {
-            for head in ["Bend", "Way", "Angle", "Included", "Radius", "Length"] {
+            for head in ["Bend", "Direction", "Angle", "Included", "Radius", "Length"] {
                 ui.label(RichText::new(head).weak().small());
             }
             ui.end_row();
             for (i, &(a, r, l, up)) in s.bends.iter().enumerate() {
                 ui.label(format!("{}", i + 1));
                 ui.label(RichText::new(if up { "Up" } else { "Down" }).color(if up { BEND_UP } else { BEND_DOWN }))
-                    .on_hover_text("Toward the blank's top face (up) or away from it (down), with the blank as the drawing shows it");
+                    .on_hover_text("Up bends toward the top face of the blank as it's drawn here. Down bends away from it.");
                 ui.label(format!("{}°", fmt(a)));
                 ui.label(format!("{}°", fmt(180.0 - a)));
                 ui.label(fmt(r));
@@ -663,23 +661,24 @@ fn flat_tab(ui: &mut egui::Ui, s: &SheetView, actions: &mut Vec<UiAction>) {
     ui.add_space(6.0);
     ui.strong("Shop checks");
     if s.checks.is_empty() {
-        ui.label(RichText::new("Nothing a shop would usually query.").weak());
+        ui.label(RichText::new("Nothing a shop would usually ask about.").weak());
     } else {
         for c in &s.checks {
             ui.label(RichText::new(format!("⚠ {c}")).color(Color32::from_rgb(214, 140, 30)));
         }
     }
-    ui.label(RichText::new("Rules of thumb only: your shop's own limits decide.").weak().small());
+    ui.label(RichText::new("These are rules of thumb. Your shop's own limits decide.").weak().small());
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if ui.button("DXF (mm)…").on_hover_text("Outline and holes on layer CUT, bend centre lines on BEND, 1:1").clicked() {
+        if ui.button("DXF (mm)…").on_hover_text("Outline and holes on layer CUT, bend center lines on layer BEND, at full size").clicked()
+        {
             actions.push(UiAction::ExportFlatDxf(false));
         }
         if ui.button("DXF (inches)…").clicked() {
             actions.push(UiAction::ExportFlatDxf(true));
         }
     });
-    ui.label(RichText::new("Check with your shop whether bend lines go in the cut file or are left out.").weak().small());
+    ui.label(RichText::new("Ask your shop if it wants the bend lines in the cut file.").weak().small());
 }
 
 /// Bend lines that bend up (toward the blank's top face) in the flat drawing and the bend table, and those that bend down.

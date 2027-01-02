@@ -75,17 +75,17 @@ pub enum SheetMetalError {
 impl fmt::Display for SheetMetalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SheetMetalError::InvalidMaterial(why) => write!(f, "invalid material: {why}"),
-            SheetMetalError::InvalidWidth => write!(f, "width must be a positive length"),
-            SheetMetalError::InvalidFlange { index } => write!(f, "flange {index} is not a length"),
+            SheetMetalError::InvalidMaterial(why) => write!(f, "{why}"),
+            SheetMetalError::InvalidWidth => write!(f, "the width has to be more than 0"),
+            SheetMetalError::InvalidFlange { index } => write!(f, "flange {index} isn't a length"),
             SheetMetalError::FlangeCount { flanges, bends } => {
                 write!(f, "{flanges} flanges need {} bends, got {bends}", flanges.saturating_sub(1))
             }
             SheetMetalError::InvalidBend { index } => {
-                write!(f, "bend {index}: angle must be between 0 and 180 degrees (exclusive) and radius a length not negative")
+                write!(f, "bend {index}: the angle has to be more than 0 and less than 180 degrees, and the radius can't be negative")
             }
             SheetMetalError::FlangeTooShort { index, length, needed } => {
-                write!(f, "flange {index} is {length} long but the bends need more than {needed}")
+                write!(f, "flange {index} is {length} long, but its bends need more than {needed}")
             }
         }
     }
@@ -111,10 +111,10 @@ pub fn bend_deduction(bend: Bend, m: Material) -> f64 {
 pub fn flat_pattern(profile: &Profile, m: Material, width: f64) -> Result<FlatPattern, SheetMetalError> {
     // NaN fails every comparison and an infinity passes most: each input is checked to be a finite number first
     if !m.thickness.is_finite() || m.thickness <= 0.0 {
-        return Err(SheetMetalError::InvalidMaterial("thickness must be positive"));
+        return Err(SheetMetalError::InvalidMaterial("the thickness has to be more than 0"));
     }
     if !(0.0..=0.5).contains(&m.k_factor) {
-        return Err(SheetMetalError::InvalidMaterial("K-factor must be between 0 and 0.5"));
+        return Err(SheetMetalError::InvalidMaterial("the K-factor has to be between 0 and 0.5"));
     }
     if !width.is_finite() || width <= 0.0 {
         return Err(SheetMetalError::InvalidWidth);

@@ -26,10 +26,10 @@ pub enum AlignError {
 impl fmt::Display for AlignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AlignError::TooFewPairs => write!(f, "pick at least three points on the scan and the matching points on the model"),
-            AlignError::Collinear => write!(f, "the points picked lie on one line"),
+            AlignError::TooFewPairs => write!(f, "choose at least three points on the scan and the matching points on the model"),
+            AlignError::Collinear => write!(f, "the chosen points are all on one line"),
             AlignError::NoSurface => write!(f, "the model has no faces"),
-            AlignError::TooFewNear => write!(f, "too few of the scan's points lie near the model"),
+            AlignError::TooFewNear => write!(f, "too few of the scan's points are close to the model"),
         }
     }
 }

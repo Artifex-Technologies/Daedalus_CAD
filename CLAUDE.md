@@ -174,7 +174,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   (the mesh carries `layers_off`, kept by `Scene::sync_layers`); `Mesh::hide_flag` is Hide's own flag. Hiding changes what is
   drawn, picked and exported, not the solid: the Solid Tools work on `Scene::flatten_instance_whole` and `csg` carries the
   faces' and edges' Hide flags and layers into what they make (the Stress Test reads the part whole too, `Piece::placed_whole`,
-  and draws its supports and loads without what is hidden; its result covers the whole part). Colour by Layer leaves the
+  and draws its supports and loads without what is hidden; its result covers the whole part). Color by Layer leaves the
   Stress Test's colours alone (`pieces::append_stress` gives its faces no layer, `pieces::layer_colours` maps the rest). View >
   Hidden Geometry draws what is hidden outside the open context faded from `Scene::hidden_geometry` (`Mesh::hidden_only`);
   what is hidden inside a group picks as that group.

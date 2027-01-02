@@ -44,14 +44,14 @@ const TOUCH_AREA: f64 = 1e-6;
 /// Starts the warning a fold gives when its `fixed` point touches no material: a recompute keeps
 /// the side the point lies on, and the `sheet.fold` command refuses such a point (#263).
 /// Tabs folded on one line whose material beyond the bend joins again.
-const FOLD_TABS_REJOIN: &str = "not supported yet: folding tabs that join again beyond the bend";
-pub const FOLD_FIXED_OFF_SHEET: &str = "the fold's fixed point is not on the sheet";
+const FOLD_TABS_REJOIN: &str = "tabs that join again beyond the bend can't be folded yet";
+pub const FOLD_FIXED_OFF_SHEET: &str = "the fold's fixed point isn't on the sheet";
 
 /// The most bores one sheet keeps.
 const MAX_BORES: usize = 1000;
 
 fn flat_budget_error() -> DocError {
-    DocError::Invalid("sheet metal flat geometry exceeds the bounded processing budget".into())
+    DocError::Invalid("the flat pattern is too complex for its time budget".into())
 }
 
 pub(crate) struct FlatWork(usize);
@@ -560,14 +560,14 @@ impl RuleValues {
     /// The values, or what is wrong with them: thickness above 0 and below 10000 mm, K-factor 0…1, radius not negative.
     pub fn checked(self) -> Result<RuleValues> {
         if !(self.thickness > 0.0 && self.thickness < MAX_SHEET_THICKNESS) {
-            return Err(DocError::Invalid("the sheet thickness must be more than 0 and less than 10000 mm".into()));
+            return Err(DocError::Invalid("the sheet thickness has to be more than 0 and less than 10,000 mm".into()));
         }
         // A sharp bend (radius 0) is allowed.
         if !(0.0..=1.0).contains(&self.k_factor) {
-            return Err(DocError::Invalid("the K-factor must be between 0 and 1".into()));
+            return Err(DocError::Invalid("the K-factor has to be between 0 and 1".into()));
         }
         if self.bend_radius.is_nan() || self.bend_radius < 0.0 {
-            return Err(DocError::Invalid("the bend radius must not be negative".into()));
+            return Err(DocError::Invalid("the bend radius can't be negative".into()));
         }
         Ok(self)
     }
@@ -1398,7 +1398,7 @@ impl SheetBody {
         match &self.altered_by {
             None => Ok(()),
             Some(feature) => Err(DocError::Invalid(format!(
-                "not supported yet: the flat pattern of `{}` can't include {feature}, which changed the body after its sheet metal features, so the flat pattern, DXF and bend table would not match the part; remove or suppress {feature}, or make that shape with sheet metal features",
+                "not supported yet: the flat pattern of `{}` can't include {feature}, which changed the body after its sheet metal features, so the flat pattern, DXF and bend table wouldn't match the part; remove or suppress {feature}, or make that shape with sheet metal features",
                 self.body
             ))),
         }
@@ -1767,7 +1767,7 @@ impl SheetBody {
                     ZoneEdge::Curved => Ok(self.zone_chain(f, e, z)),
                 }
             }
-            (_, _) => Err(DocError::Invalid("not supported yet: spline or conic cut-outs in sheet metal".into())),
+            (_, _) => Err(DocError::Invalid("spline and conic cutouts in sheet metal aren't supported yet".into())),
         }
     }
 
@@ -2248,7 +2248,7 @@ impl SheetBody {
                 for flange in &self.flanges {
                     if flat_regions_overlap(&pocket.region, &self.zone(flange), work)? {
                         return Err(DocError::Invalid(
-                            "a sheet pocket crosses a bend zone; planar pocket machining cannot yet preserve curved bend material".into(),
+                            "a sheet pocket crosses a bend zone; planar pocket machining can't yet preserve curved bend material".into(),
                         ));
                     }
                 }
@@ -2632,7 +2632,7 @@ impl SheetBody {
         };
         if self.flat {
             if !on(None) {
-                return Err(DocError::Invalid("the perforation's outline sketch must lie on the flat sheet".into()));
+                return Err(DocError::Invalid("the perforation's outline sketch has to lie on the flat sheet".into()));
             }
             return regions.iter().map(|r| self.region_to_flat(None, plane, r)).collect();
         }
@@ -2648,7 +2648,7 @@ impl SheetBody {
             out.extend(material_boolean(std::slice::from_ref(&panel), &mapped, kernel::BoolOp::Intersect, &mut work)?);
         }
         if !found {
-            return Err(DocError::Invalid("the perforation's outline sketch must lie on a face of the sheet".into()));
+            return Err(DocError::Invalid("the perforation's outline sketch has to lie on a face of the sheet".into()));
         }
         Ok(out)
     }
@@ -3030,7 +3030,7 @@ impl SheetBody {
             (Some(open), true) if open.holes.len() == self.base.holes.len() => open,
             _ => {
                 return Err(DocError::Invalid(
-                    "not supported yet: a flange on the edge of a hole in the sheet, or of a cut-out that splits it".into(),
+                    "a flange can't be added yet to the edge of a hole, or of a cutout that splits the sheet".into(),
                 ));
             }
         };
@@ -3138,11 +3138,11 @@ impl SheetBody {
                     cut = match merge_loops(&keep, &mut work)?.as_slice() {
                         [one] => one.clone(),
                         [] => Vec::new(),
-                        _ => return Err(DocError::Invalid("not supported yet: a flange setback that splits the sheet".into())),
+                        _ => return Err(DocError::Invalid("a flange setback that splits the sheet isn't supported yet".into())),
                     };
                 }
                 if cut.len() < 3 {
-                    return Err(DocError::Invalid("the flange's setback removes the whole panel".into()));
+                    return Err(DocError::Invalid("the flange's setback would remove the whole panel".into()));
                 }
                 // An outline of lines is its own polyline. One with arcs or curves keeps them: the
                 // strips are cut out of the outline as drawn.
@@ -3158,17 +3158,17 @@ impl SheetBody {
                 let original = self.flanges.get(i).ok_or_else(|| DocError::Invalid("flange".into()))?;
                 let side = inward.dot(original.n * -1.0) <= 0.99;
                 if inward.dot(original.n) > 0.99 {
-                    return Err(DocError::Invalid("pick a free panel edge, not its connection to the existing bend".into()));
+                    return Err(DocError::Invalid("choose a free edge, not the one at the existing bend".into()));
                 }
                 if side && (cut_at.0 || cut_at.1) {
-                    return Err(DocError::Invalid("not supported yet: a partial side-edge flange beside a cut-out".into()));
+                    return Err(DocError::Invalid("a flange on part of an edge beside a cutout isn't supported yet".into()));
                 }
                 let clipped = if side || original.shape.is_some() || original.exact.is_some() {
                     // A panel with curves gives way to its 0.001 mm chords here.
                     let region = self.panel(original);
                     let points = clip(&region.outer.ccw().polyline(1e-3), a + inward * by, inward);
                     if points.len() < 3 {
-                        return Err(DocError::Invalid("the flange's setback removes the whole panel".into()));
+                        return Err(DocError::Invalid("the flange's setback would remove the whole panel".into()));
                     }
                     Some(points)
                 } else {
@@ -3231,14 +3231,14 @@ impl SheetBody {
     /// the first one's corners.
     pub fn add_path_flange(&mut self, pick: Vec3, path: &[Vec3], radius: f64, relief: ReliefOverride) -> Result<(Vec<usize>, Vec<String>)> {
         if path.len() < 2 || path.len() > MAX_PATH_LINES + 1 {
-            return Err(DocError::Invalid(format!("a path flange's path must have 1…{MAX_PATH_LINES} lines")));
+            return Err(DocError::Invalid(format!("a path flange's path has to have 1…{MAX_PATH_LINES} lines")));
         }
         if !path.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-            return Err(DocError::Invalid("the path flange's path is not finite".into()));
+            return Err(DocError::Invalid("the path flange's path isn't finite".into()));
         }
-        let (panel, a, b, top, dist) = self.edge_at(pick).ok_or_else(|| DocError::Invalid("no sheet edge there".into()))?;
+        let (panel, a, b, top, dist) = self.edge_at(pick).ok_or_else(|| DocError::Invalid("there's no edge of the sheet there".into()))?;
         if dist > self.t * 2.0 + 1e-3 {
-            return Err(DocError::Invalid("pick an edge of the sheet's top or bottom face".into()));
+            return Err(DocError::Invalid("choose an edge of the sheet's top or bottom face".into()));
         }
         let d = (b - a).normalized().ok_or_else(|| DocError::Invalid("edge".into()))?;
         // The edge's frame in the world: along it, out of the sheet past it, and the top face's normal.
@@ -3289,7 +3289,7 @@ impl SheetBody {
             if !(turn.abs() > 1e-6 && turn.abs() < std::f64::consts::PI - 1e-6) {
                 let what = if k == 0 { "the sheet" } else { "the line before it" };
                 return Err(DocError::Invalid(format!(
-                    "line {} of the path flange's path runs straight on from {what} or back over it: each line must turn",
+                    "line {} of the path flange's path runs straight on from {what} or back over it. Each line has to turn",
                     k + 1
                 )));
             }
@@ -3341,7 +3341,7 @@ impl SheetBody {
         relief: ReliefOverride,
     ) -> Result<(Vec<usize>, Vec<String>)> {
         if edges.is_empty() || edges.len() > 1000 {
-            return Err(DocError::Invalid("pick 1…1000 edges".into()));
+            return Err(DocError::Invalid("choose 1 to 1000 edges".into()));
         }
         // With several edges a message says which one it is about.
         let on = |k: usize| if edges.len() > 1 { format!("edge {}: ", k + 1) } else { String::new() };
@@ -3349,7 +3349,7 @@ impl SheetBody {
         let mut sizes = Vec::with_capacity(edges.len());
         for (k, e) in edges.iter().enumerate() {
             if !(e.angle > 1e-6 && e.angle <= std::f64::consts::PI - 1e-6) {
-                return Err(DocError::Invalid(format!("{}the flange angle must be between 0 and 180°", on(k))));
+                return Err(DocError::Invalid(format!("{}the flange angle has to be between 0 and 180°", on(k))));
             }
             let sharp = (radius + self.t) * (e.angle / 2.0).tan();
             // How far inside the picked edge the bend starts (the base is cut back that far), with
@@ -3386,7 +3386,7 @@ impl SheetBody {
                     HeightFrom::Outer => String::new(),
                     other => format!(" from {}", other.datum()),
                 };
-                return Err(DocError::Invalid(format!("{}the flange height{from} must be at least {least:.3} mm for this bend", on(k))));
+                return Err(DocError::Invalid(format!("{}the flange height{from} has to be at least {least:.3} mm for this bend", on(k))));
             }
             sizes.push((setback, leg));
         }
@@ -3402,9 +3402,10 @@ impl SheetBody {
         let cuts = self.cut_outs();
         let mut found = Vec::new();
         for (k, (e, &(setback, leg))) in edges.iter().zip(&sizes).enumerate() {
-            let (panel, a, b, top, dist) = self.edge_at(e.pick).ok_or_else(|| DocError::Invalid("no sheet edge there".into()))?;
+            let (panel, a, b, top, dist) =
+                self.edge_at(e.pick).ok_or_else(|| DocError::Invalid("there's no edge of the sheet there".into()))?;
             if dist > self.t * 2.0 + 1e-3 {
-                return Err(DocError::Invalid("pick an edge of the sheet's top or bottom face".into()));
+                return Err(DocError::Invalid("choose an edge of the sheet's top or bottom face".into()));
             }
             let d = (b - a).normalized().ok_or_else(|| DocError::Invalid("edge".into()))?;
             // A bend line is no free edge: the base's or the parent panel's edge where a flange
@@ -3424,11 +3425,11 @@ impl SheetBody {
                     && along(a).max(along(b)).min(along(f.p) + f.len) - along(a).min(along(b)).max(along(f.p)) > 1e-6
             });
             if on_bend {
-                return Err(DocError::Invalid(format!("{}that edge is the bend line of a flange; pick a free edge of the sheet", on(k))));
+                return Err(DocError::Invalid(format!("{}that edge is the bend line of a flange. Choose a free edge of the sheet", on(k))));
             }
-            let (s0, s1) = self.edge_left(panel, a, b, e.pick, &cuts).ok_or_else(|| {
-                DocError::Invalid(format!("{}a cut-out has taken that edge away; pick an edge the sheet still has", on(k)))
-            })?;
+            let (s0, s1) = self
+                .edge_left(panel, a, b, e.pick, &cuts)
+                .ok_or_else(|| DocError::Invalid(format!("{}a cutout has removed that edge. Choose another edge of the sheet", on(k))))?;
             // Where the base already runs along the bend line beside this edge (a stepped outline):
             // the flange stays off it, though trimming merges the two.
             let run = match panel {
@@ -3602,11 +3603,11 @@ impl SheetBody {
             return Ok(());
         }
         if shape == ReliefShape::Tear {
-            return Err("a tear across an existing bend is not supported yet; the corner keeps its notch".into());
+            return Err("a tear across an existing bend isn't supported yet, so the corner keeps its notch".into());
         }
         let size = relief.size.unwrap_or(self.relief_size);
         if !(size >= MIN_CORNER_RELIEF && size.is_finite()) {
-            return Err(format!("the relief size {size:.4} mm is below {MIN_CORNER_RELIEF} mm or is not finite"));
+            return Err(format!("the relief size {size:.4} mm is smaller than {MIN_CORNER_RELIEF} mm"));
         }
         let (Some(first), Some(second)) = (self.flanges.get(corner.a), self.flanges.get(corner.b)) else {
             return Err("a flange is missing".into());
@@ -3616,7 +3617,7 @@ impl SheetBody {
         };
         let radius = size / 2.0;
         if radius >= first.len.min(second.len).min(parent.leg) - 1e-6 {
-            return Err(format!("a relief {size:.3} mm across would take a whole bend or panel away"));
+            return Err(format!("a relief {size:.3} mm across would remove a whole bend or panel"));
         }
         let (start, end, along, across) = (corner.ca, corner.cb, parent.n, parent.d);
         let outer = match shape {
@@ -3670,9 +3671,9 @@ impl SheetBody {
                 continue;
             }
             let cut = if width.is_nan() || width < MIN_BEND_RELIEF {
-                Err(format!("the relief width {width:.4} mm is below {MIN_BEND_RELIEF} mm"))
+                Err(format!("the relief width {width:.4} mm is smaller than {MIN_BEND_RELIEF} mm"))
             } else if !self.base.contains(at(width + 1e-4, 1e-4)) {
-                Err(format!("a relief {width:.3} mm wide would take away all of the base beside the bend"))
+                Err(format!("a relief {width:.3} mm wide would remove all of the base beside the bend"))
             } else {
                 let relief = rect(at(0.0, -depth), at(width, -depth), at(width, reach + width), at(0.0, reach + width));
                 planar_region(&self.base)
@@ -3680,7 +3681,7 @@ impl SheetBody {
                     .map_err(|e| e.to_string())
                     .and_then(|mut left| match (left.pop(), left.is_empty()) {
                         (Some(base), true) if base.holes.is_empty() => Ok(base),
-                        _ => Err("it would not leave the base in one piece".to_string()),
+                        _ => Err("it wouldn't leave the base in one piece".to_string()),
                     })
             };
             match cut {
@@ -3803,7 +3804,7 @@ impl SheetBody {
             for (on, at_end, own, other) in [(x, a_end, a, b), (y, b_end, b, a)] {
                 let Some((i, ci)) = on else { continue };
                 if let Err(why) = self.clear_of_neighbour(i, at_end, ci, own, other, c) {
-                    notes.push(format!("the flange at {} is not clear of the flange beside it: {why}", at(self, own, ci)));
+                    notes.push(format!("the flange at {} overlaps the one beside it: {why}", at(self, own, ci)));
                 }
             }
         }
@@ -3839,7 +3840,7 @@ impl SheetBody {
             across(apply_vector(&wa, v3(fa.n))),
             across(apply_vector(&wb, v3(fb.n))),
         ) else {
-            return Err("a flange stands square to the other one".into());
+            return Err("one flange is square to the other".into());
         };
         // They meet when both panels lie toward the other's bend (inward returns overlap) or both
         // away from it (outward ones leave a V). One each way: they pass each other, nothing to do.
@@ -3849,7 +3850,7 @@ impl SheetBody {
         let Some(m) = (ea3 - eb3).normalized() else { return Err("the flanges are parallel".into()) };
         let gap = self.gap;
         if gap.is_nan() || gap < MIN_CORNER_GAP {
-            return Err(format!("the flange gap {gap:.4} mm is below {MIN_CORNER_GAP} mm"));
+            return Err(format!("the flange gap {gap:.4} mm is smaller than {MIN_CORNER_GAP} mm"));
         }
         // Where the inner start lines cross, seen along `up` (the midpoint if they run in line).
         let start = |f: &SheetFlange, w: &Mat, c: Vec2, z: f64| apply_point(w, v3(c + f.n * self.allowance(f)) + Vec3::Z * z);
@@ -4202,7 +4203,7 @@ impl SheetBody {
         }
         let gap = self.gap;
         if gap.is_nan() || gap < MIN_CORNER_GAP {
-            return Err(format!("the flange gap {gap:.4} mm is below {MIN_CORNER_GAP} mm"));
+            return Err(format!("the flange gap {gap:.4} mm is smaller than {MIN_CORNER_GAP} mm"));
         }
         let (wa, wb) = (self.fold(k.a), self.fold(k.b));
         // Signed distance from the plane bisecting the inner faces, positive on flange a's side.
@@ -4365,7 +4366,7 @@ impl SheetBody {
                 });
                 let Some((oi, o_end)) = earlier else { continue };
                 if let Err(why) = self.tear_butt(ni, end, oi, o_end, c) {
-                    notes.push(format!("the corner at {} is not torn: {why}", self.shown(c)));
+                    notes.push(format!("the corner at {} isn't torn: {why}", self.shown(c)));
                 }
             }
         }
@@ -4389,11 +4390,11 @@ impl SheetBody {
             return Err("the flanges bend opposite ways".into());
         }
         if nf.angle.abs() > std::f64::consts::FRAC_PI_2 + 1e-9 || of.angle.abs() > std::f64::consts::FRAC_PI_2 + 1e-9 {
-            return Err("not supported yet: a butt corner torn between bends of more than 90°".into());
+            return Err("a butt corner between bends of more than 90° can't be torn yet".into());
         }
         let gap = self.gap;
         if gap.is_nan() || gap < MIN_CORNER_GAP {
-            return Err(format!("the flange gap {gap:.4} mm is below {MIN_CORNER_GAP} mm"));
+            return Err(format!("the flange gap {gap:.4} mm is smaller than {MIN_CORNER_GAP} mm"));
         }
         // The earlier panel's inner face, folded, and the side of it the new flange is on.
         let up = of.angle >= 0.0;
@@ -4541,7 +4542,7 @@ impl SheetBody {
         size: f64,
     ) -> std::result::Result<Option<PlannedRelief>, String> {
         if size.is_nan() || size < MIN_CORNER_RELIEF {
-            return Err(format!("the relief size {size:.4} mm is below {MIN_CORNER_RELIEF} mm"));
+            return Err(format!("the relief size {size:.4} mm is smaller than {MIN_CORNER_RELIEF} mm"));
         }
         let r = size / 2.0;
         let segs = self.base.outer.ccw().segs;
@@ -4553,7 +4554,7 @@ impl SheetBody {
         let Some(i) = (0..n).find(|&i| at_corner(i)) else { return Err("the bends don't meet at a corner of the base".into()) };
         let j = (i + 1) % n;
         let (Some(&Seg2::Line { a: pa, b: c }), Some(&Seg2::Line { b: pb, .. })) = (segs.get(i), segs.get(j)) else {
-            return Err("the base's edges at the corner are not straight".into());
+            return Err("the base's edges at the corner aren't straight".into());
         };
         let (Some(da), Some(db)) = ((pa - c).normalized(), (pb - c).normalized()) else {
             return Err("an edge of the base at the corner has no length".into());
@@ -4568,7 +4569,7 @@ impl SheetBody {
         // to hold a relief there too, so the reliefs at its two ends fit or are left out together.
         let takes = |far: Vec2| if corners.iter().any(|q| q.c.dist(far) < 1e-6) { 2.0 * r } else { r };
         if takes(pa) >= pa.dist(c) - 1e-6 || takes(pb) >= pb.dist(c) - 1e-6 {
-            return Err(format!("a relief {size:.3} mm across would take a whole bend away"));
+            return Err(format!("a relief {size:.3} mm across would remove a whole bend"));
         }
         // The relief from the edge that ends at the corner to the one that starts there, and
         // how far from the corner it reaches.
@@ -4643,15 +4644,15 @@ impl SheetBody {
 
     /// A flat hem: a 180° bend with a tiny radius at the panel edge, `length` to its outer face.
     pub fn add_hem(&mut self, pick: Vec3, length: f64, gap: f64, flip: bool) -> Result<usize> {
-        let (panel, a, b, top, dist) = self.edge_at(pick).ok_or_else(|| DocError::Invalid("no sheet edge there".into()))?;
+        let (panel, a, b, top, dist) = self.edge_at(pick).ok_or_else(|| DocError::Invalid("there's no edge of the sheet there".into()))?;
         if dist > self.t * 2.0 + 1e-3 {
-            return Err(DocError::Invalid("pick an edge of the sheet".into()));
+            return Err(DocError::Invalid("choose an edge of the sheet".into()));
         }
         let d = (b - a).normalized().ok_or_else(|| DocError::Invalid("edge".into()))?;
         let outward = Vec2::new(d.y, -d.x);
         let leg = length - (gap + self.t);
         if leg < 0.0 {
-            return Err(DocError::Invalid("the hem is shorter than its bend".into()));
+            return Err(DocError::Invalid("the hem is shorter than its bend. Make it longer".into()));
         }
         // A hem folds back over the face it starts from (toward the bottom unless flipped).
         let up = top != flip;
@@ -4725,10 +4726,10 @@ impl SheetBody {
         other_side: bool,
     ) -> Result<usize> {
         if !(angle > 1e-6 && angle <= std::f64::consts::PI - 1e-6) {
-            return Err(DocError::Invalid("the fold angle must be between 0 and 180°".into()));
+            return Err(DocError::Invalid("the fold angle has to be between 0 and 180°".into()));
         }
         if radius.is_nan() || radius < 0.0 {
-            return Err(DocError::Invalid("the bend radius must not be negative".into()));
+            return Err(DocError::Invalid("the bend radius can't be negative".into()));
         }
         // The panel the line lies on: both ends on its top or bottom face, the middle inside it.
         let on_face = |q: Vec3| q.z.abs() < 1e-4 || (q.z - self.t).abs() < 1e-4;
@@ -4747,7 +4748,7 @@ impl SheetBody {
             }
         }
         let (panel, inv, a2, b2, pts, outline) =
-            found.ok_or_else(|| DocError::Invalid("the fold line must lie on a flat face of the sheet".into()))?;
+            found.ok_or_else(|| DocError::Invalid("the fold line has to be on a flat face of the sheet".into()))?;
         let d = (b2 - a2).normalized().ok_or_else(|| DocError::Invalid("the fold line has no length".into()))?;
         let mut n = Vec2::new(-d.y, d.x);
         let l0 = a2.dot(n);
@@ -4762,7 +4763,7 @@ impl SheetBody {
                 let (e0, e1) = (f.p + f.n * ba - f.d * f.ext.0, f.p + f.n * ba + f.d * (f.len + f.ext.1));
                 let (s0, s1) = (e0.dot(n) - l0, e1.dot(n) - l0);
                 if s0 * s1 < -1e-12 {
-                    return Err(DocError::Invalid("a fold on a flange must run across it, clear of the flange's own bend".into()));
+                    return Err(DocError::Invalid("a fold on a flange has to run across it without touching the flange's own bend".into()));
                 }
                 (s0 + s1) < 0.0
             }
@@ -4776,7 +4777,7 @@ impl SheetBody {
                 let in_hole = self.holes.iter().any(|h| h.contains(q2) && !near(&h.outer.ccw().polyline(1e-3)));
                 if in_slab && ((!pts.contains(q2) && !near(&pts)) || in_hole) {
                     *warning = Some(format!(
-                        "{FOLD_FIXED_OFF_SHEET} at ({:.3}, {:.3}, {:.3}); the side of the fold line it lies on stays",
+                        "{FOLD_FIXED_OFF_SHEET} at ({:.3}, {:.3}, {:.3}). Choose a point on the side that stays",
                         p.x, p.y, p.z
                     ));
                 }
@@ -4819,7 +4820,7 @@ impl SheetBody {
         let moving = clip(&pts, n * (s0 + ba), n);
         let strip = clip(&clip(&pts, n * s0, n), n * (s0 + ba), n * -1.0);
         if signed_area(&fixed_part).abs() < 1e-9 || signed_area(&moving).abs() < 1e-9 {
-            return Err(DocError::Invalid("the fold line must cross the sheet with material on both sides of the bend".into()));
+            return Err(DocError::Invalid("the fold line has to cross the sheet, with material on both sides of the bend".into()));
         }
         // Separate tabs on one line (the zone falls apart into several pieces): fold the ones
         // the line's points span, each as its own bend.
@@ -4861,15 +4862,13 @@ impl SheetBody {
                     let back = corners.iter().fold(0.0_f64, |m, (_, s)| m.max(ba - *s));
                     let w = apply_point(&self.world(panel), Vec3::new(c.x, c.y, self.t));
                     return Err(DocError::Invalid(format!(
-                        "the bend zone ({ba:.3} mm wide) reaches a corner of the sheet's outline at ({:.3}, {:.3}, {:.3}): \
-                         move the fold line at least {on:.3} mm toward the side that folds or {back:.3} mm toward the side that stays",
+                        "the bend zone ({ba:.3} mm wide) reaches a corner of the sheet's outline at ({:.3}, {:.3}, {:.3}). \
+                         Move the fold line at least {on:.3} mm toward the side that folds or {back:.3} mm toward the side that stays",
                         w.x, w.y, w.z
                     )));
                 }
                 let Some(curved) = &cut else {
-                    return Err(DocError::Invalid(
-                        "not supported yet: folds whose bend zone crosses a slanted or curved edge of the sheet".into(),
-                    ));
+                    return Err(DocError::Invalid("a fold whose bend zone crosses a slanted or curved edge isn't supported yet".into()));
                 };
                 ends = curved.ends;
                 zone_shape = Some(curved.zone.clone());
@@ -4935,7 +4934,7 @@ impl SheetBody {
                     f.parent = Some(i);
                 }
             } else if e0.max(e1) > 1e-9 {
-                return Err(DocError::Invalid("not supported yet: a fold through a flange's bend".into()));
+                return Err(DocError::Invalid("a fold through a flange's bend isn't supported yet".into()));
             }
         }
         // Cut-outs may cross the bend where their edges run along or across it (the faces
@@ -4988,7 +4987,7 @@ impl SheetBody {
         }
         let chosen: Vec<usize> = (0..strips.len()).filter(|&i| strip_u.get(i).is_some_and(|&u| overlap(u, span) > EPS)).collect();
         if chosen.is_empty() {
-            return Err(DocError::Invalid("the fold line must cross the sheet with material on both sides of the bend".into()));
+            return Err(DocError::Invalid("the fold line has to cross the sheet, with material on both sides of the bend".into()));
         }
         // What stays: the panel short of the zone plus the zone pieces (and what hangs from
         // them) that don't fold.
@@ -5002,20 +5001,18 @@ impl SheetBody {
         }
         let fixed = match merge_loops(&keep, &mut work)?.as_slice() {
             [one] if signed_area(one) > 1e-9 => one.clone(),
-            _ => return Err(DocError::Invalid("not supported yet: a fold that splits the part that stays".into())),
+            _ => return Err(DocError::Invalid("a fold that splits the part that stays isn't supported yet".into())),
         };
         let mut made = Vec::new();
         for &i in &chosen {
             let (Some(strip), Some(&(u0, u1))) = (strips.get(i), strip_u.get(i)) else { continue };
             // Each piece of the zone must be a rectangle (see `add_fold`).
             if ((u1 - u0) * ba - signed_area(strip).abs()).abs() > 1e-6 * (u1 - u0).max(1.0) * ba.max(1.0) {
-                return Err(DocError::Invalid(
-                    "not supported yet: folds whose bend zone crosses a slanted or curved edge of the sheet".into(),
-                ));
+                return Err(DocError::Invalid("a fold whose bend zone crosses a slanted or curved edge isn't supported yet".into()));
             }
             let moving = match hangs.get(i).map(Vec::as_slice) {
                 Some([k]) => beyond.get(*k).cloned().ok_or_else(|| DocError::Invalid("fold".into()))?,
-                _ => return Err(DocError::Invalid("the fold line must cross the sheet with material on both sides of the bend".into())),
+                _ => return Err(DocError::Invalid("the fold line has to cross the sheet, with material on both sides of the bend".into())),
             };
             let leg = moving.iter().map(|q| q.dot(n) - s0 - ba).fold(0.0, f64::max);
             made.push((u0, u1, n * s0 + d * u0, leg, moving));
@@ -5028,7 +5025,7 @@ impl SheetBody {
             }
             let (e0, e1) = (f.p.dot(n) - s0, (f.p + f.d * f.len).dot(n) - s0);
             let fu = (f.p.dot(d).min((f.p + f.d * f.len).dot(d)), f.p.dot(d).max((f.p + f.d * f.len).dot(d)));
-            let crosses = Err(DocError::Invalid("not supported yet: a fold through a flange's bend".into()));
+            let crosses = Err(DocError::Invalid("a fold through a flange's bend isn't supported yet".into()));
             match made.iter().position(|m| fu.0 >= m.0 - 1e-9 && fu.1 <= m.1 + 1e-9) {
                 Some(j) if e0.min(e1) >= ba - 1e-9 => moves.push((k, j)),
                 Some(_) if e0.max(e1) > 1e-9 => return crosses,
@@ -7626,8 +7623,13 @@ mod tests {
         // 200 mm across reaches 100 mm along edges of which the shorter is 90 − 2·s0 = 85.6 mm long.
         // 100 mm across reaches 50 mm: that fits the edge once but not from both its ends, and all four
         // corners are left out together. Nothing, or less than nothing, is too small to cut.
-        let sizes =
-            [(200.0, "whole bend"), (100.0, "whole bend"), (0.0, "below 0.01 mm"), (-8.0, "below 0.01 mm"), (f64::NAN, "below 0.01 mm")];
+        let sizes = [
+            (200.0, "whole bend"),
+            (100.0, "whole bend"),
+            (0.0, "smaller than 0.01 mm"),
+            (-8.0, "smaller than 0.01 mm"),
+            (f64::NAN, "smaller than 0.01 mm"),
+        ];
         for (size, why) in sizes {
             let (s, notes) = tray(&RuleValues { corner_relief_shape: ReliefShape::Round, corner_relief: size, ..alu() }, 72.0, 38.6);
             assert_eq!(notes.len(), 4, "{size}: {notes:?}");
@@ -7742,7 +7744,7 @@ mod tests {
                                     let flange = s.flanges.get(index).unwrap();
                                     flange.slope.0.abs() > 0.1 || flange.slope.1.abs() > 0.1
                                 }),
-                                "the corner was not mitred: {what}"
+                                "the corner wasn't mitred: {what}"
                             );
                             holds_the_flat_material(&s, &what);
                         }
@@ -8151,7 +8153,7 @@ mod tests {
         let before = s.clone();
         let picks = [Vec3::new(200.0, 60.0, 2.0), Vec3::new(100.0, 0.0, 2.0)];
         let e = s.add_flanges(&picks, 40.0, quarter, 1.0, "inside", false).unwrap_err().to_string();
-        assert!(e.contains("edge 2: a cut-out has taken that edge away") && s == before, "{e}");
+        assert!(e.contains("edge 2: a cutout has removed that edge") && s == before, "{e}");
     }
 
     #[test]
@@ -8647,7 +8649,7 @@ mod tests {
             for (piece, flat) in samples {
                 for z in [0.1 * s.t, 0.5 * s.t, 0.9 * s.t] {
                     let q = s.map3(piece, flat, z);
-                    assert!(own.depth(q).is_some(), "{what}: flange {i}: its own point {flat:?} at {z} ({piece:?}) is not found in it");
+                    assert!(own.depth(q).is_some(), "{what}: flange {i}: its own point {flat:?} at {z} ({piece:?}) isn't found in it");
                     let d = other.depth(q);
                     assert!(
                         d.is_none_or(|d| d < 1e-6),

@@ -1031,7 +1031,7 @@ pub fn write(scene: &Scene, opts: &WriteOptions) -> Result<Written, IoError> {
             && c.instances.iter().all(|i| i.xf.0.iter().flatten().all(|v| v.is_finite()))
     };
     if !std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx)).all(finite) {
-        return Err(IoError::Unsupported("the model has a point or a placement that is not a finite number".into()));
+        return Err(IoError::Unsupported("a position in the model isn't a valid number".into()));
     }
     let stem = std::path::Path::new(&opts.name).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.trim().is_empty());
     let plan = Plan::new(scene, stem.unwrap_or_else(|| "Model".into()));
@@ -1189,7 +1189,7 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
         out.push("the drawing axes".into());
     }
     if tally.empty_layers > 0 {
-        out.push(format!("{} (STEP keeps a layer only with something on it)", count(tally.empty_layers, "empty layer", "empty layers")));
+        out.push(format!("{} (STEP files can't keep an empty layer)", count(tally.empty_layers, "empty layer", "empty layers")));
     }
     if !scene.pages.is_empty() {
         out.push(count(scene.pages.len(), "scene", "scenes"));
@@ -1198,39 +1198,39 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
         out.push("the Stress Test study and its results".into());
     }
     if !scene.textures.is_empty() {
-        out.push(format!("{} (the faces keep their colours)", count(scene.textures.len(), "texture", "textures")));
+        out.push(format!("{} (the faces keep their colors)", count(scene.textures.len(), "texture", "textures")));
     }
     if plan.dynamic > 0 {
-        out.push(format!("Dynamic Component attributes ({} written as they are drawn now)", count(plan.dynamic, "copy", "copies")));
+        out.push(format!("Dynamic Component attributes ({} saved as they look now)", count(plan.dynamic, "copy", "copies")));
     }
     let parts = scene.defs.iter().enumerate().filter(|(i, d)| d.part.is_some() && plan.reached[*i]).count();
     if parts > 0 {
         out.push(format!(
-            "{} (as their faces; File > Export STEP for Fabrication writes them exact)",
+            "{} (saved as plain faces. For exact parts, use File > Export STEP for Fabrication)",
             count(parts, "sheet-metal part", "sheet-metal parts")
         ));
     }
     let unplaced = plan.reached.iter().filter(|r| !**r).count();
     if unplaced > 0 {
-        out.push(count(unplaced, "group or component placed nowhere", "groups or components placed nowhere"));
+        out.push(count(unplaced, "unused group or component", "unused groups or components"));
     }
     if plan.reshaped > 0 {
         out.push(format!(
-            "{} (each written as a part of its own)",
+            "{} (each is saved as a separate part)",
             count(plan.reshaped, "scaled or mirrored copy", "scaled or mirrored copies")
         ));
     }
     if plan.painted > 0 {
         out.push(format!(
-            "the paint of {} (each written as a part of its own for each paint, the paint on its faces and lines with none)",
+            "the paint of {} (saved on the faces and lines instead, as a separate part for each paint)",
             count(plan.painted, "group or component", "groups and components")
         ));
     }
     if plan.broken > 0 {
-        out.push(count(plan.broken, "copy of a missing or self-holding definition", "copies of missing or self-holding definitions"));
+        out.push(count(plan.broken, "damaged copy", "damaged copies"));
     }
     if tally.split > 0 {
-        out.push(format!("{} (written as triangles)", count(tally.split, "face not flat", "faces not flat")));
+        out.push(format!("{} (split into triangles)", count(tally.split, "face not flat", "faces not flat")));
     }
     if tally.degenerate > 0 {
         out.push(count(tally.degenerate, "face with no area", "faces with no area"));
@@ -1244,7 +1244,7 @@ fn left_out(scene: &Scene, plan: &Plan, tally: &Tally) -> Vec<String> {
     // a line or an edge is written with no colour of its own
     let coloured: usize = plan.parts.iter().map(|p| p.mesh.colored_edge_count()).sum();
     if coloured > 0 {
-        out.push(format!("the colours of {}", count(coloured, "line or edge", "lines and edges")));
+        out.push(format!("the colors of {}", count(coloured, "line or edge", "lines and edges")));
     }
     out
 }
@@ -1579,7 +1579,7 @@ impl<'a> Lexer<'a> {
             Some(b'.') if self.s.get(self.i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') => {
                 let start = self.i + 1;
                 let Some(k) = self.s[start..].iter().position(|&c| c == b'.') else {
-                    return Err(self.error("an enumeration is not closed"));
+                    return Err(self.error("an enumeration isn't closed"));
                 };
                 self.i = start + k + 1;
                 Ok(P::Enum(String::from_utf8_lossy(&self.s[start..start + k]).to_ascii_uppercase()))
@@ -1628,7 +1628,7 @@ impl<'a> Lexer<'a> {
         } else {
             t.parse::<i64>().ok().map(P::Int).or_else(|| t.parse::<f64>().ok().map(P::Real))
         };
-        value.ok_or_else(|| self.error(&format!("{t:?} is not a number")))
+        value.ok_or_else(|| self.error(&format!("{t:?} isn't a number")))
     }
 
     /// A string, its quotes doubled and its `\X2\`, `\X4\`, `\X\`, `\S\` and `\\` directives decoded; line breaks inside it
@@ -1648,7 +1648,7 @@ impl<'a> Lexer<'a> {
         let mut out = String::new();
         let mut raw: Vec<u8> = Vec::new();
         loop {
-            let Some(&b) = self.s.get(self.i) else { return Err(self.error("a text in quotes is not closed")) };
+            let Some(&b) = self.s.get(self.i) else { return Err(self.error("a text in quotes isn't closed")) };
             self.i += 1;
             match b {
                 b'\'' if self.s.get(self.i) == Some(&b'\'') => {
@@ -1668,7 +1668,7 @@ impl<'a> Lexer<'a> {
                         self.i += 1;
                     } else if rest.starts_with(b"X2\\") || rest.starts_with(b"X4\\") {
                         let width = if rest[1] == b'2' { 4 } else { 8 };
-                        let Some(end) = find(&rest[3..], b"\\X0\\") else { return Err(self.error("a \\X2\\ or \\X4\\ run is not closed")) };
+                        let Some(end) = find(&rest[3..], b"\\X0\\") else { return Err(self.error("a \\X2\\ or \\X4\\ run isn't closed")) };
                         let digits: Vec<u8> = rest[3..3 + end].iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
                         let codes: Vec<u32> = digits.chunks(width).filter_map(hex).collect();
                         if width == 4 {
@@ -1704,7 +1704,7 @@ fn parse(bytes: &[u8]) -> Result<File, String> {
         lx.i = 3;
     }
     if lx.word() != b"ISO-10303-21" {
-        return Err("not a STEP file (it does not start with ISO-10303-21)".into());
+        return Err("it isn't a STEP file".into());
     }
     lx.expect(b';')?;
     let mut file = File::default();
@@ -1758,7 +1758,7 @@ fn parse(bytes: &[u8]) -> Result<File, String> {
             },
             // no END-ISO-10303-21: the end of the file is taken for it
             b"" if lx.peek().is_none() => break,
-            other => return Err(lx.error(&format!("{:?} is not a section", String::from_utf8_lossy(other)))),
+            other => return Err(lx.error(&format!("{:?} isn't a section", String::from_utf8_lossy(other)))),
         }
     }
     Ok(file)
@@ -1902,7 +1902,8 @@ pub struct Read {
 }
 
 /// The surfaces faces are read on, for a message.
-const SURFACES_READ: &str = "planes, cylinders, cones, spheres, tori, surfaces of revolution and extrusion, B-spline and offset surfaces";
+const SURFACES_READ: &str =
+    "planes, cylinders, cones, spheres, tori, surfaces of revolution and extrusion, B-spline surfaces, and offset surfaces";
 
 /// Reads a STEP file whole, as Daedalus opens it: refuses one with anything it cannot read (a curved face, say), naming what,
 /// rather than open the model with parts of it missing. [`read`] takes what it can and lists the rest.
@@ -1910,7 +1911,7 @@ pub fn read_scene(bytes: &[u8]) -> Result<Scene, IoError> {
     let r = read(bytes)?;
     if !r.skipped.is_empty() {
         return Err(IoError::Unsupported(format!(
-            "this STEP file has what Daedalus cannot read yet: {} (faces on {SURFACES_READ} so far)",
+            "parts of this STEP file aren't supported yet: {}. So far, only faces on {SURFACES_READ} are",
             r.skipped.join(", ")
         )));
     }
@@ -1975,7 +1976,7 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     scene.layers.clone_from(&index.layers);
     scene.sync_layers();
     if let Some(d) = holds_itself(&scene) {
-        return Err(IoError::Parse(format!("the assembly is a loop: {:?} holds itself", scene.defs[d].name)));
+        return Err(IoError::Parse(format!("the assembly is damaged because \"{}\" contains itself", scene.defs[d].name)));
     }
     scene.check_placed().map_err(IoError::Parse)?;
     let lines = |m: &BTreeMap<String, usize>| m.iter().map(|(what, &n)| counted(n, what)).collect::<Vec<_>>();
@@ -2401,7 +2402,7 @@ impl<'f> Reader<'f> {
         let units = f.rec(ctx, "GLOBAL_UNIT_ASSIGNED_CONTEXT");
         let found = units.and_then(|p| ids(p, 0).find_map(|u| self.length_unit(u, 0)));
         let mut s = found.unwrap_or_else(|| {
-            self.note("representations with no length unit (millimetres taken)");
+            self.note("representations with no length unit (opened in millimeters)");
             Scale::MM
         });
         // angles in radians unless the context names another plane angle unit (degrees, say)
@@ -2939,7 +2940,7 @@ impl<'f> Reader<'f> {
                                         Err(why) => why,
                                     }
                                 }
-                                None => "a surface that could not be read".to_string(),
+                                None => "a surface that couldn't be read".to_string(),
                             };
                             if t.contains("B_SPLINE") {
                                 // outline only: its corners as one face, the surface between them not followed; its loops
@@ -2949,7 +2950,7 @@ impl<'f> Reader<'f> {
                                 return self.add_face(list(p, 1), None, flip, scale, b, look);
                             }
                             return match surface {
-                                Some(surface) => self.skip(format!("faces on {} that could not be made ({why})", surface.name())),
+                                Some(surface) => self.skip(format!("faces on {} that couldn't be made ({why})", surface.name())),
                                 None => self.skip(format!("faces on {t}{}", self.unread(s, scale, 0))),
                             };
                         }
@@ -3042,7 +3043,7 @@ impl<'f> Reader<'f> {
             }
         }
         let kept = match rects.as_slice() {
-            _ if bounded => Kept::Unread("the boundaries of a CURVE_BOUNDED_SURFACE are not read"),
+            _ if bounded => Kept::Unread("the boundaries of a CURVE_BOUNDED_SURFACE aren't read"),
             [] => Kept::All,
             [p] => self
                 .param_units(s, scale, 0)
@@ -3092,7 +3093,7 @@ impl<'f> Reader<'f> {
     fn unread(&self, s: u64, scale: Scale, depth: usize) -> String {
         let f = self.f;
         let Some((name, p)) = f.simple(s) else { return String::new() };
-        let not_read = " that could not be read".to_string();
+        let not_read = " that couldn't be read".to_string();
         match name {
             "SURFACE_OF_REVOLUTION" | "SURFACE_OF_LINEAR_EXTRUSION" => match at(p, 1) {
                 Some(c) if self.curve(c, scale, 1).is_none() => format!("{not_read} (a swept curve of type {})", f.type_name(c)),
@@ -4138,7 +4139,7 @@ mod tests {
             .collect();
         let w = written(&s);
         assert_eq!(w.products, 5, "the model, the bracket, and three brackets reshaped");
-        assert_eq!(w.left_out, vec!["3 scaled or mirrored copies (each written as a part of its own)".to_string()]);
+        assert_eq!(w.left_out, vec!["3 scaled or mirrored copies (each is saved as a separate part)".to_string()]);
         let back = read_back(&w).scene;
         assert_same_faces(&s.flatten(), &back.flatten());
         for i in &back.root.instances {
@@ -4176,8 +4177,7 @@ mod tests {
         assert_eq!(w.products, 5, "the model, the box, the box in blue, the holder and the box in it in green");
         assert_eq!(
             w.left_out,
-            ["the paint of 3 groups and components (each written as a part of its own for each paint, the paint on its faces and \
-              lines with none)"]
+            ["the paint of 3 groups and components (saved on the faces and lines instead, as a separate part for each paint)"]
         );
         let back = read_back(&w).scene;
         let flat = back.flatten();
@@ -4201,7 +4201,7 @@ mod tests {
         let drawn = s.flatten();
         assert_eq!(drawn.faces.len(), 18, "three posts, no ghost");
         let w = written(&s);
-        assert_eq!(w.left_out, vec!["Dynamic Component attributes (2 copies written as they are drawn now)".to_string()]);
+        assert_eq!(w.left_out, vec!["Dynamic Component attributes (2 copies saved as they look now)".to_string()]);
         assert_same_faces(&drawn, &read_back(&w).scene.flatten());
     }
 
@@ -4224,7 +4224,7 @@ mod tests {
             s.layers[0].visible = layer0;
             s.sync_layers();
             let w = written(&s);
-            assert!(w.left_out.contains(&"Dynamic Component attributes (1 copy written as they are drawn now)".to_string()));
+            assert!(w.left_out.contains(&"Dynamic Component attributes (1 copy saved as they look now)".to_string()));
             let back = read_back(&w).scene;
             assert_eq!(back.layers, s.layers, "Layer0 on: {layer0}");
             assert_eq!(back.root.instances.iter().map(|i| i.layer).collect::<Vec<_>>(), [1], "the copy on Posts");
@@ -4271,7 +4271,7 @@ mod tests {
         m.add_face(vec![0, 1, 2, 3]);
         let w = written(&Scene::from_mesh(m));
         assert_eq!(w.faces, 2);
-        assert_eq!(w.left_out, vec!["1 face not flat (written as triangles)".to_string()]);
+        assert_eq!(w.left_out, vec!["1 face not flat (split into triangles)".to_string()]);
         let back = read_back(&w).scene.root.mesh;
         assert_eq!(back.faces.len(), 2);
         assert_eq!(back.seams.len(), 1, "the edge between the two triangles is soft: it still looks one face");
@@ -4435,7 +4435,7 @@ mod tests {
         s.layers.push(Layer::new("Spare", true, 1));
         let w = written(&s);
         assert_eq!(n(&w.text, "PRESENTATION_LAYER_ASSIGNMENT"), 0);
-        assert_eq!(w.left_out, ["1 empty layer (STEP keeps a layer only with something on it)"]);
+        assert_eq!(w.left_out, ["1 empty layer (STEP files can't keep an empty layer)"]);
         assert_eq!(read_back(&w).scene.layers.len(), 1);
         s.layers[0].visible = false;
         s.sync_layers();
@@ -4449,7 +4449,7 @@ mod tests {
         assert_eq!(back.layers[0], s.layers[0]);
         // everything on Spare: Layer0 holds nothing, so recoloured or off it is named, and comes back as a new one
         (0..6).for_each(|f| s.root.mesh.set_layer(f, 1));
-        let empty = ["1 empty layer (STEP keeps a layer only with something on it)"];
+        let empty = ["1 empty layer (STEP files can't keep an empty layer)"];
         let w = written(&s);
         assert_eq!(w.left_out, empty, "recoloured");
         assert_eq!(read_back(&w).scene.layers[0], Layer::new(LAYER0, true, 0));
@@ -4590,12 +4590,7 @@ mod tests {
         let w = written(&s);
         assert_eq!(
             w.left_out,
-            vec![
-                "1 guide",
-                "1 texture (the faces keep their colours)",
-                "1 group or component placed nowhere",
-                "the colours of 1 line or edge"
-            ]
+            vec!["1 guide", "1 texture (the faces keep their colors)", "1 unused group or component", "the colors of 1 line or edge"]
         );
         assert_eq!(w.products, 1, "the spare component is not written");
         let back = read_back(&w).scene.root.mesh;
@@ -4839,7 +4834,7 @@ END-ISO-10303-21;
         let huge = FOREIGN.replace("#62=CARTESIAN_POINT('',(1.,0.,0.));", "#62=CARTESIAN_POINT('',(1E400,0.,0.));");
         assert_ne!(huge, FOREIGN);
         let e = read(huge.as_bytes()).expect_err("refused").to_string();
-        assert!(e.contains("not a finite number"), "{e}");
+        assert!(e.contains("isn't a valid number"), "{e}");
     }
 
     /// DAE-91: another program's layers are layers of the model: a solid on one has its faces and edges on it, a copy whose
@@ -4905,9 +4900,9 @@ END-ISO-10303-21;
         // surface, and named for what in it is not read, a surface offset from one as that one is, and one trimmed with
         // its trim
         assert_eq!(r.scene.root.mesh.faces.len(), 3);
-        let unread = "3 faces on SURFACE_OF_REVOLUTION that could not be read (a swept curve of type POLY_LOOP)";
+        let unread = "3 faces on SURFACE_OF_REVOLUTION that couldn't be read (a swept curve of type POLY_LOOP)";
         let trimmed =
-            "1 face on SURFACE_OF_REVOLUTION in a RECTANGULAR_TRIMMED_SURFACE that could not be read (a swept curve of type POLY_LOOP)";
+            "1 face on SURFACE_OF_REVOLUTION in a RECTANGULAR_TRIMMED_SURFACE that couldn't be read (a swept curve of type POLY_LOOP)";
         assert_eq!(r.skipped, vec![trimmed.to_string(), unread.to_string()]);
         assert!(r.notes.is_empty(), "{:?}", r.notes);
         let e = read_scene(text.as_bytes()).unwrap_err().to_string();
@@ -5055,17 +5050,17 @@ END-ISO-10303-21;
     #[test]
     fn broken_files_are_refused_saying_where() {
         let e = |t: &str| read(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("solid x\n").contains("not a STEP file"));
+        assert!(e("solid x\n").contains("isn't a STEP file"));
         let point = "#1=CARTESIAN_POINT('',(0.,0.,0.));\n";
         assert!(e(&format!("{HEAD}{point}{point}{TAIL}")).contains("line 9: #1 is defined twice"));
         assert!(e(&format!("{HEAD}#1=CARTESIAN_POINT('',(0.,0.,0.);\n{TAIL}")).contains("line 8"));
-        assert!(e(&format!("{HEAD}#1=PRODUCT('open);\n")).contains("not closed"));
+        assert!(e(&format!("{HEAD}#1=PRODUCT('open);\n")).contains("isn't closed"));
         assert!(e(&format!("{HEAD}{point}")).contains("ENDSEC"));
         // two products each holding the other
         let products = "#1=PRODUCT('a','a','',());\n#2=PRODUCT_DEFINITION_FORMATION('','',#1);\n#3=PRODUCT_DEFINITION('','',#2,$);\n\
 #4=PRODUCT('b','b','',());\n#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION('','',#5,$);\n\
 #7=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#3,#6,$);\n#8=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#6,#3,$);\n";
-        assert!(e(&format!("{HEAD}{products}{TAIL}")).contains("holds itself"));
+        assert!(e(&format!("{HEAD}{products}{TAIL}")).contains("contains itself"));
     }
 
     // ---- faces on cylinders, cones, spheres and tori ----
@@ -5427,7 +5422,7 @@ END-ISO-10303-21;
         assert!(r.scene.root.mesh.faces.is_empty());
         assert_eq!(
             r.skipped,
-            vec!["1 face on cylinders that could not be made (a loop round the axis with no end to the surface)".to_string()]
+            vec!["1 face on cylinders that couldn't be made (a loop around the axis with no end to the surface)".to_string()]
         );
         assert!(r.scene.root.mesh.positions.iter().all(|p| p[2] == 0.0), "no stray corners from the failed face");
     }
@@ -6239,7 +6234,7 @@ END-ISO-10303-21;
 #63=CARTESIAN_POINT('',(2.,8.,4.))",
             bilinear("(#60,#63),(#61,#62)")
         );
-        let cases = [(below, "a corner off its surface"), (bilinear("(#54,#57),(#55,#56),(#55,#56)"), "a surface that could not be read")];
+        let cases = [(below, "a corner off its surface"), (bilinear("(#54,#57),(#55,#56),(#55,#56)"), "a surface that couldn't be read")];
         for (top, why) in cases {
             let r = read(prism_under(QUAD, 0.0, &top).as_bytes()).unwrap();
             assert!(r.skipped.is_empty(), "{:?}", r.skipped);
@@ -6587,7 +6582,7 @@ END-ISO-10303-21;
         assert!(r.scene.root.mesh.faces.is_empty());
         assert_eq!(
             r.skipped,
-            vec!["1 face on tori that could not be made (a loop round the tube with no loop across from it)".to_string()]
+            vec!["1 face on tori that couldn't be made (a loop around the tube with no loop across from it)".to_string()]
         );
     }
 
@@ -6849,7 +6844,7 @@ END-ISO-10303-21;
 #16=SURFACE_CURVE('',#17,(),.CURVE_3D.);
 #17=CIRCLE('',#110,5.);",
                 "spheres",
-                "the boundaries of a CURVE_BOUNDED_SURFACE are not read",
+                "the boundaries of a CURVE_BOUNDED_SURFACE aren't read",
             ),
             (
                 "#12=RECTANGULAR_TRIMMED_SURFACE('',#13,0.,1.,0.,5.,.T.,.T.);
@@ -6874,7 +6869,7 @@ END-ISO-10303-21;
             let body = format!("{AXES}#10=FACE_SURFACE('',(),#12,.T.);\n{surface}\n");
             let r = read(model("#10", &body).as_bytes()).unwrap();
             assert!(r.scene.root.mesh.faces.is_empty(), "{why}");
-            assert_eq!(r.skipped, vec![format!("1 face on {name} that could not be made (no loops of its own, and {why})")]);
+            assert_eq!(r.skipped, vec![format!("1 face on {name} that couldn't be made (no loops of its own, and {why})")]);
         }
     }
 

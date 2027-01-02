@@ -70,21 +70,19 @@ pub enum TopologyError {
 impl fmt::Display for TopologyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TopologyError::NonManifoldEdge { from, to } => {
-                write!(f, "edge {from}->{to} is shared by more than one face with the same direction")
-            }
-            TopologyError::DegenerateFace(i) => write!(f, "face {i} has fewer than 3 distinct vertices"),
-            TopologyError::VertexOutOfRange(v) => write!(f, "vertex index {v} out of range"),
-            TopologyError::InvalidSplit => write!(f, "split vertices must be distinct, non-adjacent corners of the face"),
-            TopologyError::FaceOutOfRange(i) => write!(f, "face {i} does not exist"),
-            TopologyError::DegenerateNormal => write!(f, "face has zero area"),
-            TopologyError::ZeroDistance => write!(f, "distance must be non-zero"),
-            TopologyError::PushedThrough => write!(f, "the face would pass through other faces of the solid"),
-            TopologyError::LayerOff => write!(f, "it is on a layer that is switched off"),
+            TopologyError::NonManifoldEdge { .. } => write!(f, "too many faces meet at an edge, or a face there is flipped"),
+            TopologyError::DegenerateFace(_) => write!(f, "a face has fewer than three corners"),
+            TopologyError::VertexOutOfRange(_) => write!(f, "a corner isn't in the model"),
+            TopologyError::InvalidSplit => write!(f, "a face can only be split between two corners that aren't next to each other"),
+            TopologyError::FaceOutOfRange(_) => write!(f, "that face isn't in the model"),
+            TopologyError::DegenerateNormal => write!(f, "the face has no area"),
+            TopologyError::ZeroDistance => write!(f, "the distance can't be 0"),
+            TopologyError::PushedThrough => write!(f, "the face would go through other faces of the solid"),
+            TopologyError::LayerOff => write!(f, "it's on a layer that's turned off"),
             TopologyError::NoValidSolid => write!(
                 f,
-                "the face would land on other faces so that no valid solid is left: more than two faces would meet at an edge, \
-                 faces landed on each other could not be taken apart, or a face would be stretched to overlap itself"
+                "that wouldn't leave a valid solid. More than two faces would meet at an edge, touching faces couldn't be separated, \
+                 or a face would overlap itself"
             ),
         }
     }
@@ -1923,8 +1921,8 @@ mod tests {
         // a push returns it for more than two faces at an edge, for faces landed on each other that cannot be taken apart, and
         // for a face stretched over itself (a block's foot pushed over another's); the status bar shows this text for each
         let why = TopologyError::NoValidSolid.to_string();
-        assert!(why.contains("more than two faces would meet at an edge"), "{why}");
-        assert!(why.contains("could not be taken apart"), "{why}");
-        assert!(why.contains("stretched to overlap itself"), "{why}");
+        assert!(why.contains("More than two faces would meet at an edge"), "{why}");
+        assert!(why.contains("couldn't be separated"), "{why}");
+        assert!(why.contains("would overlap itself"), "{why}");
     }
 }

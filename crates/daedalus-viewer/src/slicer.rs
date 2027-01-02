@@ -93,7 +93,7 @@ impl Slicer {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("OrcaSlicer did not start: {e}"))?;
+            .map_err(|e| format!("it didn't start ({})", daedalus_io::io_reason(&e)))?;
         // waited for on a thread of its own, so it leaves nothing behind when it ends
         std::thread::spawn(move || child.wait());
         Ok(())

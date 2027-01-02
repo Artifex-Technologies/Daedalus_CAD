@@ -1463,12 +1463,12 @@ fn capped(
     up_left: bool,
     tol: f64,
 ) -> Result<(Poly, Grid), String> {
-    let period = s.period()[0].ok_or("a loop round a surface that does not close")?;
+    let period = s.period()[0].ok_or("a loop around a surface that doesn't close")?;
     let up = (*turns > 0) == up_left;
     let mean = poly.uv.iter().map(|p| p[1]).sum::<f64>() / poly.uv.len() as f64;
-    let vp = s.pole(up).ok_or("a loop round the axis with no end to the surface")?;
+    let vp = s.pole(up).ok_or("a loop around the axis with no end to the surface")?;
     if (vp - mean).signum() != if up { 1.0 } else { -1.0 } {
-        return Err("a loop round the axis that opens away from the pole".into());
+        return Err("a loop around the axis that opens away from the pole".into());
     }
     let turn = *turns as f64 * period;
     // a corner the line to the pole leaves without running along the loop or across it again
@@ -1525,10 +1525,10 @@ fn capped(
 fn band(s: &Surface, mesh: &mut Mesh, winding: &[(Poly, i32)], holes: &[Poly], k: usize, up_left: bool) -> Result<(Poly, Grid), String> {
     let ((a, wa), (b, wb)) = (&winding[0], &winding[1]);
     if wa + wb != 0 {
-        return Err("two loops that go round the same way".into());
+        return Err("two loops that go around the same way".into());
     }
     let [period, across] = if k == 0 { s.period() } else { [s.period()[1], s.period()[0]] };
-    let period = period.ok_or("a loop round a surface that does not close")?;
+    let period = period.ok_or("a loop around a surface that doesn't close")?;
     let j = 1 - k;
     let mut b = b.clone();
     if let Some(p) = across {
@@ -1609,7 +1609,7 @@ fn whole(s: &Surface, mesh: &mut Mesh, holes: &[Poly], tol: f64) -> Result<(Poly
         }
         return Ok((out, grid));
     }
-    let open = "no loops, on a surface that does not close";
+    let open = "no loops, on a surface that doesn't close";
     let [pu, pv] = s.period();
     let pu = pu.ok_or(open)?;
     let (v0, v1) = match pv {
@@ -1751,8 +1751,8 @@ fn fill(s: &Surface, mesh: &mut Mesh, loops: &[Vec<u32>], outer: Option<usize>, 
         match turns {
             [0, 0] => closed.push(poly),
             [t, 0] | [0, t] if t.abs() == 1 => winding[(turns[1] != 0) as usize].push((poly, t)),
-            [_, 0] | [0, _] => return Err("a loop that goes round more than once".into()),
-            _ => return Err("a loop that goes round the axis and the tube at once".into()),
+            [_, 0] | [0, _] => return Err("a loop that goes around more than once".into()),
+            _ => return Err("a loop that goes around the axis and the tube at once".into()),
         }
     }
     let (outline, grid) = match (winding[0].len(), winding[1].len()) {
@@ -1774,10 +1774,10 @@ fn fill(s: &Surface, mesh: &mut Mesh, loops: &[Vec<u32>], outer: Option<usize>, 
         (1, 0) => capped(s, mesh, &winding[0][0], &closed, up_left, tol)?,
         (2, 0) => band(s, mesh, &winding[0], &closed, 0, up_left)?,
         (0, 2) => band(s, mesh, &winding[1], &closed, 1, up_left)?,
-        (0, 1) => return Err("a loop round the tube with no loop across from it".into()),
-        (0, _) => return Err("more than two loops round the tube".into()),
-        (_, 0) => return Err("more than two loops round the axis".into()),
-        _ => return Err("loops round the axis and round the tube together".into()),
+        (0, 1) => return Err("a loop around the tube with no loop across from it".into()),
+        (0, _) => return Err("more than two loops around the tube".into()),
+        (_, 0) => return Err("more than two loops around the axis".into()),
+        _ => return Err("loops around the axis and around the tube together".into()),
     };
     let mut polys = vec![outline];
     polys.extend(closed);
@@ -1866,7 +1866,7 @@ fn triangles(s: &Surface, mesh: &mut Mesh, mut polys: Vec<Poly>, grid: &Grid) ->
         }
     }
     if edges.iter().any(|&(i, j)| id[i] != id[j] && !has.contains(&(i, j))) {
-        return Err("an edge the triangulation of the face does not keep".into());
+        return Err("an edge the triangulation of the face doesn't keep".into());
     }
     let pos = &mesh.positions;
     let out: Vec<[u32; 3]> = kept

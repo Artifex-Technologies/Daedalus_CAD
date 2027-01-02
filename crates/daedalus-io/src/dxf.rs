@@ -61,7 +61,7 @@ fn ascii_pairs(bytes: &[u8]) -> Pairs {
 /// R13 on), then a value whose type the code gives: text ending in a zero byte, a 64-bit float, a 16, 32 or 64-bit integer,
 /// a flag byte, or a counted chunk of bytes.
 fn binary_pairs(bytes: &[u8]) -> Result<Pairs, IoError> {
-    let cut = || IoError::Parse("binary DXF ends in the middle of a value".into());
+    let cut = || IoError::Parse("the binary DXF file is cut off".into());
     let mut at = BINARY_SENTINEL.len();
     while bytes.get(at).is_some_and(|&b| b != 0) {
         at += 1; // the rest of the sentinel line (CR LF, then Ctrl-Z)
@@ -595,12 +595,9 @@ impl Why {
     /// Why, as a note says it.
     fn words(self) -> &'static str {
         match self {
-            Why::TwoColours => "its copies take two different colours from what places them (BYBLOCK's and layer 0's)",
-            Why::NoColour => {
-                "beside what takes the colour of what places it, it holds lines or faces of no colour, which a copy's paint \
-                 would cover"
-            }
-            Why::CopyInside => "a copy of a block in it takes two different colours, one of them from what places it",
+            Why::TwoColours => "its copies get two different colors, from BYBLOCK and from layer 0",
+            Why::NoColour => "it has lines or faces without a color, which a copy's paint would cover",
+            Why::CopyInside => "a block copied inside it gets two different colors",
         }
     }
 }
@@ -682,7 +679,7 @@ impl<'a> Builder<'a> {
             return;
         }
         if self.marks_made + n > MAX_MARKS {
-            *self.skipped.entry(format!("text, dimensions and guides past the first {MAX_MARKS}")).or_default() += n;
+            *self.skipped.entry(format!("text, dimensions, and guides past the first {MAX_MARKS}")).or_default() += n;
             return;
         }
         self.marks_made += n;
@@ -698,7 +695,7 @@ impl<'a> Builder<'a> {
             return;
         }
         if self.marks_made + n > MAX_MARKS {
-            *self.skipped.entry(format!("text, dimensions and guides past the first {MAX_MARKS}")).or_default() += n;
+            *self.skipped.entry(format!("text, dimensions, and guides past the first {MAX_MARKS}")).or_default() += n;
             return;
         }
         let placed = b.marks.placed(xf);
@@ -711,7 +708,7 @@ impl<'a> Builder<'a> {
             return;
         }
         if !finite(at) {
-            self.skip(format!("{name} at a point that is not a finite number"));
+            self.skip(format!("{name} at a point that isn't a valid number"));
             return;
         }
         self.add_marks(marks, Marks { labels: vec![Label { point: at, at, text }], ..Marks::default() });
@@ -723,7 +720,7 @@ impl<'a> Builder<'a> {
             Guide::Line(p, d) => finite(p) && finite(d) && d != [0.0; 3],
         };
         if !ok {
-            self.skip(format!("{name} that is not a finite point or direction"));
+            self.skip(format!("{name} that isn't a finite point or direction"));
             return;
         }
         let g = match g {
@@ -962,7 +959,7 @@ impl<'a> Builder<'a> {
                         // any number of whole turns either way is the same angle: counter-clockwise from the start to the
                         // end, less than a turn (the same angle twice is a whole circle)
                         let Some(s) = shapes::sweep(e.or(50, 0.0).to_radians(), e.or(51, 360.0).to_radians()) else {
-                            self.skip("ARC with an angle that is not a finite number".into());
+                            self.skip("ARC with an angle that isn't a valid number".into());
                             continue;
                         };
                         s
@@ -1007,7 +1004,7 @@ impl<'a> Builder<'a> {
                         }
                     } else if flags & 16 != 0 {
                         if !polygon_mesh(&mut mesh, &mut w, e, verts) {
-                            self.skip("POLYLINE (polygon mesh) whose vertices do not fill its rows and columns".into());
+                            self.skip("POLYLINE (polygon mesh) whose vertices don't fill its rows and columns".into());
                         }
                     } else {
                         let three_d = flags & 8 != 0;
@@ -1046,7 +1043,7 @@ impl<'a> Builder<'a> {
                         let ids: Vec<u32> = pts.iter().map(|&p| w.computed(&mut mesh, p)).collect();
                         chain(&mut mesh, &ids, whole);
                     }
-                    None => self.skip("ELLIPSE with no size or an angle that is not a finite number".into()),
+                    None => self.skip("ELLIPSE with no size or an angle that isn't a valid number".into()),
                 },
                 "SPLINE" => match shapes::spline(e) {
                     Some((pts, closed)) => {
@@ -1063,7 +1060,7 @@ impl<'a> Builder<'a> {
                 }
                 "HATCH" => match shapes::hatch_loops(e) {
                     Some(loops) => hatch(&mut mesh, &mut w, e, loops),
-                    None => self.skip("HATCH whose boundary cannot be read".into()),
+                    None => self.skip("HATCH whose boundary can't be read".into()),
                 },
                 "TEXT" | "ATTRIB" | "ATTDEF" => {
                     // aligned or fitted text is placed by its second point
@@ -1175,7 +1172,7 @@ impl<'a> Builder<'a> {
     /// [`MAX_BLOCK_DEPTH`] refuse the file.
     fn read_block(&mut self, name: &str, inherited: Inherited, sharing: bool) -> Result<(usize, Marks, Noted), IoError> {
         if self.building.len() >= MAX_BLOCK_DEPTH {
-            return Err(IoError::Parse(format!("DXF blocks are placed inside each other more than {MAX_BLOCK_DEPTH} deep")));
+            return Err(IoError::Parse(format!("the DXF file has blocks nested more than {MAX_BLOCK_DEPTH} levels deep")));
         }
         let blocks: &'a HashMap<String, Block> = self.blocks;
         self.building.push(name.to_string());
@@ -1226,12 +1223,12 @@ impl<'a> Builder<'a> {
         let grid = cols.saturating_mul(rows);
         if grid > MAX_PLACED_COPIES {
             return Err(IoError::Parse(format!(
-                "a DXF INSERT asks for {cols} x {rows} copies of a block, more than the {MAX_PLACED_COPIES} a model may hold"
+                "the DXF file has a block with {cols} x {rows} copies. A model can have up to {MAX_PLACED_COPIES}"
             )));
         }
         self.copies += grid;
         if self.copies > MAX_PLACED_COPIES {
-            return Err(IoError::Parse(format!("the DXF places more than the {MAX_PLACED_COPIES} copies of blocks a model may hold")));
+            return Err(IoError::Parse(format!("the DXF file has too many block copies. A model can have up to {MAX_PLACED_COPIES}")));
         }
         let name = e.s(2).unwrap_or_default().to_string();
         let Some(shown) = self.placed(e, &name, inherited)? else { return Ok(None) };
@@ -1580,8 +1577,7 @@ fn split_notes(built: &HashMap<String, Built>, scene: &Scene) -> Vec<String> {
             let n = defs.get(name.as_str()).copied().unwrap_or(0);
             let why: Vec<&str> =
                 [Why::TwoColours, Why::NoColour, Why::CopyInside].into_iter().filter(|&w| split[w as usize]).map(Why::words).collect();
-            (n > 1)
-                .then(|| format!("block {name} opens as {n} components, one for each set of colours its copies show: {}", why.join("; ")))
+            (n > 1).then(|| format!("block {name} became {n} components, one for each set of colors, because {}", why.join("; ")))
         })
         .collect()
 }
@@ -1660,8 +1656,8 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     let skipped: Vec<String> = b.skipped.iter().map(|(n, k)| format!("{k} {n}")).collect();
     let empty = scene.root.mesh.faces.is_empty() && scene.root.mesh.lines.is_empty() && scene.root.instances.is_empty() && marks.len() == 0;
     if empty {
-        let said = if skipped.is_empty() { String::new() } else { format!(" (not read: {})", skipped.join(", ")) };
-        return Err(IoError::Parse(format!("DXF contains no geometry Daedalus reads{said}")));
+        let said = if skipped.is_empty() { String::new() } else { format!(" (left out: {})", skipped.join(", ")) };
+        return Err(IoError::Parse(format!("the DXF file has nothing that can be opened yet{said}")));
     }
     scene.check_placed().map_err(IoError::Parse)?;
     // a drawing that names no units ($INSUNITS 0) follows $MEASUREMENT: 0 imperial, in inches; 1 metric, in millimetres
@@ -1694,19 +1690,13 @@ fn read_any(bytes: &[u8]) -> Result<Read, IoError> {
     }
     if b.recoloured > 0 {
         notes.push(if b.recoloured == 1 {
-            "1 copy of a block opened as a component for each set of colours shows the first one's colours (too many copies in \
-             colours of their own)"
-                .into()
+            "1 block copy shows the first copy's colors because too many copies have their own colors".into()
         } else {
-            format!(
-                "{} copies of blocks opened as a component for each set of colours show the first one's colours (too many copies in \
-                 colours of their own)",
-                b.recoloured
-            )
+            format!("{} block copies show the first copy's colors because too many copies have their own colors", b.recoloured)
         });
     }
     if insunits.is_none() {
-        notes.push("the drawing names no units ($INSUNITS or $MEASUREMENT), so its lengths are read as metres".into());
+        notes.push("the drawing doesn't say which units it uses ($INSUNITS or $MEASUREMENT), so its lengths are read as meters".into());
     }
     Ok(Read { scene, units: insunits.and_then(shown_units), skipped, notes })
 }
@@ -2569,17 +2559,14 @@ impl<'a> Writer<'a> {
         let n = &scene.notes;
         let mut out = Vec::new();
         if self.hidden_instances > 0 {
-            out.push(format!(
-                "{} (not written)",
-                count(self.hidden_instances, "hidden group or component", "hidden groups and components")
-            ));
+            out.push(format!("{} (not saved)", count(self.hidden_instances, "hidden group or component", "hidden groups and components")));
         }
         if self.hidden_geometry > 0 {
-            out.push(format!("{} (not written)", count(self.hidden_geometry, "hidden face or line", "hidden faces and lines")));
+            out.push(format!("{} (not saved)", count(self.hidden_geometry, "hidden face or line", "hidden faces and lines")));
         }
         if self.written_out > 0 {
             out.push(format!(
-                "{} placed with a shear or an uneven scale (written as their geometry, in what holds them)",
+                "{} with a skewed or uneven scale (saved as plain geometry)",
                 count(self.written_out, "group or component", "groups and components")
             ));
         }
@@ -2599,7 +2586,7 @@ impl<'a> Writer<'a> {
         let split = n.labels.iter().filter(|l| text_lines(&l.text).len() > 1).count();
         if split > 0 {
             out.push(format!(
-                "the joining of {} (each line its own text)",
+                "the line breaks in {} (each line becomes its own text)",
                 count(split, "text note of several lines", "text notes of several lines")
             ));
         }
@@ -2617,23 +2604,23 @@ impl<'a> Writer<'a> {
         }
         if self.edge_colours_left > 0 {
             out.push(format!(
-                "the colours of {} (only a loose line is written with its colour)",
+                "the colors of {} (only loose lines keep their color)",
                 count(self.edge_colours_left, "face edge", "face edges")
             ));
         }
         if self.resegmented > 0 {
             out.push(format!(
-                "the segment count of {} (they open with a segment every 7.5 degrees)",
+                "the segment count of {} (they open with one segment every 7.5 degrees)",
                 count(self.resegmented, "arc or circle", "arcs and circles")
             ));
         }
         let dynamic = scene.defs.iter().filter(|d| !d.attributes.is_empty()).count();
         if dynamic > 0 {
-            out.push(format!("Dynamic Component attributes ({} written as drawn now)", count(dynamic, "component", "components")));
+            out.push(format!("Dynamic Component attributes ({} saved as they look now)", count(dynamic, "component", "components")));
         }
         let parts = scene.defs.iter().filter(|d| d.part.is_some()).count();
         if parts > 0 {
-            out.push(format!("{} (as their faces)", count(parts, "sheet-metal part", "sheet-metal parts")));
+            out.push(format!("{} (saved as plain faces)", count(parts, "sheet-metal part", "sheet-metal parts")));
         }
         out
     }
@@ -2781,19 +2768,19 @@ mod tests {
         let line = "0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n";
         for (a0, a1) in [("inf", "90"), ("0", "nan"), ("1e400", "0")] {
             let r = read(entities(&format!("{}{line}", arc(a0, a1))).as_bytes()).unwrap();
-            assert_eq!(r.skipped, vec!["1 ARC with an angle that is not a finite number"]);
+            assert_eq!(r.skipped, vec!["1 ARC with an angle that isn't a valid number"]);
             assert_eq!(r.scene.root.mesh.lines.len(), 1);
         }
         // and alone, the file is refused naming it
         let Err(IoError::Parse(e)) = read(entities(&arc("inf", "90")).as_bytes()) else { panic!("nothing to read") };
-        assert!(e.contains("ARC with an angle that is not a finite number"), "{e}");
+        assert!(e.contains("ARC with an angle that isn't a valid number"), "{e}");
         // a polyline bulge that is not a finite number is no endless arc either: read as at most a circle, or refused as a
         // point that is not a finite number
         for bulge in ["inf", "nan", "1e308"] {
             let src = format!("0\nLWPOLYLINE\n90\n2\n10\n0\n20\n0\n42\n{bulge}\n10\n1\n20\n0\n");
             match read(entities(&src).as_bytes()) {
                 Ok(r) => assert!(r.scene.root.mesh.lines.len() <= 48, "{bulge}"),
-                Err(e) => assert!(e.to_string().contains("not a finite number"), "{bulge}: {e}"),
+                Err(e) => assert!(e.to_string().contains("isn't a valid number"), "{bulge}: {e}"),
             }
         }
     }
@@ -3251,7 +3238,7 @@ mod tests {
         assert_eq!(w.text.matches("0\nARC\n").count(), 1, "{}", w.text);
         assert_eq!(w.text.matches("0\nCIRCLE\n").count(), 2);
         assert_eq!(w.text.matches("0\nLINE\n").count(), 2, "only the two straight lines");
-        assert_eq!(w.left_out, ["the segment count of 1 arc or circle (they open with a segment every 7.5 degrees)"]);
+        assert_eq!(w.left_out, ["the segment count of 1 arc or circle (they open with one segment every 7.5 degrees)"]);
         let back = read(w.text.as_bytes()).unwrap().scene.root.mesh;
         // the arc: one arc again, its ends still on the lines
         let (a, b) = (vertex_near(&back, [2.0, 0.0, 0.0]), vertex_near(&back, [0.0, 2.0, 0.0]));
@@ -3333,10 +3320,7 @@ mod tests {
         assert!(w.text.contains("0\nLAYER\n2\nOff\n70\n0\n62\n-7\n"), "the layer is written off");
         assert_eq!(
             w.left_out,
-            [
-                "1 hidden group or component (not written)",
-                "2 groups and components placed with a shear or an uneven scale (written as their geometry, in what holds them)"
-            ]
+            ["1 hidden group or component (not saved)", "2 groups and components with a skewed or uneven scale (saved as plain geometry)"]
         );
         let back = read(w.text.as_bytes()).unwrap().scene;
         let chair = back.defs.iter().position(|d| d.name == "Chair" && d.component).unwrap();
@@ -3388,7 +3372,10 @@ mod tests {
         let (one, two) = (at("Line one"), at("Line {two}"));
         assert!((one - 0.53).abs() < 1e-12 && (two - 0.47).abs() < 1e-12, "{one} {two}");
         assert!(w.text.contains("\n1\nCaf\\U+00E9 50%%%%%%\n"), "{}", w.text);
-        assert_eq!(w.left_out, ["the leader lines of 1 text note", "the joining of 1 text note of several lines (each line its own text)"]);
+        assert_eq!(
+            w.left_out,
+            ["the leader lines of 1 text note", "the line breaks in 1 text note of several lines (each line becomes its own text)"]
+        );
         // a long line goes on in the next TEXT, 250 characters each
         scene.notes.labels = vec![label([0.0; 3], [0.0; 3], &"x".repeat(600))];
         let long = write_scene(&scene, Units::Metres).text;
@@ -3501,7 +3488,7 @@ mod tests {
         assert!(m.positions.iter().any(|&p| near(p, [3.0, 1.0, 0.0])) && m.positions.iter().any(|&p| near(p, [-1.0, 1.0, 0.0])));
         // an ellipse of no size is named
         let r = read(entities("0\nELLIPSE\n11\n0\n21\n0\n31\n0\n0\nLINE\n11\n1\n").as_bytes()).unwrap();
-        assert_eq!(r.skipped, vec!["1 ELLIPSE with no size or an angle that is not a finite number"]);
+        assert_eq!(r.skipped, vec!["1 ELLIPSE with no size or an angle that isn't a valid number"]);
     }
 
     #[test]
@@ -3531,7 +3518,7 @@ mod tests {
         assert_eq!(m.faces.iter().filter(|f| f.len() == 3).count(), 4, "the two bent ones are split in two");
         // vertices that do not fill the grid are named
         let r = read(entities("0\nPOLYLINE\n70\n16\n71\n3\n72\n3\n0\nVERTEX\n0\nSEQEND\n0\nLINE\n11\n1\n").as_bytes()).unwrap();
-        assert_eq!(r.skipped, vec!["1 POLYLINE (polygon mesh) whose vertices do not fill its rows and columns"]);
+        assert_eq!(r.skipped, vec!["1 POLYLINE (polygon mesh) whose vertices don't fill its rows and columns"]);
     }
 
     fn block_with(body: &str, model: &str) -> String {
@@ -3563,7 +3550,7 @@ mod tests {
         // grids that each fit but together do not: refused as soon as the total passes
         let grid = "0\nINSERT\n2\nB\n70\n1000\n71\n600\n";
         let Err(IoError::Parse(e)) = read(block_with(line, &grid.repeat(2)).as_bytes()) else { panic!("refused") };
-        assert!(e.contains("places more than"), "{e}");
+        assert!(e.contains("too many block copies"), "{e}");
     }
 
     #[test]
@@ -3594,7 +3581,7 @@ mod tests {
             r.scene.notes.guides,
             vec![Guide::Point([1.0, 2.0, 3.0]), Guide::Line([0.0; 3], [0.0, 1.0, 0.0]), Guide::Line([1.0, 0.0, 0.0], [1.0, 0.0, 0.0])]
         );
-        assert_eq!(r.skipped, vec!["1 XLINE that is not a finite point or direction"]);
+        assert_eq!(r.skipped, vec!["1 XLINE that isn't a finite point or direction"]);
     }
 
     #[test]
@@ -3717,7 +3704,7 @@ mod tests {
         }
         // a boundary that cannot be read is named
         let r = read(entities("0\nHATCH\n91\n1\n92\n1\n93\n1\n72\n9\n0\nLINE\n11\n1\n").as_bytes()).unwrap();
-        assert_eq!(r.skipped, vec!["1 HATCH whose boundary cannot be read"]);
+        assert_eq!(r.skipped, vec!["1 HATCH whose boundary can't be read"]);
     }
 
     /// DAE-85: a HATCH boundary edge that is a spline given by fit points is the cubic through them, along its end tangents
@@ -3989,7 +3976,7 @@ mod tests {
         m.add_face(q);
         let w = write_scene(&Scene::from_mesh(m.clone()), Units::Metres);
         assert!(w.left_out.is_empty(), "{:?}", w.left_out);
-        assert_eq!(w.text.matches("\n420\n13132850\n").count(), 4, "the L as four triangles, each with its colour");
+        assert_eq!(w.text.matches("\n420\n13132850\n").count(), 4, "the L as four triangles, each with its color");
         assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n1\n420\n16711680\n"), "red is colour number 1: {}", w.text);
         assert_eq!(w.text.matches("\n62\n").count(), 6, "four for the L, one for the triangle, one for the square");
         assert!(w.text.contains("0\n3DFACE\n8\n0\n62\n7\n10\n8\n"), "the square has no paint: colour 7, not its layer's: {}", w.text);
@@ -4023,7 +4010,7 @@ mod tests {
         m.add_face(t.clone());
         m.set_edge_color(t[0], t[1], Some(red));
         let w = write_scene(&Scene::from_mesh(m), Units::Metres);
-        assert_eq!(w.left_out, ["the colours of 1 face edge (only a loose line is written with its colour)"]);
+        assert_eq!(w.left_out, ["the colors of 1 face edge (only loose lines keep their color)"]);
         assert!(w.text.contains("0\nLINE\n8\n0\n62\n1\n420\n16711680\n10\n0\n20\n0\n30\n0\n11\n1\n"), "{}", w.text);
         assert!(w.text.contains("0\nLINE\n8\n0\n62\n7\n10\n5\n"), "no colour: 7, not the layer's: {}", w.text);
         assert!(w.text.contains("0\nARC\n8\n0\n62\n5\n420\n255\n10\n10\n20\n0\n30\n0\n40\n2\n50\n0\n51\n90\n"), "{}", w.text);
@@ -4032,7 +4019,7 @@ mod tests {
         let colour = |p: [f64; 3], q: [f64; 3]| back.edge_color(vertex_near(&back, p), vertex_near(&back, q));
         assert_eq!(colour([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), Some(red));
         assert_eq!(colour([5.0, 5.0, 0.0], [6.0, 5.0, 0.0]), None);
-        assert_eq!(colour([30.0, 0.0, 0.0], [31.0, 0.0, 0.0]), None, "the face edge's colour is left out");
+        assert_eq!(colour([30.0, 0.0, 0.0], [31.0, 0.0, 0.0]), None, "the face edge's color is left out");
         let count = |c: [u8; 3]| back.edge_colors.iter().filter(|e| e.1 == c).count();
         assert_eq!((count(red), count(blue)), (1 + 6, 12 + 6), "every segment of each curve in its colour");
         assert_eq!(back.edge_colors.len(), 1 + 12 + 12);
@@ -4157,8 +4144,7 @@ mod tests {
         );
         assert_eq!(r.scene.defs.len(), 3);
         assert!(r.scene.root.instances.iter().all(|i| i.paint.is_none()), "each copy's colours are in its definition");
-        let split = "block B opens as 3 components, one for each set of colours its copies show: its copies take two different \
-                     colours from what places them (BYBLOCK's and layer 0's)";
+        let split = "block B became 3 components, one for each set of colors, because its copies get two different colors, from BYBLOCK and from layer 0";
         assert_eq!(r.notes, [split, NO_UNITS]);
         // a block that takes no colour from what places it is one definition, however its copies are coloured; each copy is
         // painted its INSERT's own colour (DAE-96), which nothing in the block shows
@@ -4210,16 +4196,14 @@ mod tests {
         let r = read(block_with(&body, &model).as_bytes()).unwrap();
         assert_eq!(r.scene.defs.len(), 1 + more, "the first, and as many again as the budget holds");
         let last = r.scene.root.instances.last().unwrap();
-        assert_eq!(last.def, 0, "the last copy shows the first one's colours");
+        assert_eq!(last.def, 0, "the last copy shows the first one's colors");
         let colour = |d: usize| r.scene.defs[d].ctx.mesh.edge_colors[0].1;
         assert_eq!((colour(0), colour(more)), ([0, 0, 1], [0, 0, more as u8 + 1]));
         let split = format!(
-            "block B opens as {} components, one for each set of colours its copies show: its copies take two different colours \
-             from what places them (BYBLOCK's and layer 0's)",
+            "block B became {} components, one for each set of colors, because its copies get two different colors, from BYBLOCK and from layer 0",
             1 + more
         );
-        let past = "1 copy of a block opened as a component for each set of colours shows the first one's colours (too many \
-                    copies in colours of their own)";
+        let past = "1 block copy shows the first copy's colors because too many copies have their own colors";
         assert_eq!(r.notes, [split.as_str(), past, NO_UNITS]);
     }
 
@@ -4263,8 +4247,7 @@ mod tests {
         assert_eq!(r.scene.defs.len(), colours, "a definition for each colour");
         assert_eq!(r.scene.notes.labels.len(), colours * texts, "every copy's text");
         assert_eq!(r.skipped, ["1 3DSOLID"]);
-        let split = "block B opens as 110 components, one for each set of colours its copies show: its copies take two different \
-                     colours from what places them (BYBLOCK's and layer 0's)";
+        let split = "block B became 110 components, one for each set of colors, because its copies get two different colors, from BYBLOCK and from layer 0";
         let overlaps = "1 line lay on a line on another layer and was read once, on the first one's layer";
         assert_eq!(r.notes, [split, overlaps, NO_UNITS]);
     }
@@ -4371,8 +4354,7 @@ mod tests {
                 ("B#2", None, vec![red, None])
             ]
         );
-        let split = "block B opens as 3 components, one for each set of colours its copies show: beside what takes the colour of \
-                     what places it, it holds lines or faces of no colour, which a copy's paint would cover";
+        let split = "block B became 3 components, one for each set of colors, because it has lines or faces without a color, which a copy's paint would cover";
         assert_eq!(r.notes, [split, NO_UNITS]);
     }
 
@@ -4424,13 +4406,12 @@ mod tests {
             .to_vec();
         assert_eq!(colours, [(red, green), (blue, green)]);
         assert_eq!(r.scene.defs.len(), 4, "the shared M and L, placed nowhere, are dropped");
-        let split =
-            |name: &str, why: &str| format!("block {name} opens as 2 components, one for each set of colours its copies show: {why}");
+        let split = |name: &str, why: &str| format!("block {name} became 2 components, one for each set of colors, because {why}");
         assert_eq!(
             r.notes,
             [
-                split("L", "its copies take two different colours from what places them (BYBLOCK's and layer 0's)"),
-                split("M", "a copy of a block in it takes two different colours, one of them from what places it"),
+                split("L", "its copies get two different colors, from BYBLOCK and from layer 0"),
+                split("M", "a block copied inside it gets two different colors"),
                 NO_UNITS.to_string()
             ]
         );
@@ -4656,5 +4637,5 @@ mod tests {
     }
 
     /// The note on a drawing that names no units.
-    const NO_UNITS: &str = "the drawing names no units ($INSUNITS or $MEASUREMENT), so its lengths are read as metres";
+    const NO_UNITS: &str = "the drawing doesn't say which units it uses ($INSUNITS or $MEASUREMENT), so its lengths are read as meters";
 }

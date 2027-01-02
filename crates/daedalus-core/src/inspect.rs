@@ -110,9 +110,9 @@ impl Report {
             }
         }
         match (self.is_solid(), self.volume) {
-            (true, Some(v)) => s.push_str(&format!("valid solid, volume {v}")),
-            (true, None) => s.push_str("no solid-breaking issues"),
-            (false, _) => s.push_str("NOT a valid solid"),
+            (true, Some(v)) => s.push_str(&format!("Valid solid, volume {v}")),
+            (true, None) => s.push_str("No problems that break the solid"),
+            (false, _) => s.push_str("Not a valid solid"),
         }
         s
     }

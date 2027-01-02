@@ -124,7 +124,7 @@ def convert(src: pathlib.Path, dst_dir: pathlib.Path) -> str:
     write_dskp(model, dst_dir / f"{src.stem}.dskp")
     faces = len(model.root.faces) + sum(len(getattr(d, "faces", None) or []) for d in model.definitions.values())
     return (
-        f"ok   {src.name}: SketchUp {getattr(model, 'version', '?')}, {len(model.definitions)} definitions, "
+        f"Converted {src.name}: SketchUp {getattr(model, 'version', '?')}, {len(model.definitions)} definitions, "
         f"{len(model.layers)} layers, {len(model.materials)} materials, {faces} faces "
         f"({time.time() - t:.1f} s)"
     )
@@ -145,9 +145,9 @@ def main() -> None:
     out_root = root / OUT_NAME
     files = sorted(p for p in root.rglob("*") if p.suffix.lower() == ".skp" and OUT_NAME not in p.parts)
     if not files:
-        print(f"No .skp files under {root}")
+        print(f"There are no .skp files in {root}.")
         return
-    lines = [f"SketchUp conversion, {time.strftime('%Y-%m-%d %H:%M')}, {len(files)} files under {root}", ""]
+    lines = [f"SketchUp conversion, {time.strftime('%Y-%m-%d %H:%M')}, {len(files)} files in {root}", ""]
     ok = 0
     for i, f in enumerate(files, 1):
         rel = f.parent.relative_to(root)
@@ -156,15 +156,15 @@ def main() -> None:
             line = convert(f, out_root / rel)
             ok += 1
         except Exception as e:  # one bad file must not stop the rest
-            line = f"FAIL {rel / f.name}: {type(e).__name__}: {e}"
+            line = f"Couldn't convert {rel / f.name}: {type(e).__name__}: {e}"
             (out_root / rel).mkdir(parents=True, exist_ok=True)
             (out_root / rel / f"{f.stem}.error.txt").write_text(traceback.format_exc())
         print("   ", line, flush=True)
         lines.append(line)
-    lines += ["", f"{ok} of {len(files)} converted. The .skp files were not changed."]
+    lines += ["", f"{ok} of {len(files)} converted. Your .skp files weren't changed."]
     out_root.mkdir(parents=True, exist_ok=True)
     (out_root / "conversion report.txt").write_text("\n".join(lines) + "\n")
-    print(f"\n{ok} of {len(files)} converted into {out_root}")
+    print(f"\n{ok} of {len(files)} converted. The new files are in {out_root}.")
 
 
 if __name__ == "__main__":

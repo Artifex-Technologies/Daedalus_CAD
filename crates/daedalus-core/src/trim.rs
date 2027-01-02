@@ -61,7 +61,7 @@ fn run_of(m: &Mesh, a: u32, b: u32, t: f64) -> Result<Run, String> {
         at.entry(y).or_default().push((x, y));
     }
     if !at.get(&a).is_some_and(|es| es.contains(&key(a, b))) {
-        return Err("Trim and Extend work on lines and edges: there is none between those two points.".into());
+        return Err("Click a line or an edge.".into());
     }
     let line = loose.contains(&key(a, b));
     let p = |v: u32| m.positions[v as usize];
@@ -142,7 +142,7 @@ pub fn trim_line(m: &mut Mesh, a: u32, b: u32, t: f64) -> Result<(), String> {
         }
     }
     if cuts.is_empty() {
-        return Err("Trim: no line or edge crosses this line, so there is nothing to trim back to.".into());
+        return Err("There's nothing to trim here because no other line or edge crosses this one.".into());
     }
     let at = run.at;
     let lo = cuts.iter().filter(|(s, _)| *s <= at).max_by(|x, y| x.0.total_cmp(&y.0));
@@ -177,7 +177,7 @@ pub fn trim_line(m: &mut Mesh, a: u32, b: u32, t: f64) -> Result<(), String> {
     // the pieces left keep what the line had (see `insert_on_edge`); the stretch goes as the Eraser takes it
     let mut h = HalfEdgeMesh::from_mesh(m).map_err(|e| e.to_string())?;
     if h.erase_edges(&stretch).map_err(|e| e.to_string())? > 0 {
-        return Err("Trim: the faces either side of that stretch lie in one plane but cannot become one face, so it stays.".into());
+        return Err("Couldn't trim this part because the faces beside it can't become one face.".into());
     }
     let mut out = h.to_mesh();
     // two faces joined across the stretch lose the rest of the border they shared (the rest of a line that split a face):
@@ -235,7 +235,7 @@ pub fn extend_target(m: &Mesh, a: u32, b: u32, t: f64) -> Result<(V, V), String>
             best = Some((s, on_edge));
         }
     }
-    let (_, to) = best.ok_or("Extend: there is no line or edge ahead of this end for the line to meet.")?;
+    let (_, to) = best.ok_or("There's no line or edge ahead to extend this one to.")?;
     Ok((origin, to))
 }
 
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn trim_is_refused_with_a_reason() {
         let mut m = mesh_of(&[([0.0, 0.0, 0.0], [4.0, 0.0, 0.0]), ([0.0, 1.0, 0.0], [4.0, 1.0, 0.0])]);
-        assert!(trim_line(&mut m, 0, 1, 0.5).unwrap_err().contains("nothing to trim back to"));
+        assert!(trim_line(&mut m, 0, 1, 0.5).unwrap_err().contains("nothing to trim"));
         // lines that do not meet in space (one above the other) are not crossings
         let mut m = mesh_of(&[([0.0, 0.0, 0.0], [4.0, 0.0, 0.0]), ([2.0, -1.0, 1.0], [2.0, 1.0, 1.0])]);
         assert!(trim_line(&mut m, 0, 1, 0.5).is_err());
@@ -545,7 +545,7 @@ mod tests {
         let before = model.mesh().to_mesh();
         let (a, b) = edge_at(&before, [2.0, 0.0, 0.0], [2.0, 2.0, 0.0]);
         let err = model.trim_line(a, b, 0.5).unwrap_err();
-        assert!(err.contains("cannot become one face"), "{err}");
+        assert!(err.contains("can't become one face"), "{err}");
         assert_eq!(model.mesh().to_mesh(), before);
         assert!(!model.can_undo());
         // and a line with nothing across it, as before

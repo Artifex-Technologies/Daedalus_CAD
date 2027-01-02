@@ -20,9 +20,9 @@ const INCH: f64 = 0.0254;
 impl Units {
     pub fn name(self) -> &'static str {
         match self {
-            Units::Millimetres => "Millimetres",
-            Units::Centimetres => "Centimetres",
-            Units::Metres => "Metres",
+            Units::Millimetres => "Millimeters",
+            Units::Centimetres => "Centimeters",
+            Units::Metres => "Meters",
             Units::Inches => "Inches",
             Units::FeetInches => "Feet and inches",
         }

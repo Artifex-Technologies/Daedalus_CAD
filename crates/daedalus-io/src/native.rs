@@ -18,7 +18,7 @@
 //!                                   them gets new ones on opening)
 //! hf 2                              face 2 is hidden (version 8)
 //! he 0 1                            the edge or loose line between vertices 0 and 1 is hidden (version 8)
-//! layer "Walls" [off] [R G B]       the top of the file: a layer after Layer0, and "off" when it is switched off (version 11);
+//! layer "Walls" [off] [R G B]       the top of the file: a layer after Layer0, and "off" when it's turned off (version 11);
 //!                                   the layers are numbered from 1 in the order they appear; "layer0 off" switches Layer0 off;
 //!                                   red, green, blue: its colour with Colour by Layer, written when it is not the one a layer
 //!                                   made in its place gets (version 13; "layer0 200 80 40" for Layer0's)
@@ -95,7 +95,7 @@ fn words(line: &str) -> Result<Vec<String>, String> {
                         None => return Err("a \\ at the end of the line".into()),
                     },
                     Some(ch) => w.push(ch),
-                    None => return Err("text in quotes is not closed".into()),
+                    None => return Err("text in quotes isn't closed".into()),
                 }
             }
             out.push(w);
@@ -135,7 +135,7 @@ fn numbers(parts: &[String], n: usize, what: &str, line: usize) -> Result<Vec<f6
         return Err(IoError::Parse(format!("line {line}: {what}")));
     }
     if c.iter().any(|x| !x.is_finite()) {
-        return Err(IoError::Parse(format!("line {line}: not a finite number")));
+        return Err(IoError::Parse(format!("line {line}: not a valid number")));
     }
     Ok(c)
 }
@@ -159,7 +159,7 @@ fn layer_words(rest: &[String], version: u32, i: usize, line: usize, what: &str)
         [] => layer_color(i),
         [_, _, _] if version >= 13 => match indices(rgb, what, line)?[..] {
             [r, g, b] if r.max(g).max(b) <= 255 => [r as u8, g as u8, b as u8],
-            _ => return Err(IoError::Parse(format!("line {line}: a colour is over 255"))),
+            _ => return Err(IoError::Parse(format!("line {line}: a color is over 255"))),
         },
         _ => return Err(IoError::Parse(format!("line {line}: {what}"))),
     };
@@ -173,7 +173,7 @@ pub fn read_scene(bytes: &[u8]) -> Result<Scene, IoError> {
 
 /// [`read_scene`], and the units the file was saved in (None for a file older than version 7, which does not say).
 pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("not UTF-8 text".into()))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("the file isn't UTF-8 text".into()))?;
     let mut lines = Vec::new();
     for (i, l) in text.lines().enumerate() {
         let w = words(l).map_err(|e| IoError::Parse(format!("line {}: {e}", i + 1)))?;
@@ -182,14 +182,14 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
         }
     }
     let mut lines = lines.into_iter();
-    let (_, head) = lines.next().ok_or_else(|| IoError::Parse("empty file".into()))?;
+    let (_, head) = lines.next().ok_or_else(|| IoError::Parse("the file is empty".into()))?;
     if head.first().map(String::as_str) != Some(MAGIC) {
-        return Err(IoError::Parse("not a .daedalus file".into()));
+        return Err(IoError::Parse("it isn't a Daedalus model".into()));
     }
-    let version: u32 = head.get(1).and_then(|v| v.parse().ok()).ok_or_else(|| IoError::Parse("no version on the first line".into()))?;
+    let version: u32 = head.get(1).and_then(|v| v.parse().ok()).ok_or_else(|| IoError::Parse("the first line has no version".into()))?;
     if version > VERSION {
         return Err(IoError::Unsupported(format!(
-            "a .daedalus file of version {version}, made by a newer Daedalus (this one reads up to {VERSION})"
+            "it was made by a newer version of Daedalus (file version {version}, and this one opens up to {VERSION})"
         )));
     }
     let mut scene = Scene::default();
@@ -218,7 +218,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                     return Err(IoError::Parse(format!("line {n}: a face needs at least three vertices")));
                 }
                 if let Some(bad) = idx.iter().find(|&&i| i as usize >= mesh.positions.len()) {
-                    return Err(IoError::Parse(format!("line {n}: vertex {bad} is not defined above")));
+                    return Err(IoError::Parse(format!("line {n}: vertex {bad} isn't defined above")));
                 }
                 mesh.add_face(idx);
             }
@@ -228,7 +228,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                     return Err(IoError::Parse(format!("line {n}: a hole needs three vertices and a face above it")));
                 }
                 if let Some(bad) = idx.iter().find(|&&i| i as usize >= mesh.positions.len()) {
-                    return Err(IoError::Parse(format!("line {n}: vertex {bad} is not defined above")));
+                    return Err(IoError::Parse(format!("line {n}: vertex {bad} isn't defined above")));
                 }
                 let f = mesh.faces.len() - 1;
                 let mut holes = mesh.holes_of(f).to_vec();
@@ -239,7 +239,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 let idx = indices(rest, "a line lists two vertex numbers", n)?;
                 let [a, b] = idx[..] else { return Err(IoError::Parse(format!("line {n}: a line lists two vertex numbers"))) };
                 if a.max(b) as usize >= mesh.positions.len() {
-                    return Err(IoError::Parse(format!("line {n}: vertex {} is not defined above", a.max(b))));
+                    return Err(IoError::Parse(format!("line {n}: vertex {} isn't defined above", a.max(b))));
                 }
                 if kind == "l" {
                     mesh.lines.push([a, b])
@@ -248,15 +248,15 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 }
             }
             "c" if v2 => {
-                let v = indices(rest, "a colour is a face number and red, green, blue", n)?;
+                let v = indices(rest, "a color is a face number and red, green, blue", n)?;
                 // a texture's number may follow (version 4)
                 let (f, r, g, b, t) = match v[..] {
                     [f, r, g, b] => (f, r, g, b, None),
                     [f, r, g, b, t] if version >= 4 => (f, r, g, b, Some(t)),
-                    _ => return Err(IoError::Parse(format!("line {n}: a colour is a face number and red, green, blue"))),
+                    _ => return Err(IoError::Parse(format!("line {n}: a color is a face number and red, green, blue"))),
                 };
                 if f as usize >= mesh.faces.len() || r.max(g).max(b) > 255 || t.is_some_and(|t| t > u16::MAX as u32) {
-                    return Err(IoError::Parse(format!("line {n}: face {f} is not defined above, or a colour is over 255")));
+                    return Err(IoError::Parse(format!("line {n}: face {f} isn't defined above, or a color is over 255")));
                 }
                 mesh.set_color(f as usize, Some(Paint { rgb: [r as u8, g as u8, b as u8], texture: t.map(|t| t as u16) }));
             }
@@ -264,7 +264,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 let idx = indices(rest, "a hidden face is a face number", n)?;
                 let [f] = idx[..] else { return Err(IoError::Parse(format!("line {n}: a hidden face is a face number"))) };
                 if f as usize >= mesh.faces.len() {
-                    return Err(IoError::Parse(format!("line {n}: face {f} is not defined above")));
+                    return Err(IoError::Parse(format!("line {n}: face {f} isn't defined above")));
                 }
                 mesh.set_hidden(f as usize, true);
             }
@@ -273,7 +273,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 let [f, id] = rest else { return Err(bad()) };
                 let (f, id): (usize, u64) = (f.parse().map_err(|_| bad())?, id.parse().map_err(|_| bad())?);
                 if f >= mesh.faces.len() || id == 0 {
-                    return Err(IoError::Parse(format!("line {n}: face {f} is not defined above, or its identity is 0")));
+                    return Err(IoError::Parse(format!("line {n}: face {f} isn't defined above, or its identity is 0")));
                 }
                 mesh.set_face_id(f, id);
             }
@@ -281,21 +281,21 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                 let idx = indices(rest, "a hidden edge lists two vertex numbers", n)?;
                 let [a, b] = idx[..] else { return Err(IoError::Parse(format!("line {n}: a hidden edge lists two vertex numbers"))) };
                 if a.max(b) as usize >= mesh.positions.len() {
-                    return Err(IoError::Parse(format!("line {n}: vertex {} is not defined above", a.max(b))));
+                    return Err(IoError::Parse(format!("line {n}: vertex {} isn't defined above", a.max(b))));
                 }
                 mesh.set_edge_hidden(a, b, true);
             }
             "layer" if version >= 11 && block.is_none() => {
                 let (name, more) = rest.split_first().ok_or_else(|| IoError::Parse(format!("line {n}: a layer needs a name")))?;
-                let what = "a layer is a name, \"off\" when it is switched off, and its colour";
+                let what = "a layer is a name, \"off\" when it's turned off, and its color";
                 let (visible, color) = layer_words(more, version, scene.layers.len(), n, what)?;
                 scene.layers.push(Layer { name: name.clone(), visible, color });
             }
             "layer0" if version >= 11 && block.is_none() => {
                 if rest.is_empty() {
-                    return Err(IoError::Parse(format!("line {n}: layer0 is \"off\", its colour, or both")));
+                    return Err(IoError::Parse(format!("line {n}: layer0 is \"off\", its color, or both")));
                 }
-                let (visible, color) = layer_words(rest, version, 0, n, "layer0 is \"off\", its colour, or both")?;
+                let (visible, color) = layer_words(rest, version, 0, n, "layer0 is \"off\", its color, or both")?;
                 scene.layers[0].visible = visible;
                 scene.layers[0].color = color;
             }
@@ -305,7 +305,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                     return Err(IoError::Parse(format!("line {n}: a face's layer is a face number and a layer number")));
                 };
                 if f as usize >= mesh.faces.len() || l > u16::MAX as u32 {
-                    return Err(IoError::Parse(format!("line {n}: face {f} is not defined above")));
+                    return Err(IoError::Parse(format!("line {n}: face {f} isn't defined above")));
                 }
                 mesh.set_layer(f as usize, l as u16);
             }
@@ -315,16 +315,16 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                     return Err(IoError::Parse(format!("line {n}: an edge's layer is two vertex numbers and a layer number")));
                 };
                 if a.max(b) as usize >= mesh.positions.len() || l > u16::MAX as u32 {
-                    return Err(IoError::Parse(format!("line {n}: vertex {} is not defined above", a.max(b))));
+                    return Err(IoError::Parse(format!("line {n}: vertex {} isn't defined above", a.max(b))));
                 }
                 mesh.set_edge_layer(a, b, l as u16);
             }
             "ce" if version >= 14 => {
-                let what = "an edge's colour is two vertex numbers and red, green, blue";
+                let what = "an edge's color is two vertex numbers and red, green, blue";
                 let idx = indices(rest, what, n)?;
                 let [a, b, r, g, bl] = idx[..] else { return Err(IoError::Parse(format!("line {n}: {what}"))) };
                 if a.max(b) as usize >= mesh.positions.len() || r.max(g).max(bl) > 255 {
-                    return Err(IoError::Parse(format!("line {n}: vertex {} is not defined above, or a colour is over 255", a.max(b))));
+                    return Err(IoError::Parse(format!("line {n}: vertex {} isn't defined above, or a color is over 255", a.max(b))));
                 }
                 // listed as read (a file may list thousands); an edge listed twice takes its last colour, below
                 mesh.edge_colors.push(([a.min(b), a.max(b)], [r as u8, g as u8, bl as u8]));
@@ -377,7 +377,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
                                 let [r, g, b] = rgb[..] else { return Err(IoError::Parse(format!("line {n}: {said}"))) };
                                 let texture = it.next_if(|t| t.parse::<u32>().is_ok()).and_then(|t| t.parse::<u32>().ok());
                                 if r.max(g).max(b) > 255 || texture.is_some_and(|t| t > u16::MAX as u32) {
-                                    return Err(IoError::Parse(format!("line {n}: a colour is over 255, or a texture's number too large")));
+                                    return Err(IoError::Parse(format!("line {n}: a color is over 255, or a texture's number too large")));
                                 }
                                 paint = Some(Paint { rgb: [r as u8, g as u8, b as u8], texture: texture.map(|t| t as u16) });
                             }
@@ -393,13 +393,13 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
             }
             "def" if v3 => {
                 if block.is_some() {
-                    return Err(IoError::Parse(format!("line {n}: a definition starts inside another (no \"end\" before it)")));
+                    return Err(IoError::Parse(format!("line {n}: a group or component starts inside another one (\"end\" is missing)")));
                 }
                 let name = rest.first().cloned().unwrap_or_default();
                 let component = match rest.get(1).map(String::as_str) {
                     Some("component") => true,
                     Some("group") | None => false,
-                    Some(o) => return Err(IoError::Parse(format!("line {n}: a definition is a group or a component, not {o:?}"))),
+                    Some(o) => return Err(IoError::Parse(format!("line {n}: a definition has to be a group or a component, not \"{o}\""))),
                 };
                 // after the kind: "glue" and "cut" (a component glued to faces, cutting an opening in the one it is on)
                 let flag = |f: &str| rest.iter().skip(2).any(|w| w == f);
@@ -417,7 +417,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
             }
             "end" if v3 => {
                 if block.take().is_none() {
-                    return Err(IoError::Parse(format!("line {n}: \"end\" with no definition open")));
+                    return Err(IoError::Parse(format!("line {n}: there's an \"end\" without a group or component")));
                 }
             }
             "guide" if v3 => match rest.first().map(String::as_str) {
@@ -503,13 +503,13 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
             }
             "units" if version >= 7 => {
                 let u = rest.first().and_then(|k| Units::from_key(k));
-                units = Some(u.ok_or_else(|| IoError::Parse(format!("line {n}: units are mm, cm, m, in or ft-in")))?);
+                units = Some(u.ok_or_else(|| IoError::Parse(format!("line {n}: units have to be mm, cm, m, in, or ft-in")))?);
             }
-            other => return Err(IoError::Parse(format!("line {n}: unknown entry {other:?}"))),
+            other => return Err(IoError::Parse(format!("line {n}: unknown entry \"{other}\""))),
         }
     }
     if block.is_some() {
-        return Err(IoError::Parse("the last definition has no \"end\"".into()));
+        return Err(IoError::Parse("the last group or component has no \"end\", so the file may be cut off".into()));
     }
     // saved before faces had holes: a face with a hole was two faces joined by seams; one face with its hole again
     if version < 4 {
@@ -549,14 +549,14 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
         .any(|l| !on(l))
         || scene.pages.iter().flat_map(|p| &p.layers_off).any(|&l| !on(l))
     {
-        return Err(IoError::Parse("a layer is used that the file does not list".into()));
+        return Err(IoError::Parse("something is on a layer that isn't in the file".into()));
     }
     scene.sync_layers();
     // every instance names a definition that is there, and no definition holds itself
     let count = scene.defs.len();
     let all = std::iter::once(&scene.root).chain(scene.defs.iter().map(|d| &d.ctx));
     if all.flat_map(|c| &c.instances).any(|i| i.def >= count) {
-        return Err(IoError::Parse("an instance names a definition that is not in the file".into()));
+        return Err(IoError::Parse("a group or component is missing from the file".into()));
     }
     for d in 0..count {
         let mut seen = vec![false; count];
@@ -564,7 +564,7 @@ pub fn read_scene_units(bytes: &[u8]) -> Result<(Scene, Option<Units>), IoError>
         while let Some(x) = todo.pop() {
             for i in &scene.defs[x].ctx.instances {
                 if i.def == d {
-                    return Err(IoError::Parse(format!("definition {d} holds itself")));
+                    return Err(IoError::Parse(format!("group or component {d} contains itself")));
                 }
                 if !seen[i.def] {
                     seen[i.def] = true;
@@ -941,7 +941,7 @@ mod tests {
         }
         let e = |t: &str| read_scene_units(t.as_bytes()).unwrap_err().to_string();
         assert!(e("daedalus 6\nunits in\n").contains("unknown entry"), "units need version 7");
-        assert!(e("daedalus 7\nunits furlongs\n").contains("units are mm"));
+        assert!(e("daedalus 7\nunits furlongs\n").contains("units have to be mm"));
     }
 
     #[test]
@@ -1003,7 +1003,7 @@ mod tests {
         let twice = "daedalus 12\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nf 2 1 0\nfid 0 9\nfid 1 9\n";
         assert_eq!(read_scene(twice.as_bytes()).unwrap().root.mesh.face_ids, vec![9]);
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 12\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nfid 1 9\n").contains("face 1 is not defined"));
+        assert!(e("daedalus 12\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nfid 1 9\n").contains("face 1 isn't defined"));
         assert!(e("daedalus 12\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nfid 0 0\n").contains("identity is 0"));
         assert!(e("daedalus 11\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nfid 0 5\n").contains("unknown entry"), "identities need version 12");
     }
@@ -1011,16 +1011,16 @@ mod tests {
     #[test]
     fn bad_files_are_refused_with_the_line() {
         let e = |t: &str| Native.import(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 17\n").contains("newer Daedalus"), "{}", e("daedalus 17\n"));
+        assert!(e("daedalus 17\n").contains("newer version of Daedalus"), "{}", e("daedalus 17\n"));
         assert!(e("daedalus 6\npart \"x\"\n").contains("inside a definition"));
         assert!(e("daedalus 5\ndef \"a\" component\npart \"x\"\nend\n").contains("unknown entry"), "parts need version 6");
-        assert!(e("hello\n").contains("not a .daedalus file"));
+        assert!(e("hello\n").contains("it isn't a Daedalus model"));
         assert!(e("daedalus 3\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nh 0 1 2\n").contains("unknown entry"), "holes need version 4");
         assert!(e("daedalus 1\nv 0 0 0\nv 1 0 0\nl 0 1\n").contains("unknown entry"), "lines need version 2");
-        assert!(e("daedalus 2\nv 0 0 0\nl 0 1\n").contains("vertex 1 is not defined"));
+        assert!(e("daedalus 2\nv 0 0 0\nl 0 1\n").contains("vertex 1 isn't defined"));
         assert!(e("daedalus 1\nv 0 0\n").contains("line 2"));
-        assert!(e("daedalus 1\nv 0 0 0\nf 0 1 2\n").contains("vertex 1 is not defined"));
-        assert!(e("daedalus 1\nv 0 0 NaN\n").contains("finite"));
+        assert!(e("daedalus 1\nv 0 0 0\nf 0 1 2\n").contains("vertex 1 isn't defined"));
+        assert!(e("daedalus 1\nv 0 0 NaN\n").contains("valid number"));
         assert!(e("daedalus 1\nx 1\n").contains("unknown entry"));
         assert!(Native.import(b"daedalus 1\n# a comment\n\nv 0 0 0 # here too\n").is_ok());
     }
@@ -1212,9 +1212,9 @@ mod tests {
         assert_eq!(read_scene(twice.as_bytes()).unwrap().root.mesh.edge_color(1, 3), Some([9, 9, 9]));
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
         assert!(e(&text.replace("daedalus 14", "daedalus 13")).contains("unknown entry"));
-        assert!(e(&text.replace("ce 0 8 200", "ce 0 9 200")).contains("not defined above"));
+        assert!(e(&text.replace("ce 0 8 200", "ce 0 9 200")).contains("isn't defined above"));
         assert!(e(&text.replace("ce 0 8 200 80 40", "ce 0 8 200 80 400")).contains("over 255"));
-        assert!(e(&text.replace("ce 0 8 200 80 40", "ce 0 8 200 80")).contains("an edge's colour"));
+        assert!(e(&text.replace("ce 0 8 200 80 40", "ce 0 8 200 80")).contains("an edge's color"));
     }
 
     /// DAE-96: a group's or component's paint is saved as version 15 and comes back, with its texture, inside a definition
@@ -1312,8 +1312,8 @@ mod tests {
     #[test]
     fn a_layer_the_file_does_not_list_is_refused_and_one_a_scene_lacks_is_written_on_layer0() {
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 11\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nlf 0 3\n").contains("layer is used"));
-        assert!(e("daedalus 11\nlayer \"A\"\npage \"P\" shaded 0 0 0 1 0 0 0 1 4\n").contains("layer is used"));
+        assert!(e("daedalus 11\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nlf 0 3\n").contains("a layer that isn't in the file"));
+        assert!(e("daedalus 11\nlayer \"A\"\npage \"P\" shaded 0 0 0 1 0 0 0 1 4\n").contains("a layer that isn't in the file"));
         assert!(e("daedalus 8\nlayer \"A\"\n").contains("unknown entry"), "layers need version 11");
         assert!(e("daedalus 11\nlayer \"A\" maybe\n").contains("\"off\""));
         assert!(e("daedalus 11\npage \"P\" shaded 0 0 0\n").contains("scene is a name"));
@@ -1374,8 +1374,8 @@ mod tests {
         assert!(read_scene(b"daedalus 7\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").is_ok());
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
         assert!(e("daedalus 7\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\nhf 0\n").contains("unknown entry"));
-        assert!(e("daedalus 8\nv 0 0 0\nhf 3\n").contains("face 3 is not defined"));
-        assert!(e("daedalus 8\nv 0 0 0\nhe 0 4\n").contains("vertex 4 is not defined"));
+        assert!(e("daedalus 8\nv 0 0 0\nhf 3\n").contains("face 3 isn't defined"));
+        assert!(e("daedalus 8\nv 0 0 0\nhe 0 4\n").contains("vertex 4 isn't defined"));
         // read as a plain mesh, what is hidden is left out: the top level's 6 - 2 faces, and the shown copy's 6 - 1
         assert_eq!(Native.import(&bytes).unwrap().faces.len(), 4 + 5);
     }
@@ -1490,11 +1490,11 @@ mod tests {
     #[test]
     fn broken_definitions_are_refused() {
         let e = |t: &str| read_scene(t.as_bytes()).unwrap_err().to_string();
-        assert!(e("daedalus 3\ni 4 1 0 0 0 0 1 0 0 0 0 1 0\n").contains("not in the file"));
-        assert!(e("daedalus 3\ndef \"a\" group\ni 0 1 0 0 0 0 1 0 0 0 0 1 0\nend\n").contains("holds itself"));
+        assert!(e("daedalus 3\ni 4 1 0 0 0 0 1 0 0 0 0 1 0\n").contains("missing from the file"));
+        assert!(e("daedalus 3\ndef \"a\" group\ni 0 1 0 0 0 0 1 0 0 0 0 1 0\nend\n").contains("contains itself"));
         assert!(e("daedalus 3\ndef \"a\" group\n").contains("no \"end\""));
         assert!(e("daedalus 2\ndef \"a\" group\nend\n").contains("unknown entry"), "definitions need version 3");
-        assert!(e("daedalus 3\ntext 0 0 0 0 0 0 \"open\n").contains("not closed"));
+        assert!(e("daedalus 3\ntext 0 0 0 0 0 0 \"open\n").contains("isn't closed"));
     }
 
     #[test]

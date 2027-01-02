@@ -199,10 +199,10 @@ fn build(mesh: &Mesh, text: bool) -> Result<Vec<u8>, IoError> {
             lines.pos.push(y_up(at(b)).map(|c| c as f32));
         }
         if tris.is_empty() && lines.pos.is_empty() {
-            return Err(IoError::Unsupported("the model has no faces or lines to write".into()));
+            return Err(IoError::Unsupported("the model has no faces or lines".into()));
         }
         if !tris.values().chain([&lines]).all(|p| p.pos.iter().flatten().all(|c| c.is_finite())) {
-            return Err(IoError::Unsupported("a point is not a finite number".into()));
+            return Err(IoError::Unsupported("a position in the model isn't a valid number".into()));
         }
 
         let mut bin: Vec<u8> = Vec::new();
@@ -264,7 +264,7 @@ fn build(mesh: &Mesh, text: bool) -> Result<Vec<u8>, IoError> {
         pad(&mut json, b' ');
         pad(&mut bin, 0);
         let total = 12 + 8 + json.len() + 8 + bin.len();
-        let too_big = || IoError::Unsupported("the model is too big for a glTF file (4 GB)".into());
+        let too_big = || IoError::Unsupported("the model is too big for a glTF file, which can be up to 4 GB".into());
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(b"glTF");
         out.extend_from_slice(&2u32.to_le_bytes());

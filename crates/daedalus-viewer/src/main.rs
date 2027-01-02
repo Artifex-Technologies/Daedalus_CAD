@@ -25,7 +25,8 @@ use camera::Camera;
 use daedalus_core::inspect;
 use daedalus_core::scene::{Scene, Section};
 use daedalus_core::{HalfEdgeMesh, Mesh, Model, Plane};
-use daedalus_io::formats::SaveTo;
+use daedalus_io::formats::{count, SaveTo};
+use daedalus_io::io_reason;
 use filedlg::{FileDialog, Outcome, Purpose};
 use glam::DVec3;
 use render::{FaceStyle, LineVertex, Renderer, Style, UiFrame};
@@ -471,11 +472,8 @@ impl State {
                 Err(e) => {
                     // said where it is seen: a save writes the model without the study
                     self.notice = Some(Notice {
-                        title: "The Stress Test study was not read".into(),
-                        lines: vec![
-                            format!("{}{}.", e[..1].to_uppercase(), &e[1..]),
-                            "Saving the model leaves the study out of the file.".into(),
-                        ],
+                        title: "Couldn't open the Stress Test study".into(),
+                        lines: vec![sentence(&e), "If you save the model, the study is removed from the file.".into()],
                         copy: None,
                     });
                 }
@@ -559,7 +557,7 @@ impl State {
                 true
             }
             Err(e) => {
-                self.message = Some(format!("Not saved: {e}."));
+                self.message = Some(format!("Couldn't save the model: {e}."));
                 false
             }
         }
@@ -583,7 +581,7 @@ impl State {
                 self.message = Some(format!("Saved a full copy as {}.", short(path)));
                 self.notice = None;
             }
-            Err(e) => self.message = Some(format!("The full copy was not saved: {e}.")),
+            Err(e) => self.message = Some(format!("Couldn't save the full copy: {e}.")),
         }
     }
 
@@ -597,8 +595,8 @@ impl State {
             match from_sketchup(path) {
                 Ok(scene) => {
                     self.replace(&scene, file);
-                    self.message =
-                        Some(format!("{verb} {} from SketchUp. Save writes a STEP file beside it; the .skp is not changed.", short(path)));
+                    let kept = if import { "" } else { " Saving creates a STEP file next to it. The .skp file isn't changed." };
+                    self.message = Some(format!("{verb} {}.{kept}", short(path)));
                 }
                 Err(e) => self.message = Some(e),
             }
@@ -612,10 +610,10 @@ impl State {
                         self.tools.units = u;
                     }
                     self.replace(&r.scene, file);
-                    self.message = Some(format!("{verb} {} (lengths in {}).", short(path), self.tools.units.name().to_lowercase()));
+                    self.message = Some(format!("{verb} {}. Lengths are in {}.", short(path), self.tools.units.name().to_lowercase()));
                     self.not_all_read(path, &r.skipped, &r.notes, Some("STEP"), import);
                 }
-                Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
+                Err(e) => self.message = Some(format!("Couldn't open {}: {e}.", short(path))),
             }
             return;
         }
@@ -630,7 +628,7 @@ impl State {
                     self.message = Some(format!("{verb} {}.", short(path)));
                     self.not_all_read(path, &r.skipped, &r.notes, Some("DXF"), import);
                 }
-                Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
+                Err(e) => self.message = Some(format!("Couldn't open {}: {e}.", short(path))),
             }
             return;
         }
@@ -650,7 +648,7 @@ impl State {
                 let format = daedalus_io::formats::Format::of(path).map(|f| f.extension().to_uppercase());
                 self.not_all_read(path, &o.skipped, &o.notes, format.as_deref(), import);
             }
-            Err(e) => self.message = Some(format!("Could not open {}: {e}.", short(path))),
+            Err(e) => self.message = Some(format!("Couldn't open {}: {e}.", short(path))),
         }
     }
 
@@ -664,14 +662,15 @@ impl State {
         let mut lines = Vec::new();
         if !skipped.is_empty() {
             self.partial = !import;
-            lines.push("Daedalus does not read these yet, so they are not in the model:".to_string());
+            lines.push("These aren't supported yet, so they aren't in the model:".to_string());
             lines.extend(skipped.iter().map(|l| format!("•  {l}")));
         }
-        lines.extend(notes.iter().map(|l| format!("Also: {l}.")));
+        lines.extend(notes.iter().map(|l| format!("Note: {l}.")));
         if let Some(format) = format.filter(|_| !skipped.is_empty() && !import) {
-            lines.push(format!("Save writes a new {format} file beside it, so the file stays whole."));
+            lines.push(format!("Saving creates a new {format} file, so the original keeps everything."));
         }
-        let title = if skipped.is_empty() { format!("{} is read", short(path)) } else { format!("{} is not all read", short(path)) };
+        let title =
+            if skipped.is_empty() { format!("Notes about {}", short(path)) } else { format!("Couldn't open all of {}", short(path)) };
         self.notice = Some(Notice { title, lines, copy: None });
     }
 
@@ -750,7 +749,10 @@ impl State {
     fn dialog_done(&mut self, purpose: Purpose, path: PathBuf) {
         if stale_choice(purpose, self.saved, self.chooser_from, self.state_key()) {
             // the model or its study was changed while the file was being chosen (the window still takes clicks): not thrown away unasked
-            self.message = Some(format!("{} was not opened: the model changed meanwhile. Save it, or open the file again.", short(&path)));
+            self.message = Some(format!(
+                "Couldn't open {} because you changed the model in the meantime. Save the model, or open the file again.",
+                short(&path)
+            ));
             return;
         }
         match purpose {
@@ -766,31 +768,33 @@ impl State {
             Purpose::Copy => self.save_copy(&path),
             Purpose::Export => match daedalus_io::save_scene(&self.document(), &path) {
                 Ok(()) => self.message = Some(format!("Exported {}.", short(&path))),
-                Err(e) => self.message = Some(format!("Not exported: {e}.")),
+                Err(e) => self.message = Some(format!("Couldn't export the model: {e}.")),
             },
             Purpose::Texture => self.add_texture_from(&path),
             Purpose::BendTable => self.import_bend_table(&path),
             Purpose::Step => match daedalus_sheet::export::scene_step(&self.document()) {
                 Ok(r) => match daedalus_io::write_file(&path, r.text) {
                     Ok(()) => {
-                        let mut note = format!("Exported {}: {} sheet-metal part(s), {} other solid(s).", short(&path), r.parts, r.solids);
+                        let parts = count(r.parts, "sheet-metal part", "sheet-metal parts");
+                        let solids = count(r.solids, "other solid", "other solids");
+                        let mut note = format!("Exported {} with {parts} and {solids}.", short(&path));
                         if !r.skipped.is_empty() {
-                            note.push_str(&format!(" Left out (not closed solids): {}.", r.skipped.join(", ")));
+                            note.push_str(&format!(" Left out because they aren't closed solids: {}.", r.skipped.join(", ")));
                         }
                         self.message = Some(note);
                     }
-                    Err(e) => self.message = Some(format!("Not exported: {e}.")),
+                    Err(e) => self.message = Some(format!("Couldn't export the model: {}.", io_reason(&e))),
                 },
-                Err(e) => self.message = Some(format!("Not exported: {e}.")),
+                Err(e) => self.message = Some(format!("Couldn't export the model: {e}.")),
             },
             Purpose::PartStep => {
                 let made = self.sheet_part().ok_or_else(|| "select a sheet-metal part first".to_string()).and_then(|(i, _, p)| {
                     let w = self.model.instance_world(i).unwrap_or_default();
                     p.solid_placed(&w).and_then(|b| daedalus_sheet::part::step(&[b])).map_err(|e| e.to_string())
                 });
-                self.message = Some(match made.and_then(|t| daedalus_io::write_file(&path, t).map_err(|e| e.to_string())) {
+                self.message = Some(match made.and_then(|t| daedalus_io::write_file(&path, t).map_err(|e| io_reason(&e))) {
                     Ok(()) => format!("Exported {}.", short(&path)),
-                    Err(e) => format!("Not exported: {e}."),
+                    Err(e) => format!("Couldn't export the part: {e}."),
                 });
             }
             Purpose::FlatDxf => {
@@ -799,9 +803,9 @@ impl State {
                     .sheet_part()
                     .ok_or_else(|| "select a sheet-metal part first".to_string())
                     .and_then(|(_, _, p)| p.flat_dxf(units).map_err(|e| e.to_string()));
-                self.message = Some(match made.and_then(|t| daedalus_io::write_file(&path, t).map_err(|e| e.to_string())) {
+                self.message = Some(match made.and_then(|t| daedalus_io::write_file(&path, t).map_err(|e| io_reason(&e))) {
                     Ok(()) => format!("Exported the flat pattern to {}.", short(&path)),
-                    Err(e) => format!("Not exported: {e}."),
+                    Err(e) => format!("Couldn't export the flat pattern: {e}."),
                 });
             }
             Purpose::CalculixDeck => {
@@ -809,12 +813,12 @@ impl State {
                 let state = self.model.state();
                 let started = match &mut self.stress {
                     Some(s) if s.state == state => s.export_calculix(path),
-                    Some(_) => Err("the model changed; click the part again to read it as it is now".into()),
-                    None => Err("pick a part in Stress Test first".into()),
+                    Some(_) => Err("the model has changed. Click the part again first".into()),
+                    None => Err("choose a part in the Stress Test panel first".into()),
                 };
                 self.message = Some(match started {
-                    Ok(()) => "Stress Test: writing the CalculiX input deck…".into(),
-                    Err(e) => format!("Not exported: {e}."),
+                    Ok(()) => "Exporting the stress test…".into(),
+                    Err(e) => format!("Couldn't export the stress test: {e}."),
                 });
                 self.window.request_redraw();
             }
@@ -828,7 +832,7 @@ impl State {
             return;
         }
         if image::open(path).is_err() {
-            self.message = Some(format!("{} is not an image Daedalus can read (JPEG, PNG or BMP).", short(path)));
+            self.message = Some(format!("Couldn't open {} as an image. Use a JPEG, PNG, or BMP file.", short(path)));
             return;
         }
         let name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Texture".into());
@@ -836,7 +840,7 @@ impl State {
         self.sync_textures();
         self.tools.paint_color = Some(self.texture_paint(i));
         self.set_tool(Tool::PaintBucket);
-        self.message = Some("Texture ready: click faces to paint them with it (View > Shaded with Textures shows it).".into());
+        self.message = Some("Click the faces to paint with this texture. To see it, use View > Shaded with Textures.".into());
     }
 
     /// Paint of texture `i`: its average colour (grey before the textures are read) with the texture over it.
@@ -848,7 +852,7 @@ impl State {
     fn paint_group(&mut self, paint: impl FnOnce(&mut Model, usize) -> Result<(), daedalus_core::TopologyError>) {
         if let Some(i) = self.one_instance() {
             if let Err(e) = paint(&mut self.model, i) {
-                self.message = Some(format!("Not changed: {e}."));
+                self.message = Some(format!("Couldn't change the paint: {e}."));
             }
             self.after_edit();
         }
@@ -1357,7 +1361,8 @@ impl State {
         view
     }
 
-    /// A change to the selected part: `f` changes it; its faces are made again and put in the model as one undo step.
+    /// A change to the selected part: `f` changes it; its faces are made again and put in the model as one undo step. `what` is
+    /// said when it fails: "Couldn't add the flange: ...".
     fn change_part(
         &mut self,
         what: &str,
@@ -1367,7 +1372,7 @@ impl State {
             return;
         }
         let Some((i, def, mut p)) = self.sheet_part() else {
-            self.message = Some(format!("{what}: select a sheet-metal part first."));
+            self.message = Some("Select a sheet-metal part first.".into());
             return;
         };
         let done = f(&mut p)
@@ -1376,7 +1381,7 @@ impl State {
             .and_then(|faces| self.model.set_part(def, p.to_text(), faces).map_err(|e| e.to_string()));
         match done {
             Ok(()) => self.message = None,
-            Err(e) => self.message = Some(format!("{what}: {e}.")),
+            Err(e) => self.message = Some(format!("Couldn't {what}: {e}.")),
         }
         self.tools.model_changed();
         // the part stays selected (its instance number does not change), so the panel keeps showing it
@@ -1394,7 +1399,7 @@ impl State {
             return;
         }
         let [f] = self.tools.selected[..] else {
-            self.message = Some("Make Sheet Metal Part: select one face.".into());
+            self.message = Some("Select a single face to make a sheet-metal part.".into());
             return;
         };
         let name = self.material_name(preset, t);
@@ -1419,9 +1424,9 @@ impl State {
                 self.tools.selected.clear();
                 self.tools.instances = vec![i];
                 self.sheet_tab = 1;
-                self.message = Some("Sheet-metal part made. The Flange tool adds flanges on its edges.".into());
+                self.message = Some("Made a sheet-metal part. To add flanges to its edges, use the Flange tool.".into());
             }
-            Err(e) => self.message = Some(format!("Make Sheet Metal Part: {e}.")),
+            Err(e) => self.message = Some(format!("Couldn't make the sheet-metal part: {e}.")),
         }
         self.after_edit();
     }
@@ -1434,7 +1439,7 @@ impl State {
         let def = self.model.instances()[i].def;
         let is_part = self.model.definition(def).and_then(|d| d.part.as_deref()).is_some_and(daedalus_sheet::part::is_sheet);
         if !is_part {
-            self.message = Some("Flange: click an edge of a sheet-metal part (Tools > Sheet Metal makes one of a face).".into());
+            self.message = Some("Click an edge of a sheet-metal part. To make one, select a face, then use Tools > Sheet Metal.".into());
             return;
         }
         // select it so the panel shows it, then add the flange there
@@ -1446,16 +1451,16 @@ impl State {
         let position = FlangePosition::ALL[pos.min(FlangePosition::ALL.len() - 1)];
         let flat = self.sheet_part().is_some_and(|p| p.2.shown_flat);
         if flat {
-            self.message = Some("Flange: show the part bent first (Sheet Metal panel, 3D tab).".into());
+            self.message = Some("To add a flange, show the part bent first (Sheet Metal panel, 3D tab).".into());
             return;
         }
         if self.path_defaults.0 {
             let legs = self.path_defaults.1.clone();
-            self.change_part("Path flange", |p| p.add_path_flange(pick, &legs));
+            self.change_part("add the path flange", |p| p.add_path_flange(pick, &legs));
         } else if hem {
-            self.change_part("Hem", |p| p.add_hem(pick, h, down));
+            self.change_part("add the hem", |p| p.add_hem(pick, h, down));
         } else {
-            self.change_part("Flange", |p| p.add_flange(pick, h, a, position, down));
+            self.change_part("add the flange", |p| p.add_flange(pick, h, a, position, down));
         }
         self.sheet_open = true;
     }
@@ -1467,14 +1472,14 @@ impl State {
         let def = self.model.instances()[i].def;
         let is_part = self.model.definition(def).and_then(|d| d.part.as_deref()).is_some_and(daedalus_sheet::part::is_sheet);
         if !is_part {
-            self.message = Some("Fold: click a face of a sheet-metal part (Tools > Sheet Metal makes one of a face).".into());
+            self.message = Some("Click a face of a sheet-metal part. To make one, select a face, then use Tools > Sheet Metal.".into());
             self.tools.sheet.fold_first = None;
             return;
         }
         self.tools.selected.clear();
         self.tools.instances = vec![i];
         if self.sheet_part().is_some_and(|p| p.2.shown_flat) {
-            self.message = Some("Fold: show the part bent first (Sheet Metal panel, 3D tab).".into());
+            self.message = Some("To fold the part, show it bent first (Sheet Metal panel, 3D tab).".into());
             return;
         }
         let local = back.apply(point);
@@ -1483,20 +1488,20 @@ impl State {
             Some((j, a)) if j == i => {
                 if dist3(a, pick) < 0.5 {
                     self.tools.sheet.fold_first = Some((j, a));
-                    self.message = Some("Fold: click a second point, apart from the first, on the line to fold along.".into());
+                    self.message = Some("Click a second point on the fold line, farther from the first one.".into());
                     return;
                 }
                 let (jog, angle, step, pos, down) = self.fold_defaults;
                 if jog {
-                    self.change_part("Jog", |p| p.add_jog(a, pick, step, angle, down));
+                    self.change_part("add the jog", |p| p.add_jog(a, pick, step, angle, down));
                 } else {
                     let position = FoldPosition::ALL[pos.min(FoldPosition::ALL.len() - 1)];
-                    self.change_part("Fold", |p| p.add_fold(a, pick, angle, position, down));
+                    self.change_part("add the fold", |p| p.add_fold(a, pick, angle, position, down));
                 }
             }
             _ => {
                 self.tools.sheet.fold_first = Some((i, pick));
-                self.message = Some("Fold: now click a second point on the line to fold along.".into());
+                self.message = Some("Now click a second point on the fold line.".into());
             }
         }
         self.sheet_open = true;
@@ -1508,7 +1513,7 @@ impl State {
         let def = self.model.instances()[i].def;
         let is_part = self.model.definition(def).and_then(|d| d.part.as_deref()).is_some_and(daedalus_sheet::part::is_sheet);
         if !is_part {
-            self.message = Some("Hole: click a face of a sheet-metal part (Tools > Sheet Metal makes one of a face).".into());
+            self.message = Some("Click a face of a sheet-metal part. To make one, select a face, then use Tools > Sheet Metal.".into());
             return;
         }
         self.tools.selected.clear();
@@ -1517,12 +1522,12 @@ impl State {
         let pick = [local[0] * 1000.0, local[1] * 1000.0, local[2] * 1000.0];
         let Some((_, _, part)) = self.sheet_part() else { return };
         let Some((panel, at)) = part.panel_at(pick, part.shown_flat) else {
-            self.message = Some("Hole: click a flat face of the part, not a bend or an edge.".into());
+            self.message = Some("Click a flat face of the part, not a bend or an edge.".into());
             self.sheet_open = true;
             return;
         };
         let (round, size) = self.hole_defaults;
-        self.change_part("Hole", |p| p.add_hole(panel, at, round, size));
+        self.change_part("add the hole", |p| p.add_hole(panel, at, round, size));
         self.sheet_open = true;
     }
 
@@ -1549,30 +1554,30 @@ impl State {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
-                self.message = Some(format!("Bend table: {e}."));
+                self.message = Some(format!("Couldn't open the bend table: {}.", io_reason(&e)));
                 return;
             }
         };
         let (rows, note) = daedalus_sheet::table::read(&text);
         if rows.is_empty() {
             self.message = Some(format!(
-                "Bend table: no row of {} reads ({}).",
+                "Couldn't find any materials in {}: {}.",
                 short(path),
-                note.first().map(String::as_str).unwrap_or("it is empty")
+                note.first().map(String::as_str).unwrap_or("the file is empty")
             ));
             return;
         }
-        let kept = settings::config_file("bend-table.csv").ok_or_else(|| "no home folder".to_string()).and_then(|to| {
-            std::fs::create_dir_all(to.parent().unwrap_or(&to)).map_err(|e| e.to_string())?;
-            daedalus_io::write_file(&to, &text).map_err(|e| e.to_string())
+        let kept = settings::config_file("bend-table.csv").ok_or_else(|| "your home folder wasn't found".to_string()).and_then(|to| {
+            std::fs::create_dir_all(to.parent().unwrap_or(&to)).map_err(|e| io_reason(&e))?;
+            daedalus_io::write_file(&to, &text).map_err(|e| io_reason(&e))
         });
         match kept {
             Ok(()) => {
                 self.load_bend_table();
-                let skipped = if note.is_empty() { String::new() } else { format!(", {} line(s) passed over", note.len()) };
-                self.message = Some(format!("Bend table: {} material(s) from {}{skipped}.", rows.len(), short(path)));
+                let skipped = if note.is_empty() { String::new() } else { format!(" Skipped {}.", count(note.len(), "line", "lines")) };
+                self.message = Some(format!("Loaded {} from {}.{skipped}", count(rows.len(), "material", "materials"), short(path)));
             }
-            Err(e) => self.message = Some(format!("Bend table not kept: {e}.")),
+            Err(e) => self.message = Some(format!("Couldn't save the bend table: {e}.")),
         }
     }
 
@@ -1581,7 +1586,7 @@ impl State {
     fn stress_pick(&mut self, i: usize, point: [f64; 3]) {
         let state = self.model.state();
         if self.stress.as_ref().is_some_and(|s| s.running()) {
-            self.message = Some("Stress Test: wait for the run to finish.".into());
+            self.message = Some("Wait for the test to finish.".into());
             return;
         }
         let open = self.model.open_path();
@@ -1595,13 +1600,11 @@ impl State {
                             s.keep_settings(old);
                         }
                     }
-                    self.message = Some(format!(
-                        "Stress Test {}: click the faces that hold it (supports), then switch to Loads in the panel.",
-                        s.name()
-                    ));
+                    self.message =
+                        Some(format!("Testing {}. Click the faces that hold it (supports), then switch to Loads in the panel.", s.name()));
                     self.stress = Some(s);
                 }
-                Err(e) => self.message = Some(format!("Stress Test: {e}.")),
+                Err(e) => self.message = Some(format!("Couldn't test this part: {e}.")),
             }
             self.stress_open = true;
             return;
@@ -1618,7 +1621,7 @@ impl State {
         let def = self.model.instances()[i].def;
         let Some(d) = self.model.definition(def) else { return };
         if d.part.is_some() {
-            self.message = Some("Convert to Sheet Metal: that is a sheet-metal part already.".into());
+            self.message = Some("This is already a sheet-metal part.".into());
             return;
         }
         let local = back.apply(point);
@@ -1632,18 +1635,17 @@ impl State {
                 match nearest {
                     Some(p) => {
                         bends.push(p);
-                        self.message =
-                            Some(format!("Convert: {} bend edge(s) picked; click more, or Convert in the Sheet Metal panel.", bends.len()));
+                        let edges = count(bends.len(), "bend edge", "bend edges");
+                        self.message = Some(format!("{edges} chosen. Click more, or click Convert in the Sheet Metal panel."));
                     }
-                    None => self.message = Some("Convert: that solid has no edges.".into()),
+                    None => self.message = Some("This solid has no edges.".into()),
                 }
             }
             _ => {
                 self.tools.sheet.convert = Some((i, Some(local), Vec::new()));
                 self.tools.selected.clear();
                 self.tools.instances = vec![i];
-                self.message =
-                    Some(format!("Convert {}: the face that stays put is picked; now click each edge that becomes a bend.", d.name));
+                self.message = Some(format!("This face of {} stays in place. Now click each edge that should bend.", d.name));
             }
         }
         self.sheet_open = true;
@@ -1653,7 +1655,7 @@ impl State {
     fn convert_sheet(&mut self, t: f64, k: f64, r: f64, preset: usize) {
         use daedalus_sheet::sheet::RuleValues;
         let Some((i, Some(fixed), bends)) = self.tools.sheet.convert.clone() else {
-            self.message = Some("Convert: click the face that stays put, then the bend edges.".into());
+            self.message = Some("Click the face that stays in place, then each edge that should bend.".into());
             return;
         };
         let Some(def) = self.model.instances().get(i).map(|x| x.def) else { return };
@@ -1686,10 +1688,10 @@ impl State {
                 self.message = Some(if p.notes.is_empty() {
                     "Converted to sheet metal.".into()
                 } else {
-                    format!("Converted; note: {}", p.notes.join("; "))
+                    format!("Converted to sheet metal. Note: {}.", p.notes.join("; "))
                 });
             }
-            Err(e) => self.message = Some(format!("Convert to Sheet Metal: {e}.")),
+            Err(e) => self.message = Some(format!("Couldn't convert the solid to sheet metal: {e}.")),
         }
         self.after_edit();
     }
@@ -1755,7 +1757,7 @@ impl State {
             self.model.close_all();
             for &k in into {
                 if let Err(e) = self.model.open(k) {
-                    self.message = Some(format!("Cannot open it: {e}."));
+                    self.message = Some(format!("Couldn't open it: {e}."));
                     // what it is in was not reached: its number means nothing here
                     pick = None;
                     break;
@@ -1769,7 +1771,7 @@ impl State {
         self.tools.section = None;
         match pick.and_then(|k| self.model.instances().get(k).map(|inst| (k, inst.layer))) {
             Some((_, layer)) if self.model.layer_off(layer) => {
-                self.message = Some(format!("Cannot select it: {}.", daedalus_core::TopologyError::LayerOff));
+                self.message = Some(format!("Couldn't select it: {}.", daedalus_core::TopologyError::LayerOff));
             }
             Some((k, _)) => self.tools.instances.push(k),
             None => {}
@@ -1787,7 +1789,7 @@ impl State {
                 self.tools.select_edges(&made.edges(), false, false);
                 self.message = None;
             }
-            Err(e) => self.message = Some(e),
+            Err(e) => self.message = Some(sentence(&e)),
         }
         self.after_edit();
     }
@@ -1906,7 +1908,7 @@ impl State {
     fn click(&mut self) {
         let c = self.resolve_cursor();
         if self.readonly.is_some() && self.tools.tool.edits() {
-            self.message = Some("This model is read-only; use Tools > Repair Solid to repair it.".into());
+            self.message = Some("This model is read-only. To edit it, use Tools > Repair Solid.".into());
             return;
         }
         self.message = None;
@@ -2051,7 +2053,7 @@ impl State {
         if matches!(self.tools.tool, Tool::Smoove | Tool::FlipEdge) && self.readonly.is_none() {
             if let Some(i) = c.hit.and_then(|h| h.instance).filter(|_| c.hit.is_some_and(|h| h.face.is_none())) {
                 self.open_group(i);
-                self.message = Some("Editing the ground: click on it again.".into());
+                self.message = Some("The ground is open for editing. Click it again.".into());
                 return;
             }
         }
@@ -2065,7 +2067,7 @@ impl State {
                     self.tools.select_edge(e, true, true);
                     self.message = None;
                 }
-                None => self.message = Some(format!("{}: click an edge of a solid.", self.tools.tool.label())),
+                None => self.message = Some("Click an edge of a solid.".into()),
             }
             self.refresh();
             return;
@@ -2084,7 +2086,7 @@ impl State {
                         self.model.extend_line(a, b, t)
                     }
                 }
-                None => Err(format!("{}: click a line or an edge.", self.tools.tool.label())),
+                None => Err("Click a line or an edge.".into()),
             };
             self.message = result.err();
             self.tools.model_changed();
@@ -2099,15 +2101,12 @@ impl State {
             match self.edge_at() {
                 Some([a, b]) => {
                     if self.model.flip_edge(a, b).is_err() {
-                        self.message = Some("Flip Edge: that edge is not between two triangles that can turn it.".into());
+                        self.message = Some("Couldn't flip this edge. It has to be between two triangles with room for it to turn.".into());
                     }
                     self.tools.model_changed();
                     self.after_edit();
                 }
-                None => {
-                    self.message =
-                        Some("Flip Edge: click an edge between two triangles of the ground (double-click the ground first).".into())
-                }
+                None => self.message = Some("Double-click the ground, then click an edge between two of its triangles.".into()),
             }
             return;
         }
@@ -2115,7 +2114,9 @@ impl State {
         if self.tools.tool == Tool::Stress {
             match c.hit.and_then(|h| h.instance.map(|i| (i, h.point))) {
                 Some((i, point)) => self.stress_pick(i, point),
-                None => self.message = Some("Stress Test: click a solid group or component (make one of a solid first).".into()),
+                None => {
+                    self.message = Some("Click a solid group or component. To make one from loose faces, use Edit > Make Group.".into())
+                }
             }
             self.refresh();
             return;
@@ -2127,7 +2128,9 @@ impl State {
             }
             match c.hit.and_then(|h| h.instance.map(|i| (i, h.point))) {
                 Some((i, point)) => self.convert_pick(i, point),
-                None => self.message = Some("Convert to Sheet Metal: click a solid group or component (make one of a solid first).".into()),
+                None => {
+                    self.message = Some("Click a solid group or component. To make one from loose faces, use Edit > Make Group.".into())
+                }
             }
             self.refresh();
             return;
@@ -2139,7 +2142,7 @@ impl State {
             }
             match c.hit.and_then(|h| h.instance.map(|i| (i, h.point))) {
                 Some((i, point)) => self.fold_at(i, point),
-                None => self.message = Some("Fold: click a face of a sheet-metal part.".into()),
+                None => self.message = Some("Click a face of a sheet-metal part.".into()),
             }
             self.refresh();
             return;
@@ -2151,7 +2154,7 @@ impl State {
             }
             match c.hit.and_then(|h| h.instance.map(|i| (i, h.point))) {
                 Some((i, point)) => self.hole_at(i, point),
-                None => self.message = Some("Hole: click a flat face of a sheet-metal part.".into()),
+                None => self.message = Some("Click a flat face of a sheet-metal part.".into()),
             }
             return;
         }
@@ -2162,7 +2165,7 @@ impl State {
             }
             match c.hit.and_then(|h| h.instance.map(|i| (i, h.point))) {
                 Some((i, point)) => self.add_flange_at(i, point),
-                None => self.message = Some("Flange: click an edge of a sheet-metal part.".into()),
+                None => self.message = Some("Click an edge of a sheet-metal part.".into()),
             }
             return;
         }
@@ -2175,15 +2178,17 @@ impl State {
                 Some(i) => {
                     match self.model.interact(i) {
                         Ok(true) => self.message = None,
-                        Ok(false) => self.message = Some("Interact: it has no onClick actions (Component Attributes adds them).".into()),
-                        Err(e) => self.message = Some(format!("Interact: {e}.")),
+                        Ok(false) => {
+                            self.message = Some("This component has no onClick actions. You can add them in Component Attributes.".into())
+                        }
+                        Err(e) => self.message = Some(format!("Couldn't run the component's actions: {e}.")),
                     }
                     self.tools.model_changed();
                     // it stays selected, so its panels keep showing it
                     self.tools.instances = vec![i];
                     self.after_edit();
                 }
-                None => self.message = Some("Interact: click a component.".into()),
+                None => self.message = Some("Click a component.".into()),
             }
             return;
         }
@@ -2193,7 +2198,7 @@ impl State {
                 return;
             }
             let Some(inst) = c.hit.and_then(|h| h.instance) else {
-                self.message = Some("Click a group: first the object, then the ground.".into());
+                self.message = Some("Click the object, then the ground. Both have to be groups or components.".into());
                 return;
             };
             match self.tools.solid_first.take() {
@@ -2208,13 +2213,12 @@ impl State {
                         Ok(()) => {
                             self.tools.model_changed();
                             self.message = Some(
-                                if drape { "Drape: the edges lie on the ground." } else { "Stamp: the ground is flattened under it." }
-                                    .into(),
+                                if drape { "Draped the edges onto the ground." } else { "Flattened the ground under the object." }.into(),
                             );
                         }
                         Err(e) => {
                             self.tools.instances.clear();
-                            self.message = Some(format!("{}: {e}.", self.tools.tool.label()));
+                            self.message = Some(format!("Couldn't change the ground: {e}."));
                         }
                     }
                 }
@@ -2228,7 +2232,7 @@ impl State {
                 return;
             }
             let Some(inst) = c.hit.and_then(|h| h.instance) else {
-                self.message = Some("Click a group or component that is a solid.".into());
+                self.message = Some("Click a group or component that's a solid.".into());
                 return;
             };
             self.message = self.tools.solid_click(&mut self.model, inst);
@@ -2240,8 +2244,8 @@ impl State {
             if let Some(e) = self.edge_at() {
                 match self.model.erase_all(&[], &[e], &[]) {
                     Ok(0) => {}
-                    Ok(_) => self.message = Some("The edge was kept: the faces either side would not make one simple face.".into()),
-                    Err(e) => self.message = Some(e.to_string()),
+                    Ok(_) => self.message = Some("Couldn't erase this edge because the faces beside it can't become one face.".into()),
+                    Err(e) => self.message = Some(sentence(&e.to_string())),
                 }
                 self.tools.model_changed();
                 self.after_edit();
@@ -2260,7 +2264,7 @@ impl State {
             (None, _) => self.tools.click(&mut self.model, &c),
         };
         if let Err(e) = result {
-            self.message = Some(e);
+            self.message = Some(sentence(&e));
         }
         // text just placed: type its words now
         if let Some(i) = self.tools.edit_label.take() {
@@ -2286,7 +2290,7 @@ impl State {
         if self.readonly.is_some() {
             return;
         }
-        self.message = self.tools.type_entry(&mut self.model, &text).err();
+        self.message = self.tools.type_entry(&mut self.model, &text).err().map(|e| sentence(&e));
         self.after_edit();
     }
 
@@ -2350,7 +2354,7 @@ impl State {
             return;
         }
         let Some(at) = self.model.selection_centre(&self.tools.selected, &self.tools.edges, &self.tools.instances) else {
-            self.message = Some("Mirror: select what to flip first.".into());
+            self.message = Some("Select what to mirror first.".into());
             return;
         };
         let mut normal = [0.0; 3];
@@ -2383,7 +2387,7 @@ impl State {
                 .map_err(|e| e.to_string()),
             _ => Ok(()),
         };
-        self.message = done.err().map(|e| format!("Layers: {e}."));
+        self.message = done.err().map(|e| format!("Couldn't change the layers: {e}."));
         self.tools.model_changed();
         self.after_edit();
     }
@@ -2423,7 +2427,7 @@ impl State {
             }
             _ => Ok(()),
         };
-        self.message = done.err().map(|e| format!("Scenes: {e}."));
+        self.message = done.err().map(|e| format!("Couldn't change the scenes: {e}."));
         self.tools.model_changed();
         self.after_edit();
     }
@@ -2440,7 +2444,7 @@ impl State {
         };
         match done {
             Ok(_) => {}
-            Err(e) => self.message = Some(e.to_string()),
+            Err(e) => self.message = Some(sentence(&e.to_string())),
         }
         self.tools.model_changed();
         self.after_edit();
@@ -2457,12 +2461,13 @@ impl State {
         match self.model.erase_all(&self.tools.selected, &self.tools.edges, &self.tools.instances) {
             Ok(0) => {}
             Ok(n) => {
+                let edges = count(n, "edge", "edges");
                 self.message = Some(format!(
-                    "{n} edge{} kept: the faces either side lie in one plane but would not make one simple face.",
-                    if n == 1 { " was" } else { "s were" }
+                    "Couldn't erase {edges} because the faces beside {} can't become one face.",
+                    if n == 1 { "it" } else { "them" }
                 ))
             }
-            Err(e) => self.message = Some(e.to_string()),
+            Err(e) => self.message = Some(sentence(&e.to_string())),
         }
         self.tools.model_changed();
         self.after_edit();
@@ -2490,7 +2495,7 @@ impl State {
     /// Make Group / Make Component from the selection.
     fn make_group(&mut self, component: bool) {
         if self.readonly.is_some() || !self.tools.has_selection() {
-            self.message = Some("Select the faces (a triple-click takes a whole object) or groups to put in it.".into());
+            self.message = Some("Select the faces or groups to put in it first. To select a whole object, triple-click it.".into());
             return;
         }
         match self.model.make_group(&self.tools.selected, &self.tools.instances, component) {
@@ -2504,9 +2509,9 @@ impl State {
                     .and_then(|inst| self.model.definition(inst.def))
                     .map(|d| d.name.clone())
                     .unwrap_or_default();
-                self.message = Some(format!("Made {name}. Double-click it to edit inside."));
+                self.message = Some(format!("Made {name}. To edit what's inside, double-click it."));
             }
-            Err(e) => self.message = Some(format!("Not grouped: {e}.")),
+            Err(e) => self.message = Some(format!("Couldn't make the {}: {e}.", if component { "component" } else { "group" })),
         }
         self.after_edit();
     }
@@ -2533,7 +2538,7 @@ impl State {
                 self.tools.model_changed();
                 self.message = None;
             }
-            Err(e) => self.message = Some(format!("Cannot open it: {e}.")),
+            Err(e) => self.message = Some(format!("Couldn't open it: {e}.")),
         }
         self.after_edit();
     }
@@ -2549,8 +2554,8 @@ impl State {
     fn explode(&mut self) {
         let Some(i) = self.one_instance() else { return };
         match self.model.explode(i) {
-            Ok(()) => self.message = Some("Exploded: its geometry is loose again.".into()),
-            Err(e) => self.message = Some(format!("Not exploded: {e}.")),
+            Ok(()) => self.message = Some("Exploded. What was inside is now loose.".into()),
+            Err(e) => self.message = Some(format!("Couldn't explode it: {e}.")),
         }
         self.tools.model_changed();
         self.after_edit();
@@ -2559,8 +2564,8 @@ impl State {
     fn make_unique(&mut self) {
         let Some(i) = self.one_instance() else { return };
         match self.model.make_unique(i) {
-            Ok(()) => self.message = Some("This copy now has a definition of its own.".into()),
-            Err(e) => self.message = Some(e.to_string()),
+            Ok(()) => self.message = Some("This copy is now a component of its own.".into()),
+            Err(e) => self.message = Some(sentence(&e.to_string())),
         }
         self.refresh();
     }
@@ -2573,9 +2578,9 @@ impl State {
         let report = inspect::inspect(&active, active.tolerance() * 10.0);
         println!("--- solid inspector ---\n{}", report.summary());
         self.message = Some(if report.is_solid() {
-            "Solid Inspector: this is a valid solid.".into()
+            "This is a valid solid.".into()
         } else {
-            "Solid Inspector: problem faces shown in red (details on the console).".into()
+            "This isn't a valid solid. Problem faces are red. To see the details, start Daedalus from a terminal.".into()
         });
         self.flagged = report.flagged_faces();
         self.flagged_ids = self.flagged.iter().map(|&f| active.face_id(f)).collect();
@@ -2586,23 +2591,23 @@ impl State {
     fn repair(&mut self) {
         let (fixed, summary) = inspect::repair_solid(&self.display_active());
         if !summary.changed_anything() {
-            self.message = Some("Repair: nothing to fix.".into());
+            self.message = Some("There's nothing here that Repair Solid can fix.".into());
             return;
         }
         println!("repair: {summary:?}");
         match HalfEdgeMesh::from_mesh(&fixed) {
             Ok(h) if self.readonly.is_none() => {
                 self.model.set_mesh(h);
-                self.message = Some("Repair: done (Undo takes it back).".into());
+                self.message = Some("Repaired the model. To go back, use Undo.".into());
             }
             Ok(h) => {
                 self.model = Model::from_mesh(h);
                 self.readonly = None;
-                self.message = Some("Repair: the model is now editable.".into());
+                self.message = Some("Repaired the model. You can edit it now.".into());
             }
             Err(e) => {
                 self.readonly = Some(fixed);
-                self.message = Some(format!("Repair: still read-only ({e})."));
+                self.message = Some(format!("Couldn't repair everything, so the model is still read-only: {e}."));
             }
         }
         // the repaired model replaces the document: a change to save
@@ -2629,11 +2634,11 @@ impl State {
         let opts = daedalus_io::threemf::WriteOptions { units: daedalus_core::units::Units::Millimetres, name: short(&file) };
         let opened = daedalus_io::threemf::write(&self.document(), &opts)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, bytes)).map_err(|e| e.to_string()))
+            .and_then(|bytes| std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, bytes)).map_err(|e| io_reason(&e)))
             .and_then(|()| slicer.open(&file));
         self.message = Some(match opened {
-            Ok(()) => format!("Opening {} in OrcaSlicer.", short(&file)),
-            Err(e) => format!("Not opened in OrcaSlicer: {e}."),
+            Ok(()) => format!("Opening {} in OrcaSlicer…", short(&file)),
+            Err(e) => format!("Couldn't open {} in OrcaSlicer: {e}.", short(&file)),
         });
     }
 
@@ -2647,17 +2652,17 @@ impl State {
 
     fn merge_coplanar(&mut self) {
         if self.readonly.is_some() {
-            self.message = Some("This model is read-only; use Tools > Repair Solid to repair it.".into());
+            self.message = Some("This model is read-only. To edit it, use Tools > Repair Solid.".into());
             return;
         }
         match self.model.merge_coplanar() {
-            Ok(0) => self.message = Some("No coplanar faces to merge.".into()),
+            Ok(0) => self.message = Some("There are no coplanar faces to merge.".into()),
             Ok(n) => {
-                self.message = Some(format!("Merged: {n} face{} fewer.", if n == 1 { "" } else { "s" }));
+                self.message = Some(format!("Merged coplanar faces. The model has {}.", count(n, "fewer face", "fewer faces")));
                 self.tools.model_changed();
                 self.refresh();
             }
-            Err(e) => self.message = Some(format!("Not merged: {e}.")),
+            Err(e) => self.message = Some(format!("Couldn't merge the faces: {e}.")),
         }
     }
 
@@ -2681,7 +2686,7 @@ impl State {
     fn previous_view(&mut self) {
         match self.views.pop() {
             Some(c) => self.camera = c,
-            None => self.message = Some("No earlier view.".into()),
+            None => self.message = Some("There's no earlier view.".into()),
         }
         self.window.request_redraw();
     }
@@ -2733,7 +2738,7 @@ impl State {
                 let t = self.tools.selected.first().and_then(|&f| self.model.mesh().to_mesh().color_of(f)).and_then(|p| p.texture);
                 if let Some(t) = t {
                     if let Err(e) = self.model.set_texture_size(t as usize, [w, h]) {
-                        self.message = Some(format!("Not changed: {e}."));
+                        self.message = Some(format!("Couldn't change the texture size: {e}."));
                     }
                     self.after_edit();
                 }
@@ -2782,7 +2787,7 @@ impl State {
                             self.after_edit();
                             self.tools.instances = vec![g];
                         }
-                        Err(_) => self.message = Some("Create Group from Slice: the plane cuts nothing here.".into()),
+                        Err(_) => self.message = Some("The section plane doesn't cut anything here.".into()),
                     }
                     self.refresh();
                 }
@@ -2795,7 +2800,7 @@ impl State {
             UiAction::MirrorPick(copy) => {
                 if self.readonly.is_none() && self.tools.has_selection() {
                     self.mirror_pick = Some(copy);
-                    self.message = Some("Mirror: click the face to flip across (Esc cancels).".into());
+                    self.message = Some("Click the face to mirror across. Press Esc to cancel.".into());
                 }
             }
             UiAction::UnhideSelected => self.hide_selected(true),
@@ -2822,20 +2827,20 @@ impl State {
                     Ok(i) => {
                         self.tools.model_changed();
                         self.tools.instances = vec![i];
-                        self.message = Some("From Contours: the ground is a group (double-click it to shape it with Smoove).".into());
+                        self.message = Some("Made the ground as a group. To shape it, double-click it and use Smoove.".into());
                     }
-                    Err(e) => self.message = Some(format!("From Contours: {e}.")),
+                    Err(e) => self.message = Some(format!("Couldn't make the ground: {e}.")),
                 }
                 self.after_edit();
             }
             UiAction::AddDetail => {
                 if self.readonly.is_some() || self.tools.selected.is_empty() {
-                    self.message = Some("Add Detail: select ground faces first (double-click the ground to edit it).".into());
+                    self.message = Some("Double-click the ground and select some of its faces first.".into());
                     return;
                 }
                 let faces = self.tools.selected.clone();
                 if let Err(e) = self.model.add_detail(&faces) {
-                    self.message = Some(format!("Add Detail: {e}."));
+                    self.message = Some(format!("Couldn't add detail: {e}."));
                 }
                 self.tools.model_changed();
                 self.after_edit();
@@ -2862,7 +2867,7 @@ impl State {
             UiAction::LayerColor(i, rgb) => {
                 // only what is drawn changes: the selection stays
                 if self.readonly.is_none() {
-                    self.message = self.model.set_layer_color(i, rgb).err().map(|e| format!("Layers: {e}."));
+                    self.message = self.model.set_layer_color(i, rgb).err().map(|e| format!("Couldn't change the layers: {e}."));
                     self.refresh();
                 }
             }
@@ -2886,7 +2891,7 @@ impl State {
             UiAction::GlueCut(glue, cut) => {
                 if let Some(def) = self.one_instance().and_then(|i| self.model.instances().get(i)).map(|i| i.def) {
                     if let Err(e) = self.model.set_glue_cut(def, glue, cut) {
-                        self.message = Some(format!("Not changed: {e}."));
+                        self.message = Some(format!("Couldn't change the component: {e}."));
                     }
                     self.after_edit();
                 }
@@ -2943,7 +2948,7 @@ impl State {
             UiAction::Units(u) => {
                 self.tools.units = u;
                 settings::save_units(u);
-                self.message = Some(format!("Lengths in {}.", u.name().to_lowercase()));
+                self.message = Some(format!("Lengths are now in {}.", u.name().to_lowercase()));
             }
             UiAction::New => self.begin(Pending::New),
             UiAction::Open => self.begin(Pending::Open),
@@ -3031,7 +3036,7 @@ impl State {
             UiAction::StressAddCase => {
                 if let Some(s) = &mut self.stress {
                     s.add_case();
-                    self.message = Some("Stress Test: a new load case; click its load faces, give the force, and Run.".into());
+                    self.message = Some("Added a load case. Click the faces it pushes on, set the force, and click Run.".into());
                     s.hold = false;
                 }
                 self.refresh();
@@ -3047,13 +3052,13 @@ impl State {
                 let calculix = action == UiAction::StressCalculix;
                 if let Some(s) = &mut self.stress {
                     if s.state != state {
-                        self.message = Some("Stress Test: the model changed; click the part again to read it as it is now.".into());
+                        self.message = Some("The model has changed. Click the part again before you run the test.".into());
                     } else {
                         let started = if calculix { s.run_calculix(state) } else { s.run(state) };
                         self.message = Some(match started {
-                            Ok(()) if calculix => "Stress Test: CalculiX is solving…".into(),
-                            Ok(()) => "Stress Test: solving…".into(),
-                            Err(e) => format!("Stress Test: {e}."),
+                            Ok(()) if calculix => "Running the test in CalculiX…".into(),
+                            Ok(()) => "Running the test…".into(),
+                            Err(e) => format!("Couldn't run the test: {e}."),
                         });
                     }
                 }
@@ -3076,7 +3081,7 @@ impl State {
                 if !self.stress.as_ref().is_some_and(|s| s.running()) {
                     self.stress = None;
                     self.set_tool(Tool::Stress);
-                    self.message = Some("Stress Test: click the solid group or component to test.".into());
+                    self.message = Some("Click the solid group or component to test.".into());
                     self.refresh();
                 }
             }
@@ -3101,17 +3106,17 @@ impl State {
             UiAction::ConvertSheet(t, k, r, preset) => self.convert_sheet(t, k, r, preset),
             UiAction::ConvertReset => {
                 self.tools.sheet.convert = None;
-                self.message = Some("Convert: click the face that stays put.".into());
+                self.message = Some("Click the face that stays in place.".into());
             }
             UiAction::MakeSheetPart(t, k, r, preset) => self.make_sheet_part(t, k, r, preset),
             UiAction::SheetRule(t, k, r, preset) => {
                 let name = self.material_name(preset, t);
-                self.change_part("Material", |p| {
+                self.change_part("change the material", |p| {
                     let rule = daedalus_sheet::sheet::RuleValues { thickness: t, k_factor: k, bend_radius: r, ..p.rule };
                     p.set_rule(&name, rule)
                 });
             }
-            UiAction::SheetRelief(shape, corner, width, depth) => self.change_part("Reliefs", |p| {
+            UiAction::SheetRelief(shape, corner, width, depth) => self.change_part("change the reliefs", |p| {
                 let rule = daedalus_sheet::sheet::RuleValues {
                     corner_relief_shape: RELIEFS[shape.min(3)],
                     corner_relief: corner,
@@ -3122,24 +3127,24 @@ impl State {
                 let material = p.material.clone();
                 p.set_rule(&material, rule)
             }),
-            UiAction::SheetFlat(flat) => self.change_part("Show", |p| {
+            UiAction::SheetFlat(flat) => self.change_part("switch between bent and flat", |p| {
                 p.shown_flat = flat;
                 Ok(())
             }),
             UiAction::SheetFlange(i, h, a, pos, down) => {
                 let position = daedalus_sheet::part::FlangePosition::ALL[pos.min(2)];
-                self.change_part("Flange", |p| p.set_flange(i, h, a, position, down));
+                self.change_part("change the flange", |p| p.set_flange(i, h, a, position, down));
             }
-            UiAction::SheetRemoveFlange(i) => self.change_part("Flange", |p| p.remove_flange(i)),
+            UiAction::SheetRemoveFlange(i) => self.change_part("remove it", |p| p.remove_flange(i)),
             UiAction::FlangeDefaults(h, a, pos, down, hem) => self.flange_defaults = (h, a, pos, down, hem),
             UiAction::SheetFold(i, step, a, pos, down) => {
                 let position = daedalus_sheet::part::FoldPosition::ALL[pos.min(1)];
-                self.change_part("Fold", |p| p.set_fold(i, step, a, position, down));
+                self.change_part("change the fold", |p| p.set_fold(i, step, a, position, down));
             }
             UiAction::FoldDefaults(jog, a, step, pos, down) => self.fold_defaults = (jog, a, step, pos, down),
-            UiAction::SheetHole(i, at, round, size) => self.change_part("Hole", |p| p.set_hole(i, at, round, size)),
+            UiAction::SheetHole(i, at, round, size) => self.change_part("change the hole", |p| p.set_hole(i, at, round, size)),
             UiAction::HoleDefaults(round, size) => self.hole_defaults = (round, size),
-            UiAction::SheetPath(i, legs) => self.change_part("Path flange", |p| p.set_path(i, legs.get())),
+            UiAction::SheetPath(i, legs) => self.change_part("change the path flange", |p| p.set_path(i, legs.get())),
             UiAction::PathDefaults(on, legs) => self.path_defaults = (on, legs.get().to_vec()),
             UiAction::ImportBendTable => self.choose(Purpose::BendTable, ""),
         }
@@ -3224,7 +3229,7 @@ impl State {
             Key::Character(c) => {
                 if let Some(t) = Tool::from_key(c) {
                     if self.readonly.is_some() && t.edits() {
-                        self.message = Some("This model is read-only; use Tools > Repair Solid to repair it.".into());
+                        self.message = Some("This model is read-only. To edit it, use Tools > Repair Solid.".into());
                     } else {
                         self.set_tool(t);
                     }
@@ -3537,7 +3542,7 @@ impl State {
                                 let label = format!("Also save a full copy ({})", short(copy));
                                 if ui
                                     .button(label)
-                                    .on_hover_text("A .ddls file keeps everything; the file just saved stays as it is.")
+                                    .on_hover_text("A .ddls file keeps everything. The file you just saved stays as it is.")
                                     .clicked()
                                 {
                                     notice_answer = Some(true);
@@ -3610,7 +3615,7 @@ impl State {
                                 ui.selectable_value(&mut f.font, x.path.clone(), &x.name);
                             }
                         });
-                        ui.label(egui::RichText::new("Lengths in any unit (300mm, 1').").small());
+                        ui.label(egui::RichText::new("You can use any unit: 300mm, 1'.").small());
                         ui.horizontal(|ui| {
                             if ui.button("Place").clicked() {
                                 form_answer = Some(true);
@@ -3663,12 +3668,12 @@ impl State {
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
-                        ui.label(format!("{doc_name} has changes that are not saved."));
+                        ui.label(format!("If you don't save, your changes to {doc_name} will be lost."));
                         ui.horizontal(|ui| {
                             if ui.button("Save").clicked() {
                                 answer = Some("save");
                             }
-                            if ui.button("Don't Save").clicked() {
+                            if ui.button("Don't save").clicked() {
                                 answer = Some("discard");
                             }
                             if ui.button("Cancel").clicked() {
@@ -3709,9 +3714,9 @@ impl State {
                             settings::save("text3d-font", &f.font.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
                             self.tools.begin_text3d(&f.text.clone(), h, d, f.font.clone().as_deref())
                         }
-                        _ => Err("cannot read the height or the depth".into()),
+                        _ => Err("the height or depth isn't a length".into()),
                     };
-                    self.message = r.err();
+                    self.message = r.err().map(|e| sentence(&e));
                 }
                 Some(false) => self.set_tool(Tool::Select),
                 None => {}
@@ -3768,7 +3773,7 @@ impl State {
                 let done = if this_copy { self.model.set_copy_attributes(i, list) } else { self.model.set_attributes(def, list) };
                 match done {
                     Ok(()) => self.message = None,
-                    Err(e) => self.message = Some(format!("Not applied: {e}.")),
+                    Err(e) => self.message = Some(format!("Couldn't apply the attributes: {e}.")),
                 }
                 let keep = self.tools.instances.clone();
                 self.after_edit();
@@ -3827,12 +3832,7 @@ fn from_sketchup(path: &Path) -> Result<Scene, String> {
         .chain([home.join(".local/bin")])
         .map(|d| d.join("skp-convert"))
         .find(|p| p.is_file())
-        .ok_or_else(|| {
-            format!(
-                "{} is a SketchUp file. Reading those needs the skp-convert helper (OpenSKP), which is not installed here.",
-                short(path)
-            )
-        })?;
+        .ok_or_else(|| format!("Couldn't open {}. To open SketchUp files, install the skp-convert helper (OpenSKP) first.", short(path)))?;
     let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".cache")).join("daedalus/sketchup");
     let out = cache.join(format!("{}.dskp", path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into())));
     let run = std::process::Command::new(&converter)
@@ -3840,13 +3840,13 @@ fn from_sketchup(path: &Path) -> Result<Scene, String> {
         .arg(path)
         .arg(&out)
         .output()
-        .map_err(|e| format!("skp-convert did not start: {e}"))?;
+        .map_err(|e| format!("Couldn't start skp-convert: {}.", io_reason(&e)))?;
     if !run.status.success() {
         let why = String::from_utf8_lossy(&run.stderr);
-        let last = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").to_string();
-        return Err(format!("{} could not be read: {last}", short(path)));
+        let last = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("skp-convert gave no reason").to_string();
+        return Err(format!("Couldn't open {}: {last}", short(path)));
     }
-    daedalus_io::open_scene(&out).map_err(|e| format!("{} could not be read: {e}", short(path)))
+    daedalus_io::open_scene(&out).map_err(|e| format!("Couldn't open {}: {e}.", short(path)))
 }
 
 /// Each face's triangles.
@@ -3946,6 +3946,14 @@ fn solid_info(
     Some((daedalus_core::units::format_volume(p.volume, units), daedalus_core::units::format_area(p.surface_area, units)))
 }
 
+/// A reason as a message of its own: with a capital and a period.
+fn sentence(reason: &str) -> String {
+    let mut c = reason.chars();
+    let first: String = c.next().into_iter().flat_map(char::to_uppercase).collect();
+    let end = if reason.ends_with(['.', '?', '!']) { "" } else { "." };
+    format!("{first}{}{end}", c.as_str())
+}
+
 /// A file's name for a message (the whole path would run into the Measurements box).
 fn short(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
@@ -3956,7 +3964,7 @@ fn short(path: &Path) -> String {
 fn saved_notice(path: &Path, left_out: &[String]) -> Option<Notice> {
     (!left_out.is_empty()).then(|| Notice {
         title: format!("Saved {}", short(path)),
-        lines: std::iter::once("These are not in it (the file's format has no place for them):".to_string())
+        lines: std::iter::once("This format can't keep these, so they aren't in the file:".to_string())
             .chain(left_out.iter().map(|l| format!("•  {l}")))
             .collect(),
         copy: Some(path.with_extension(daedalus_io::formats::Format::Native.extension())),
@@ -4239,7 +4247,7 @@ impl ApplicationHandler<AppEvent> for App {
                         } else if s.left_down && s.tools.tool == Tool::Freehand {
                             s.left_down = false;
                             let r = s.tools.freehand_release(&mut s.model);
-                            s.message = r.err();
+                            s.message = r.err().map(|e| sentence(&e));
                             s.after_edit();
                         } else if s.left_down && s.tools.tool == Tool::ZoomWindow {
                             s.left_down = false;
@@ -4446,6 +4454,12 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_bare_reason_becomes_a_sentence() {
+        assert_eq!(sentence("the disk is full"), "The disk is full.");
+        assert_eq!(sentence("Select the edges first."), "Select the edges first.");
+    }
 
     #[test]
     fn what_is_hidden_inside_a_group_is_drawn_as_that_group_s_and_moves_with_it() {

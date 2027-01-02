@@ -724,6 +724,6 @@ pub fn name(icon: Icon) -> String {
         Icon::AddDetail => "Add Detail (select ground faces first)".into(),
         Icon::Hide => format!("Hide ({})", crate::ui::HIDE_SHORTCUT),
         Icon::Planned(Planned::MakeComponent) => "Make Component (G)".into(),
-        Icon::Planned(pl) => format!("{} (not built yet)", pl.label()),
+        Icon::Planned(pl) => format!("{} (not available yet)", pl.label()),
     }
 }

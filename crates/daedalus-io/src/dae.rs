@@ -374,33 +374,26 @@ impl Tally {
             }
         };
         let n = self.skins.len();
-        some(n, format!("{} (joints and weights; the mesh is read in the pose it was bound in)", count(n, "skin", "skins")), &mut skipped);
+        some(n, format!("{} with joints and weights (the mesh keeps its original pose)", count(n, "skin", "skins")), &mut skipped);
         let n = self.morphs.len();
-        some(n, format!("{} (blend targets; the base mesh is read)", count(n, "morph", "morphs")), &mut skipped);
-        some(animations, format!("{} (the model is read as it stands)", count(animations, "animation", "animations")), &mut skipped);
+        some(n, format!("{} (only the base mesh is opened)", count(n, "morph", "morphs")), &mut skipped);
+        some(animations, format!("{} (the model opens without moving)", count(animations, "animation", "animations")), &mut skipped);
         let textures = |n: usize| count(n, "material's image texture", "materials' image textures");
         let n = self.averaged;
-        some(n, format!("{} (faces show each image's average colour)", textures(n)), &mut skipped);
+        some(n, format!("{} (faces show each image's average color)", textures(n)), &mut skipped);
         let n = self.unread_textures;
-        some(n, format!("{} not found beside the file or not readable (faces left unpainted)", textures(n)), &mut skipped);
+        some(n, format!("{} missing or unreadable (those faces aren't painted)", textures(n)), &mut skipped);
         let n = self.other_textures;
         let slots = self.other_slots.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
         some(n, format!("{} other than diffuse ({slots})", count(n, "material texture", "material textures")), &mut skipped);
         let n = self.lost_controllers;
-        some(n, format!("{} whose mesh is not in the file", count(n, "instance_controller", "instance_controllers")), &mut skipped);
+        some(n, format!("{} whose mesh isn't in the file", count(n, "instance_controller", "instance_controllers")), &mut skipped);
         let mut notes = Vec::new();
         let n = self.flat_lookats.len();
         let flat = count(n, "lookat that points nowhere, placed at its eye", "lookats that point nowhere, placed at their eyes");
         some(n, format!("{flat} without turning"), &mut notes);
         let n = self.bad_skews.len();
-        some(
-            n,
-            format!(
-                "{} that cannot be made (an axis of no length, the axes along one line, or an angle past the translation axis), left out",
-                count(n, "skew", "skews")
-            ),
-            &mut notes,
-        );
+        some(n, format!("{} left out because of invalid values", count(n, "skew", "skews")), &mut notes);
         (skipped, notes)
     }
 }
@@ -491,9 +484,7 @@ impl<'a, 'b> Scene<'a, 'b, '_> {
         };
         self.count_copy()?;
         if self.out.positions.len().saturating_add(geo.positions.len()) > MAX_PLACED_VERTICES {
-            return Err(IoError::Parse(format!(
-                "the model holds more than {MAX_PLACED_VERTICES} vertices once every copy is put in place"
-            )));
+            return Err(IoError::Parse(format!("the model has more than {MAX_PLACED_VERTICES} corners, counting every copy")));
         }
         let bound = self.bindings(instance);
         self.add(&geo, &bound, &m);
@@ -505,9 +496,7 @@ impl<'a, 'b> Scene<'a, 'b, '_> {
     fn count_copy(&mut self) -> Result<(), IoError> {
         self.copies += 1;
         if self.copies > MAX_PLACED_COPIES {
-            return Err(IoError::Parse(format!(
-                "the model places more than {MAX_PLACED_COPIES} copies of its nodes (copies nested inside copies multiply)"
-            )));
+            return Err(IoError::Parse(format!("the model has more than {MAX_PLACED_COPIES} copies, counting copies inside copies")));
         }
         Ok(())
     }
@@ -626,7 +615,7 @@ impl<'a, 'b> Scene<'a, 'b, '_> {
 
     fn visit(&mut self, node: Node<'a, 'b>, parent: &M4, depth: usize) -> Result<(), IoError> {
         if depth > MAX_DEPTH {
-            return Err(IoError::Parse("DAE nodes nest too deep".into()));
+            return Err(IoError::Parse("the DAE file is nested too deeply".into()));
         }
         self.count_copy()?;
         let m = mul(parent, &local_transform(node, &mut self.tally));
@@ -659,7 +648,7 @@ impl MeshImporter for Dae {
 
 /// Reads a COLLADA file (see [`Dae`]), looking for its texture images in `folder` (the file's own) and the folders inside it.
 pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<Read, IoError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("DAE is not UTF-8".into()))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("the DAE file isn't UTF-8 text".into()))?;
     let doc = Document::parse(text).map_err(|e| IoError::Parse(e.to_string()))?;
     let elements = || doc.descendants().filter(|n| n.is_element());
 
@@ -717,7 +706,7 @@ pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<Read, IoError> {
     }
 
     if scene.out.faces.is_empty() {
-        return Err(IoError::Parse("DAE contains no polygon geometry".into()));
+        return Err(IoError::Parse("the DAE file has no faces".into()));
     }
     let animations = elements()
         .filter(|n| n.tag_name().name() == "animation" && n.parent_element().is_some_and(|p| p.tag_name().name() == "library_animations"))
@@ -1083,8 +1072,7 @@ mod tests {
         let twice = r##"<node><instance_node url="#part"/></node><node><instance_node url="#part"/></node>"##;
         let r = read(file(Z_UP, libs, twice).as_bytes(), None).unwrap();
         assert_eq!(r.mesh.faces.len(), 2);
-        let skew =
-            "1 skew that cannot be made (an axis of no length, the axes along one line, or an angle past the translation axis), left out";
+        let skew = "1 skew left out because of invalid values";
         assert_eq!(r.notes, ["1 lookat that points nowhere, placed at its eye without turning", skew]);
         // two of them are two
         let both = r##"<node><lookat>1 2 3 1 2 3 0 0 1</lookat><node><lookat>0 0 0 0 0 0 0 1 0</lookat>
@@ -1117,10 +1105,7 @@ mod tests {
 <instance_geometry url="#g"/></node>"##;
         let r = read(file(Z_UP, "", scene).as_bytes(), None).unwrap();
         close(r.mesh.positions[2], [0.0, 1.0, 0.0]);
-        assert_eq!(
-            r.notes,
-            ["3 skews that cannot be made (an axis of no length, the axes along one line, or an angle past the translation axis), left out"]
-        );
+        assert_eq!(r.notes, ["3 skews left out because of invalid values"]);
     }
 
     /// A controller library around `body`, and a material for its bindings.
@@ -1148,7 +1133,7 @@ mod tests {
         close(r.mesh.positions[0], [0.0, 0.0, 10.0]);
         close(r.mesh.positions[2], [0.0, 1.0, 10.0]);
         assert_eq!(r.mesh.color_of(0), Some(Paint::from([255, 0, 128])), "the instance_controller's binding paints it");
-        assert_eq!(r.skipped, ["1 skin (joints and weights; the mesh is read in the pose it was bound in)"]);
+        assert_eq!(r.skipped, ["1 skin with joints and weights (the mesh keeps its original pose)"]);
         // the file's up axis still turns it: Y up, so the lift along the file's Z comes out along -Y
         let y_up = read(file("<up_axis>Y_UP</up_axis>", &controllers(SKIN), &controlled("100 0 0", "skin")).as_bytes(), None).unwrap();
         close(y_up.mesh.positions[0], [0.0, -10.0, 0.0]);
@@ -1161,14 +1146,14 @@ mod tests {
         close(r.mesh.positions[0], [0.0, 5.0, 0.0]);
         close(r.mesh.positions[2], [0.0, 6.0, 0.0]);
         assert_eq!(r.mesh.color_of(0), Some(Paint::from([255, 0, 128])));
-        assert_eq!(r.skipped, ["1 morph (blend targets; the base mesh is read)"]);
+        assert_eq!(r.skipped, ["1 morph (only the base mesh is opened)"]);
         // a skin of a morph: the bind shape matrix on the morph's base mesh, both named
         let both = format!("{}{morph}", SKIN.replace(r##"source="#g""##, r##"source="#morph""##));
         let r = read(file(Z_UP, &controllers(&both), &controlled("0 5 0", "skin")).as_bytes(), None).unwrap();
         close(r.mesh.positions[2], [0.0, 1.0, 10.0]);
         assert_eq!(
             r.skipped,
-            ["1 skin (joints and weights; the mesh is read in the pose it was bound in)", "1 morph (blend targets; the base mesh is read)"]
+            ["1 skin with joints and weights (the mesh keeps its original pose)", "1 morph (only the base mesh is opened)"]
         );
     }
 
@@ -1181,14 +1166,14 @@ mod tests {
             format!(r##"{}{}<node><instance_geometry url="#g"/></node>"##, controlled("0 0 0", "loop"), controlled("0 0 0", "gone"));
         let r = read(file(Z_UP, &controllers(lost), &scene).as_bytes(), None).unwrap();
         assert_eq!(r.mesh.faces.len(), 1);
-        assert_eq!(r.skipped, ["2 instance_controllers whose mesh is not in the file"]);
+        assert_eq!(r.skipped, ["2 instance_controllers whose mesh isn't in the file"]);
     }
 
     #[test]
     fn animations_are_named() {
         let libs = r##"<library_animations><animation id="a"><animation id="a1"/></animation><animation id="b"/></library_animations>"##;
         let r = read(file(Z_UP, libs, r##"<node><instance_geometry url="#g"/></node>"##).as_bytes(), None).unwrap();
-        assert_eq!(r.skipped, ["2 animations (the model is read as it stands)"]);
+        assert_eq!(r.skipped, ["2 animations (the model opens without moving)"]);
     }
 
     /// An effect whose diffuse is a texture: `params` the effect's newparams, `sampler` what the texture names, the image
@@ -1232,7 +1217,7 @@ mod tests {
         ] {
             let r = read(file(Z_UP, &libs, BOUND).as_bytes(), Some(&dir)).unwrap();
             assert_eq!(r.mesh.color_of(0), purple, "{libs}");
-            assert_eq!(r.skipped, ["1 material's image texture (faces show each image's average colour)"]);
+            assert_eq!(r.skipped, ["1 material's image texture (faces show each image's average color)"]);
         }
         // opened through its path, the file's own folder is where the image is looked for
         let path = dir.join("m.dae");
@@ -1240,7 +1225,7 @@ mod tests {
         assert_eq!(crate::import_mesh(&path).unwrap().color_of(0), purple);
         let opened = crate::open_scene_read(&path, crate::UpAxis::File).unwrap();
         assert_eq!(opened.scene.root.mesh.color_of(0), purple);
-        assert_eq!(opened.skipped, ["1 material's image texture (faces show each image's average colour)"]);
+        assert_eq!(opened.skipped, ["1 material's image texture (faces show each image's average color)"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1254,7 +1239,7 @@ mod tests {
             std::fs::write(dir.join("tex").join(name), bytes).unwrap();
             let r = read(file(Z_UP, &textured(SAMPLER_14, "samp", &format!("tex/{name}")), BOUND).as_bytes(), Some(&dir)).unwrap();
             assert_eq!(r.mesh.color_of(0), Some(Paint::from([128, 0, 128])), "{name}");
-            assert_eq!(r.skipped, ["1 material's image texture (faces show each image's average colour)"], "{name}");
+            assert_eq!(r.skipped, ["1 material's image texture (faces show each image's average color)"], "{name}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1278,7 +1263,7 @@ mod tests {
         assert_eq!(
             r.skipped,
             [
-                "1 material's image texture not found beside the file or not readable (faces left unpainted)",
+                "1 material's image texture missing or unreadable (those faces aren't painted)",
                 "1 material texture other than diffuse (specular)"
             ]
         );
@@ -1289,7 +1274,7 @@ mod tests {
         let dir = image_folder("outside");
         let inner = dir.join("tex");
         let absolute = dir.join("tex/brick red.png").to_string_lossy().replace(' ', "%20");
-        let unread = ["1 material's image texture not found beside the file or not readable (faces left unpainted)"];
+        let unread = ["1 material's image texture missing or unreadable (those faces aren't painted)"];
         for (folder, uri) in [
             (&dir, "tex/missing.png".to_string()),
             // the image is there, but above the file's folder, or named by an absolute path or a URI

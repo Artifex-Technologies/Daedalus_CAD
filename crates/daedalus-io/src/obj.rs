@@ -11,7 +11,7 @@ impl MeshImporter for Obj {
     }
 
     fn import(&self, bytes: &[u8]) -> Result<Mesh, IoError> {
-        let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("OBJ is not UTF-8".into()))?;
+        let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("the OBJ file isn't UTF-8 text".into()))?;
         let mut mesh = Mesh::new();
         for line in text.lines() {
             let mut parts = line.split_whitespace();
@@ -19,7 +19,7 @@ impl MeshImporter for Obj {
                 Some("v") => {
                     let c: Vec<f64> = parts.take(3).filter_map(|s| s.parse().ok()).collect();
                     if c.len() != 3 {
-                        return Err(IoError::Parse(format!("bad vertex: {line}")));
+                        return Err(IoError::Parse(format!("a vertex can't be read: {line}")));
                     }
                     mesh.add_vertex([c[0], c[1], c[2]]);
                 }
@@ -31,16 +31,16 @@ impl MeshImporter for Obj {
                             .split('/')
                             .next()
                             .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| IoError::Parse(format!("bad face index: {tok}")))?;
+                            .ok_or_else(|| IoError::Parse(format!("a face number can't be read: {tok}")))?;
                         // OBJ is 1-based; negative indices count back from the last vertex.
                         let i = if raw < 0 { n + raw } else { raw - 1 };
                         if i < 0 || i >= n {
-                            return Err(IoError::Parse(format!("face index out of range: {raw}")));
+                            return Err(IoError::Parse(format!("a face uses a vertex that isn't in the file: {raw}")));
                         }
                         idx.push(i as u32);
                     }
                     if idx.len() < 3 {
-                        return Err(IoError::Parse(format!("face with < 3 vertices: {line}")));
+                        return Err(IoError::Parse(format!("a face has fewer than three corners: {line}")));
                     }
                     mesh.add_face(idx);
                 }

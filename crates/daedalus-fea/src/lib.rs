@@ -340,14 +340,14 @@ fn checked<'a>(part: &'a Part, study: &Study) -> Result<Cow<'a, Part>, String> {
     }
     for case in &study.cases {
         if case.loads.is_empty() && case.gravity.is_none() && case.temperature.is_none() {
-            return Err(format!("{}: nothing pushes the part: add a load, the part's own weight or a temperature", case.name));
+            return Err(format!("{}: nothing pushes on the part. Add a load or the part's own weight", case.name));
         }
         if case.loads.iter().flat_map(|l| l.force).chain(case.gravity.into_iter().flatten()).any(|v| !v.is_finite()) {
-            return Err(format!("{}: every force and the gravity must be numbers", case.name));
+            return Err(format!("{}: the forces and gravity have to be numbers", case.name));
         }
         match &case.temperature {
             Some(Temperature::Uniform(v)) if !v.is_finite() => {
-                return Err(format!("{}: the temperature must be a number", case.name));
+                return Err(format!("{}: the temperature has to be a number", case.name));
             }
             Some(Temperature::Field(field)) => field.check().map_err(|e| format!("{}: {e}", case.name))?,
             _ => {}
@@ -359,7 +359,7 @@ fn checked<'a>(part: &'a Part, study: &Study) -> Result<Cow<'a, Part>, String> {
             return Err("a temperature needs the material's thermal expansion above zero".into());
         }
         if !study.reference_temperature.is_finite() {
-            return Err("the reference temperature must be a number".into());
+            return Err("the reference temperature has to be a number".into());
         }
     }
     if part.triangles.is_empty() || part.triangles.len() != part.face_of.len() {
@@ -367,7 +367,7 @@ fn checked<'a>(part: &'a Part, study: &Study) -> Result<Cow<'a, Part>, String> {
     }
     let part = outward(part);
     if study.fixed.is_empty() && study.sliding.is_empty() {
-        return Err("nothing holds the part: choose at least one face as a support".into());
+        return Err("nothing holds the part. Choose at least one face as a support".into());
     }
     Ok(part)
 }
@@ -398,7 +398,7 @@ struct Solution {
 }
 
 /// What a stress run, our own or CalculiX's, says it is doing while its cubes' outer squares are matched to the faces.
-const FINDING_SUPPORTS: &str = "finding the supports and loads";
+const FINDING_SUPPORTS: &str = "Finding the supports and loads";
 
 /// Fills the part (facing outward) with cubes, `divisions` along its longest side or for 0 the coarsest of `AUTO` that keeps
 /// its volume, and matches their outer squares to its faces. `progress` gets a fraction (0..1) and what is being done, the
@@ -411,7 +411,7 @@ fn fill(part: &Part, divisions: usize, finding: &str, progress: &mut dyn FnMut(f
     }
     let true_volume = voxel::mesh_volume(&part.triangles).abs();
     let error_of = |g: &Grid| if true_volume > 0.0 { (g.volume() - true_volume) / true_volume } else { 0.0 };
-    progress(0.02, "filling the part with cubes");
+    progress(0.02, "Filling the part with cubes");
     let (grid, divisions) = if divisions == 0 {
         // the coarsest grid that fills the part to within 3% of its volume (so thin walls get their thickness), as long as it
         // stays under the cube limit
@@ -434,22 +434,19 @@ fn fill(part: &Part, divisions: usize, finding: &str, progress: &mut dyn FnMut(f
     };
     let cubes = grid.solid_count();
     if cubes == 0 {
-        return Err("the part is too thin for this many cubes: raise the number of cubes".into());
+        return Err("the part is too thin for this many cubes. Use more cubes".into());
     }
     if cubes > 3_000_000 {
-        return Err(format!("{cubes} cubes is too many: lower the number of cubes"));
+        return Err(format!("{cubes} cubes is too many. Use fewer cubes"));
     }
     let mut notes = Vec::new();
     if grid.odd_rows > 0 {
-        notes.push(format!(
-            "the part's surface is not closed everywhere ({} rows of cubes crossed it an odd number of times)",
-            grid.odd_rows
-        ));
+        notes.push(format!("the part's surface has gaps, so the result may be wrong. They affect {} rows of cubes", grid.odd_rows));
     }
     let volume_error = error_of(&grid);
     if volume_error.abs() > 0.05 {
         notes.push(format!(
-            "the cubes' volume differs from the part's by {:.0}%: walls are thin for this cube size; more cubes give a truer result",
+            "the cubes' volume differs from the part's by {:.0}% because its walls are thin for this cube size. More cubes give a more accurate result",
             volume_error * 100.0
         ));
     }
@@ -475,10 +472,10 @@ impl Filled {
         }
         for &f in &study.sliding {
             if !part.face_of.contains(&f) {
-                return Err(format!("a sliding support is on face {f}, which the part does not have"));
+                return Err(format!("a sliding support is on face {f}, which the part doesn't have"));
             }
             let Some(axis) = face_axis(part, f) else {
-                return Err("a sliding support must be on a flat face square to the x, y or z axis".into());
+                return Err("a sliding support has to be on a flat face square to the x, y, or z axis".into());
             };
             for q in self.quads.iter().filter(|q| q.face == Some(f)) {
                 held += 1;
@@ -488,7 +485,7 @@ impl Filled {
             }
         }
         if held == 0 {
-            return Err("the faces chosen as supports are too small for this cube size: raise the number of cubes".into());
+            return Err("the faces chosen as supports are too small for this cube size. Use more cubes".into());
         }
         held_everywhere(&self.grid, &sys)?;
         Ok(sys)
@@ -506,11 +503,7 @@ impl Filled {
         for (li, load) in case.loads.iter().enumerate() {
             let on: Vec<&Quad> = self.quads.iter().filter(|q| q.face.is_some_and(|fc| load.faces.contains(&fc))).collect();
             if on.is_empty() {
-                return Err(format!(
-                    "the faces of load {} of {} are too small for this cube size: raise the number of cubes",
-                    li + 1,
-                    case.name
-                ));
+                return Err(format!("the faces of load {} in {} are too small for this cube size. Use more cubes", li + 1, case.name));
             }
             let each = 1.0 / (on.len() as f64 * 4.0);
             for q in on {
@@ -538,7 +531,7 @@ impl Filled {
                 .iter()
                 .map(|&n| {
                     field.at(grid.node_position(n), 2.0 * (grid.h + field.h)).ok_or_else(|| {
-                        format!("{}: the temperatures do not cover the part (they were worked out for another shape)", case.name)
+                        format!("{}: the temperatures don't cover the part (they were worked out for another shape)", case.name)
                     })
                 })
                 .collect::<Result<Vec<f64>, String>>()
@@ -660,12 +653,12 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
                 strain
             }
         };
-        progress(start, &label(&format!("solving {unknowns} unknowns")));
+        progress(start, &label("Solving"));
         let max_iter = (unknowns / 2).clamp(2000, 40_000);
         let solved = sys.solve(&f, 1e-8, max_iter, &mut |it, r| {
             // the residual falls roughly evenly on a log scale: from 1 to 1e-8
             let done = (-r.max(1e-12).log10() / 8.0).clamp(0.0, 1.0) as f32;
-            progress(start + share * 0.95 * done, &label(&format!("solving: step {it}")));
+            progress(start + share * 0.95 * done, &label(&format!("Solving, step {it}")));
         });
         let u = &solved.displacement;
         // stresses: each cube's at its corners (bubbles included, so a bent cube shows its outer-fibre stress; its thermal
@@ -702,7 +695,7 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
         let notes = if solved.converged {
             vec![]
         } else {
-            vec![format!("the solver stopped before it settled (after {} steps); the numbers are rough", solved.iterations)]
+            vec![format!("the solver stopped early after {} steps, so the numbers are rough", solved.iterations)]
         };
         reports.push(filled.report(
             &sys,
@@ -718,7 +711,7 @@ pub fn run(part: &Part, study: &Study, progress: &mut dyn FnMut(f32, &str)) -> R
             },
         ));
     }
-    progress(1.0, "done");
+    progress(1.0, "Finished");
     Ok(reports)
 }
 
@@ -739,10 +732,12 @@ fn held_everywhere(grid: &Grid, sys: &solve::System) -> Result<(), String> {
         }
     }
     if held.iter().any(|p| !p.iter().any(|h| *h)) {
-        return Err("a piece of the part is not held by any support (it would move freely): add a support on it".into());
+        return Err("a piece of the part isn't held by any support, so it would move freely. Add a support to it".into());
     }
     if held.iter().any(|p| !p.iter().all(|h| *h)) {
-        return Err("a piece of the part is held in only some directions (it would slide freely): add a support across them".into());
+        return Err(
+            "a piece of the part is only held in some directions, so it would slide freely. Add a support in the other directions".into()
+        );
     }
     Ok(())
 }
@@ -882,7 +877,7 @@ mod tests {
         let mut s = Study::new(steel());
         s.fixed = vec![0];
         s.cases[0].gravity = Some([0.0, 0.0, -9.81]);
-        assert!(run(&Part { triangles: tris, face_of: faces }, &s, &mut |_, _| {}).unwrap_err().contains("not held"));
+        assert!(run(&Part { triangles: tris, face_of: faces }, &s, &mut |_, _| {}).unwrap_err().contains("isn't held"));
     }
 
     #[test]
@@ -922,7 +917,7 @@ mod tests {
         assert!((reports[3].reaction[2] - weight).abs() / weight < 0.01, "{:?}", reports[3].reaction);
         // the progress runs from 0 to 1 over all the cases and names the case being solved
         assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0 + 1e-6), "progress never goes back");
-        assert!(seen.iter().any(|(_, w)| w.starts_with("heavy: solving")) && seen.last().unwrap().0 == 1.0);
+        assert!(seen.iter().any(|(_, w)| w.starts_with("heavy: Solving")) && seen.last().unwrap().0 == 1.0);
     }
 
     #[test]
@@ -1148,23 +1143,23 @@ mod tests {
     fn a_force_or_temperature_that_is_not_a_number_is_refused() {
         let (part, mut study) = bar(20, [0.0, 0.0, f64::NAN]);
         let refused = |study: &Study| run(&part, study, &mut |_, _| {}).unwrap_err();
-        assert!(refused(&study).contains("Case 1: every force and the gravity must be numbers"));
+        assert!(refused(&study).contains("Case 1: the forces and gravity have to be numbers"));
         study.cases[0].loads.clear();
         study.cases[0].gravity = Some([0.0, 0.0, f64::INFINITY]);
-        assert!(refused(&study).contains("every force and the gravity must be numbers"));
+        assert!(refused(&study).contains("the forces and gravity have to be numbers"));
         study.cases[0].gravity = None;
         study.material = steel().with_heat(50.0, 486.0, 12.0);
         for v in [f64::NAN, f64::INFINITY] {
             study.cases[0].temperature = Some(Temperature::Uniform(v));
-            assert!(refused(&study).contains("Case 1: the temperature must be a number"));
+            assert!(refused(&study).contains("Case 1: the temperature has to be a number"));
         }
         // a heat study's temperatures with one that is not a number, and with no spacing
         let mut field = thermal::TemperatureField { origin: [-0.01; 3], h: 0.05, n: [4, 2, 2], values: vec![Some(70.0); 16] };
         field.values[3] = Some(f64::NAN);
         study.cases[0].temperature = Some(Temperature::Field(field.clone()));
-        assert!(refused(&study).contains("Case 1: every temperature must be a number"));
+        assert!(refused(&study).contains("Case 1: every temperature has to be a number"));
         study.cases[0].temperature = Some(Temperature::Field(thermal::TemperatureField { h: 0.0, ..field }));
-        assert!(refused(&study).contains("Case 1: the temperatures are not laid out on a grid"));
+        assert!(refused(&study).contains("Case 1: the temperatures aren't laid out on a grid"));
     }
 
     #[test]
@@ -1181,14 +1176,14 @@ mod tests {
         assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("slide freely"));
         // a sliding support on a slanted face, and on a face the part does not have
         study.sliding = vec![0, 4];
-        assert!(run(&turned(&part), &study, &mut |_, _| {}).unwrap_err().contains("square to the x, y or z axis"));
+        assert!(run(&turned(&part), &study, &mut |_, _| {}).unwrap_err().contains("square to the x, y, or z axis"));
         study.sliding = vec![0, 2, 4, 42];
-        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("face 42, which the part does not have"));
+        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("face 42, which the part doesn't have"));
         // a heat study's temperatures for another shape
         let field = thermal::TemperatureField { origin: [1.0; 3], h: 0.01, n: [2, 2, 2], values: vec![Some(70.0); 8] };
         study.sliding = vec![0, 2, 4];
         study.cases[0].temperature = Some(Temperature::Field(field));
-        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("do not cover the part"));
+        assert!(run(&part, &study, &mut |_, _| {}).unwrap_err().contains("don't cover the part"));
     }
 
     #[test]
@@ -1206,7 +1201,7 @@ mod tests {
         let mut warmed = Vec::new();
         thermal::run(&part, &heat, &mut |_, what| warmed.push(what.to_string())).unwrap();
         for said in [&ours, &deck] {
-            assert!(said.iter().any(|w| w == "finding the supports and loads"), "{said:?}");
+            assert!(said.iter().any(|w| w == "Finding the supports and loads"), "{said:?}");
         }
         assert!(warmed.iter().any(|w| w == "finding the faces"), "{warmed:?}");
     }

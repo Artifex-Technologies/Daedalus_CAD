@@ -191,13 +191,13 @@ pub fn reshapeable(mesh: &Mesh, c: &Curve) -> bool {
 pub fn reshape(mesh: &mut Mesh, c: &Curve, segments: usize, radius: f64) -> Result<Curve, &'static str> {
     let need = if c.closed { 3 } else { 1 };
     if segments < need || segments > 1000 {
-        return Err("a curve needs from 3 (a circle) or 1 (an arc) up to 1000 segments");
+        return Err("a circle needs 3 to 1000 segments, and an arc 1 to 1000");
     }
     if !(radius.is_finite() && radius > 0.0) {
-        return Err("the radius must be more than zero");
+        return Err("the radius has to be more than 0");
     }
     if !reshapeable(mesh, c) {
-        return Err("This curve has been pushed or pulled into walls: its segments can no longer change (as in SketchUp).");
+        return Err("You can't change this curve's segments or radius after using Push/Pull on it.");
     }
     // the start direction and the in-plane axis a quarter turn on
     let start = sub(mesh.positions[c.verts[0] as usize], c.center);

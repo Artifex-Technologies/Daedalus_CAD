@@ -13,6 +13,7 @@ use crate::slicer::Slicer;
 use crate::ui::{panel_head, UiAction, UiView};
 use daedalus_core::printcheck::{self, Amount, Fit, BEDS, FILAMENTS};
 use daedalus_core::{Mesh, Paint};
+use daedalus_io::formats::count;
 use egui::{Color32, RichText};
 use std::collections::HashMap;
 
@@ -199,8 +200,8 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     panel_head(ui, "3D Print", UiAction::PrintPanel, actions);
     let Some(p) = &v.print else { return };
     let mut set = p.settings;
-    let typed = "Another size";
-    egui::ComboBox::from_label("bed").selected_text(BEDS.get(set.bed).map_or(typed, |b| b.name)).show_ui(ui, |ui| {
+    let typed = "Custom size";
+    egui::ComboBox::from_label("Bed").selected_text(BEDS.get(set.bed).map_or(typed, |b| b.name)).show_ui(ui, |ui| {
         for (i, b) in BEDS.iter().enumerate() {
             ui.selectable_value(&mut set.bed, i, b.name);
         }
@@ -213,37 +214,37 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
             }
         });
     }
-    egui::ComboBox::from_label("material").selected_text(FILAMENTS.get(set.filament).map_or("", |f| f.name)).show_ui(ui, |ui| {
+    egui::ComboBox::from_label("Material").selected_text(FILAMENTS.get(set.filament).map_or("", |f| f.name)).show_ui(ui, |ui| {
         for (i, f) in FILAMENTS.iter().enumerate() {
-            ui.selectable_value(&mut set.filament, i, f.name).on_hover_text(format!("{:.2} g/cm³ (a typical value)", f.density / 1000.0));
+            ui.selectable_value(&mut set.filament, i, f.name).on_hover_text(format!("{:.2} g/cm³ (typical)", f.density / 1000.0));
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Overhangs: leaning out past");
+        ui.label("Overhangs: leaning more than");
         ui.add(egui::DragValue::new(&mut set.overhang).range(0.0..=89.0).suffix("°"))
-            .on_hover_text("From upright: a face leaning out further than this needs support");
+            .on_hover_text("Measured from vertical. Faces that lean out more than this need support.");
     });
     ui.horizontal(|ui| {
-        ui.label("Thin walls: under");
+        ui.label("Thin walls: thinner than");
         ui.add(egui::DragValue::new(&mut set.wall).range(0.1..=printcheck::MAX_WALL * 1000.0).speed(0.05).suffix(" mm"))
-            .on_hover_text("Two lines of the nozzle at least: 0.8 mm for a 0.4 mm nozzle");
+            .on_hover_text("Use at least twice the nozzle size: 0.8 mm for a 0.4 mm nozzle");
     });
     ui.add_space(4.0);
     ui.separator();
     if p.stale {
-        ui.label(RichText::new("The model changed since it was checked.").weak().small());
+        ui.label(RichText::new("The model has changed since the last check.").weak().small());
         if ui.button("Check again").clicked() {
             actions.push(UiAction::PrintCheck);
         }
     }
     match p.size {
         None => {
-            ui.label("Nothing to print: the model has no faces.");
+            ui.label("There's nothing to print. The model has no faces.");
         }
         Some((size, fit)) => {
             let (verdict, color) = match fit {
                 Fit::Fits => ("Fits the bed", Color32::from_rgb(40, 150, 60)),
-                Fit::Turned => ("Fits the bed turned a quarter", Color32::from_rgb(40, 150, 60)),
+                Fit::Turned => ("Fits the bed if you turn it 90°", Color32::from_rgb(40, 150, 60)),
                 Fit::TooBig => ("Too big for the bed", Color32::from_rgb(210, 40, 30)),
             };
             ui.label(RichText::new(verdict).color(color).strong());
@@ -267,24 +268,24 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
                     swatch(ui, OVERHANG);
                     ui.label("Overhangs");
                 });
-                ui.label(format!("{} face(s)", p.overhangs));
+                ui.label(count(p.overhangs, "face", "faces"));
                 ui.end_row();
                 ui.horizontal(|ui| {
                     swatch(ui, THIN);
                     ui.label("Thin walls");
                 });
                 ui.label(match p.thinnest {
-                    Some(t) => format!("{} face(s), the thinnest {t:.2} mm", p.thin),
-                    None => format!("{} face(s)", p.thin),
+                    Some(t) => format!("{}, the thinnest {t:.2} mm", count(p.thin, "face", "faces")),
+                    None => count(p.thin, "face", "faces"),
                 });
                 ui.end_row();
             });
             if p.amount.is_some() {
-                ui.label(RichText::new("Mass and filament as printed solid: the slicer's infill makes them less.").weak().small());
+                ui.label(RichText::new("Mass and filament are for a solid print. With infill, you'll use less.").weak().small());
             } else {
                 ui.label(
                     RichText::new(
-                        "Not a closed solid, so no volume: Tools > Solid Inspector finds the gaps. A slicer may not print it as drawn.",
+                        "The model isn't a closed solid, so its volume is unknown and it might not print as drawn. To find the gaps, use Tools > Solid Inspector.",
                     )
                     .color(Color32::from_rgb(220, 140, 20))
                     .small(),
@@ -298,7 +299,7 @@ pub fn panel(ui: &mut egui::Ui, v: &UiView, actions: &mut Vec<UiAction>) {
     }
     if p.slicer {
         ui.add_space(6.0);
-        if ui.button("Open in OrcaSlicer").on_hover_text("The model as 3MF, in millimetres, opened in OrcaSlicer").clicked() {
+        if ui.button("Open in OrcaSlicer").on_hover_text("Saves a copy as 3MF, in millimeters, and opens it in OrcaSlicer").clicked() {
             actions.push(UiAction::OpenInSlicer);
         }
     }

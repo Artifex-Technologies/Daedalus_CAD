@@ -306,7 +306,7 @@ fn crc32(data: &[u8]) -> u32 {
 /// A ZIP archive of `files` (name, contents), each stored as it is. Plain ZIP, not ZIP64: a part or the whole past 4 GB is
 /// refused.
 fn zip(files: &[(&str, &[u8])]) -> Result<Vec<u8>, IoError> {
-    let too_big = || IoError::Unsupported("the model is too large for a 3MF file (over 4 GB)".into());
+    let too_big = || IoError::Unsupported("the model is too big for a 3MF file, which can be up to 4 GB".into());
     let small = |n: usize| u32::try_from(n).map_err(|_| too_big());
     // the date every part is stamped with: 1 January 1980, the first ZIP can hold (no time, so a file saved twice is the same)
     const DATE: u16 = (1 << 5) | 1;

@@ -29,7 +29,7 @@ fn words(line: &str) -> Vec<String> {
 
 /// The points of an XYZ or PTS file, with their colours or normals when it has them.
 pub fn read_points(bytes: &[u8]) -> Result<PointCloud, IoError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("the point file is not text".into()))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Parse("the file isn't text".into()))?;
     // the byte-order mark some text editors start a file with
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (mut positions, mut extra, mut width) = (Vec::new(), Vec::new(), None);
@@ -40,7 +40,7 @@ pub fn read_points(bytes: &[u8]) -> Result<PointCloud, IoError> {
         }
         let (mut values, mut count) = ([0.0; 7], 0);
         for word in words(line) {
-            let x: f64 = word.parse().map_err(|_| IoError::Parse(format!("line {}: \"{word}\" is not a number", number + 1)))?;
+            let x: f64 = word.parse().map_err(|_| IoError::Parse(format!("line {}: \"{word}\" isn't a number", number + 1)))?;
             if let Some(v) = values.get_mut(count) {
                 *v = x;
             }
@@ -50,12 +50,12 @@ pub fn read_points(bytes: &[u8]) -> Result<PointCloud, IoError> {
             continue;
         }
         if count < 3 {
-            return Err(IoError::Parse(format!("line {}: a point needs x, y and z", number + 1)));
+            return Err(IoError::Parse(format!("line {}: a point needs x, y, and z", number + 1)));
         }
         match width {
             None => width = Some(count),
             Some(w) if w != count => {
-                return Err(IoError::Parse(format!("line {}: {count} numbers where the first point has {w}", number + 1)));
+                return Err(IoError::Parse(format!("line {}: this point has {count} numbers, but the first one has {w}", number + 1)));
             }
             Some(_) => {}
         }
@@ -67,10 +67,10 @@ pub fn read_points(bytes: &[u8]) -> Result<PointCloud, IoError> {
         }
     }
     if positions.is_empty() {
-        return Err(IoError::Parse("the file holds no points".into()));
+        return Err(IoError::Parse("the file has no points".into()));
     }
     if !positions.iter().flatten().all(|c| c.is_finite()) {
-        return Err(IoError::Parse("a point in the file is not a finite number (NaN or an infinity)".into()));
+        return Err(IoError::Parse("a point in the file isn't a valid number".into()));
     }
     let mut cloud = PointCloud::new(positions);
     if extra.is_empty() {
@@ -84,7 +84,7 @@ pub fn read_points(bytes: &[u8]) -> Result<PointCloud, IoError> {
     } else if extra.iter().flatten().all(|&c| (0.0..=1.0).contains(&c)) {
         cloud.colours = Some(extra.iter().map(|v| v.map(|c| (c * 255.0).round() as u8)).collect());
     } else {
-        return Err(IoError::Parse("the numbers after x, y and z are neither a colour (0 to 255, or 0 to 1) nor a normal".into()));
+        return Err(IoError::Parse("the numbers after x, y, and z aren't a color (0 to 255, or 0 to 1) or a normal".into()));
     }
     Ok(cloud)
 }
@@ -114,7 +114,7 @@ mod tests {
         let rounded = read_points(b"0 0 0 0.58 -0.58 0.58\n1 0 0 0 0 1\n").unwrap().normals.unwrap();
         let third = 1.0 / 3f64.sqrt();
         assert!(rounded[0].iter().zip([third, -third, third]).all(|(a, b)| (a - b).abs() < 1e-12), "{:?}", rounded[0]);
-        assert!(read_points(b"0 0 0 300 2 -7\n").unwrap_err().to_string().contains("neither a colour"));
+        assert!(read_points(b"0 0 0 300 2 -7\n").unwrap_err().to_string().contains("aren't a color"));
     }
 
     #[test]
@@ -149,11 +149,11 @@ mod tests {
             let e = read_points(text).err().unwrap_or_else(|| panic!("refused: {why}")).to_string();
             assert!(e.contains(why), "{e} does not say {why}");
         };
-        refused(b"0 0 0\n1 1\n", "line 2: a point needs x, y and z");
-        refused(b"0 0 0\n1 1 1 255 0 0\n", "line 2: 6 numbers where the first point has 3");
-        refused(b"0 0 zero\n", "line 1: \"zero\" is not a number");
-        refused(b"0 0 nan\n", "not a finite number");
+        refused(b"0 0 0\n1 1\n", "line 2: a point needs x, y, and z");
+        refused(b"0 0 0\n1 1 1 255 0 0\n", "line 2: this point has 6 numbers, but the first one has 3");
+        refused(b"0 0 zero\n", "line 1: \"zero\" isn't a number");
+        refused(b"0 0 nan\n", "isn't a valid number");
         refused(b"# nothing\n12\n", "no points");
-        refused(&[0xff, 0xfe, 0], "not text");
+        refused(&[0xff, 0xfe, 0], "isn't text");
     }
 }

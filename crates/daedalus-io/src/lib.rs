@@ -42,14 +42,31 @@ pub enum IoError {
 impl fmt::Display for IoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IoError::Io(e) => write!(f, "io error: {e}"),
-            IoError::Parse(s) => write!(f, "parse error: {s}"),
-            IoError::Unsupported(s) => write!(f, "unsupported: {s}"),
+            IoError::Io(e) => f.write_str(&io_reason(e)),
+            IoError::Parse(s) | IoError::Unsupported(s) => f.write_str(s),
         }
     }
 }
 
 impl std::error::Error for IoError {}
+
+/// Why reading or writing a file failed, as the end of a message ("Couldn't open it: ..."); the system's own words when it is
+/// none of the usual reasons.
+pub fn io_reason(e: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => "the file or folder isn't there".into(),
+        ErrorKind::PermissionDenied => "you don't have permission".into(),
+        ErrorKind::StorageFull => "the disk is full".into(),
+        ErrorKind::ReadOnlyFilesystem => "the disk is read-only".into(),
+        ErrorKind::IsADirectory => "it's a folder".into(),
+        ErrorKind::InvalidData => "it isn't a text file".into(),
+        _ => {
+            let text = e.to_string();
+            text.split(" (os error").next().unwrap_or(&text).to_string()
+        }
+    }
+}
 
 impl From<std::io::Error> for IoError {
     fn from(e: std::io::Error) -> Self {
@@ -78,7 +95,7 @@ pub fn finite_read(scene: &daedalus_core::scene::Scene) -> Result<(), IoError> {
     if scene.is_finite() {
         Ok(())
     } else {
-        Err(IoError::Parse("a point or placement in the file is not a finite number (NaN or an infinity)".into()))
+        Err(IoError::Parse("a position in the file isn't a valid number".into()))
     }
 }
 
@@ -87,7 +104,7 @@ pub fn finite_write(scene: &daedalus_core::scene::Scene) -> Result<(), IoError> 
     if scene.is_finite() {
         Ok(())
     } else {
-        Err(IoError::Unsupported("a point or placement in the model is not a finite number (NaN or an infinity)".into()))
+        Err(IoError::Unsupported("a position in the model isn't a valid number".into()))
     }
 }
 
@@ -95,13 +112,13 @@ fn finite_mesh(mesh: Mesh) -> Result<Mesh, IoError> {
     if mesh.positions.iter().flatten().all(|v| v.is_finite()) {
         Ok(mesh)
     } else {
-        Err(IoError::Parse("a point in the file is not a finite number (NaN or an infinity)".into()))
+        Err(IoError::Parse("a position in the file isn't a valid number".into()))
     }
 }
 
 /// Imports a mesh, choosing the importer from the file extension.
 pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
-    let ext = extension(path).ok_or_else(|| IoError::Unsupported("no file extension".into()))?;
+    let ext = extension(path).ok_or_else(|| IoError::Unsupported("the file name has no extension".into()))?;
     if ext == "dskp" {
         return finite_mesh(skp::read(&std::fs::read(path)?)?.flatten());
     }
@@ -115,8 +132,10 @@ pub fn import_mesh(path: &Path) -> Result<Mesh, IoError> {
         return finite_mesh(fbx::read(&std::fs::read(path)?, path.parent())?.mesh);
     }
     let importers: [&dyn MeshImporter; 6] = [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &step::Step, &ply::Ply];
-    let importer =
-        importers.iter().find(|i| i.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
+    let importer = importers
+        .iter()
+        .find(|i| i.extensions().contains(&ext.as_str()))
+        .ok_or_else(|| IoError::Unsupported(format!(".{ext} files aren't supported")))?;
     finite_mesh(importer.import(&std::fs::read(path)?)?)
 }
 
@@ -126,8 +145,8 @@ pub fn read_point_cloud(path: &Path) -> Result<daedalus_core::scan::PointCloud, 
     match extension(path).as_deref() {
         Some("ply") => ply::read_points(&std::fs::read(path)?),
         Some("xyz" | "pts") => xyz::read_points(&std::fs::read(path)?),
-        Some(e) => Err(IoError::Unsupported(format!(".{e} is not a point cloud Daedalus reads"))),
-        None => Err(IoError::Unsupported("no file extension".into())),
+        Some(e) => Err(IoError::Unsupported(format!(".{e} files aren't supported as point clouds"))),
+        None => Err(IoError::Unsupported("the file name has no extension".into())),
     }
 }
 
@@ -328,8 +347,8 @@ pub fn save_scene_with(scene: &daedalus_core::scene::Scene, path: &Path, opts: &
             Ok(lost)
         }
         None => Err(IoError::Unsupported(match extension(path) {
-            Some(e) => format!("Daedalus does not write .{e} files"),
-            None => "no file extension".into(),
+            Some(e) => format!("saving as .{e} isn't supported"),
+            None => "the file name has no extension".into(),
         })),
     }
 }
@@ -352,13 +371,15 @@ pub(crate) fn every_layer_on(scene: &daedalus_core::scene::Scene) -> daedalus_co
 
 /// Exports a mesh, choosing the exporter from the file extension.
 pub fn export_mesh(mesh: &Mesh, path: &Path) -> Result<(), IoError> {
-    let ext = extension(path).ok_or_else(|| IoError::Unsupported("no file extension".into()))?;
+    let ext = extension(path).ok_or_else(|| IoError::Unsupported("the file name has no extension".into()))?;
     let exporters: [&dyn MeshExporter; 9] =
         [&native::Native, &stl::Stl, &obj::Obj, &dxf::Dxf, &dae::Dae, &gltf::Gltf, &gltf::GltfText, &step::Step, &threemf::ThreeMf];
-    let exporter =
-        exporters.iter().find(|e| e.extensions().contains(&ext.as_str())).ok_or_else(|| IoError::Unsupported(format!(".{ext}")))?;
+    let exporter = exporters
+        .iter()
+        .find(|e| e.extensions().contains(&ext.as_str()))
+        .ok_or_else(|| IoError::Unsupported(format!(".{ext} files aren't supported")))?;
     if !mesh.positions.iter().flatten().all(|v| v.is_finite()) {
-        return Err(IoError::Unsupported("a point in the model is not a finite number (NaN or an infinity)".into()));
+        return Err(IoError::Unsupported("a position in the model isn't a valid number".into()));
     }
     write_file(path, exporter.export(mesh)?)?;
     Ok(())
@@ -367,6 +388,22 @@ pub fn export_mesh(mesh: &Mesh, path: &Path) -> Result<(), IoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_are_plain_ends_of_a_message() {
+        use std::io::{Error, ErrorKind};
+        let said = |k| IoError::Io(Error::from(k)).to_string();
+        assert_eq!(said(ErrorKind::PermissionDenied), "you don't have permission");
+        assert_eq!(said(ErrorKind::StorageFull), "the disk is full");
+        assert_eq!(said(ErrorKind::IsADirectory), "it's a folder");
+        // any other reason is the system's own, without its number
+        let other = IoError::Io(Error::from_raw_os_error(5)).to_string();
+        assert!(!other.is_empty() && !other.contains("os error"), "{other}");
+        assert_eq!(IoError::Parse("the file is empty".into()).to_string(), "the file is empty");
+        let missing = std::env::temp_dir().join(format!("daedalus-not-there-{}.stl", std::process::id()));
+        assert_eq!(import_mesh(&missing).unwrap_err().to_string(), "the file or folder isn't there");
+        assert_eq!(import_mesh(Path::new("plan.dwg")).unwrap_err().to_string(), ".dwg files aren't supported");
+    }
 
     #[test]
     fn y_up_choice_turns_obj_and_stl_but_leaves_z_up_and_other_files_alone() {
@@ -532,12 +569,12 @@ mod tests {
             std::fs::write(&p, text).unwrap();
             for up in [UpAxis::File, UpAxis::Y] {
                 let e = open_scene_units_up(&p, up).expect_err(name).to_string();
-                assert!(e.contains("not a finite number"), "{name}: {e}");
+                assert!(e.contains("isn't a valid number"), "{name}: {e}");
             }
             assert!(import_mesh(&p).is_err(), "{name}");
         }
         let e = dxf::read(files[2].1.as_bytes()).err().expect("the DXF reader the viewer calls refuses it").to_string();
-        assert!(e.contains("not a finite number"), "{e}");
+        assert!(e.contains("isn't a valid number"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -597,7 +634,7 @@ mod tests {
         assert_eq!(scene.root.mesh.faces, vec![vec![0, 1, 2]]);
         assert!(open_scene(&dir.join("points.ply")).unwrap_err().to_string().contains("point cloud"));
         assert!(import_mesh(&dir.join("points.xyz")).is_err());
-        assert!(read_point_cloud(&dir.join("model.stl")).unwrap_err().to_string().contains("not a point cloud"));
+        assert!(read_point_cloud(&dir.join("model.stl")).unwrap_err().to_string().contains("as point clouds"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -614,7 +651,7 @@ mod tests {
         for name in ["m.ddls", "m.stl", "m.obj", "m.step", "m.dxf"] {
             let p = dir.join(name);
             assert!(save_scene(&scene, &p).is_err(), "{name}");
-            assert!(!p.exists(), "{name}: no file is written that cannot be read again");
+            assert!(!p.exists(), "{name}: no file is written that can't be read again");
             assert!(export_mesh(&m, &p).is_err(), "{name}");
         }
         assert!(native::Native.export(&m).is_err());

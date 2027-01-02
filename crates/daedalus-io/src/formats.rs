@@ -64,7 +64,7 @@ impl Format {
     /// How the Save dialog names it.
     pub fn label(self) -> &'static str {
         match self {
-            Format::Step => "STEP (.step): opens in every CAD program",
+            Format::Step => "STEP (.step): opens in most CAD apps",
             Format::Native => "Daedalus model (.ddls): keeps everything",
             Format::Obj => "OBJ (.obj)",
             Format::Stl => "STL (.stl)",
@@ -107,7 +107,8 @@ pub fn save_target(file: Option<&Path>, whole: bool, save_as: bool) -> SaveTo {
     }
 }
 
-pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
+/// "1 face", "3 faces".
+pub fn count(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
@@ -134,10 +135,10 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     let flat = scene.flatten();
     if format == Format::ThreeMf {
         if scene.root.instances.iter().any(|i| scene.defs.get(i.def).is_some_and(|d| !d.ctx.instances.is_empty())) {
-            out.push("groups and components inside others (each written into the one at the top that holds it)".into());
+            out.push("groups and components inside others (each is merged into the one at the top)".into());
         }
     } else if !scene.root.instances.is_empty() {
-        out.push("groups and components (all written as one mesh)".into());
+        out.push("groups and components (everything becomes one mesh)".into());
     }
     let n = &scene.notes;
     for (k, one, many) in [
@@ -155,7 +156,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
         out.push("the drawing axes".into());
     }
     if scene.has_layers() {
-        out.push(format!("layers ({}, everything is written together)", count(scene.layers.len(), "layer", "layers")));
+        out.push(format!("layers ({}, everything is saved together)", count(scene.layers.len(), "layer", "layers")));
     }
     if !scene.pages.is_empty() {
         out.push(count(scene.pages.len(), "scene", "scenes"));
@@ -164,7 +165,7 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
         out.push("the Stress Test study and its results".into());
     }
     if !matches!(format, Format::Gltf | Format::ThreeMf) && flat.colors.iter().any(|c| c.is_some()) {
-        out.push("colours".into());
+        out.push("colors".into());
     }
     if !scene.textures.is_empty() {
         out.push(count(scene.textures.len(), "texture", "textures"));
@@ -187,13 +188,13 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
     };
     if coloured > 0 {
         let (one, many) = if format == Format::Gltf { ("line or edge", "lines and edges") } else { ("face edge", "face edges") };
-        out.push(format!("the colours of {}", count(coloured, one, many)));
+        out.push(format!("the colors of {}", count(coloured, one, many)));
     }
     let soft: std::collections::HashSet<(u32, u32)> =
         flat.seams.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|e| edges.contains(e)).collect();
     // glTF shades along soft edges; 3MF has no edges, only triangles
     if !soft.is_empty() && !matches!(format, Format::Gltf | Format::ThreeMf) {
-        out.push(format!("{} (every edge is drawn)", count(soft.len(), "soft edge", "soft edges")));
+        out.push(format!("{} (every edge shows)", count(soft.len(), "soft edge", "soft edges")));
     }
     // OBJ and COLLADA keep faces of any shape but no holes; STL and glTF only triangles
     let holed = (0..flat.faces.len()).filter(|&f| !flat.holes_of(f).is_empty()).count();
@@ -201,23 +202,23 @@ fn mesh_left_out(format: Format, scene: &Scene) -> Vec<String> {
         Format::Stl | Format::Gltf | Format::ThreeMf => {
             let shaped = (0..flat.faces.len()).filter(|&f| flat.faces[f].len() > 3 || !flat.holes_of(f).is_empty()).count();
             if shaped > 0 {
-                out.push(format!("the faces' shapes ({} written as triangles)", count(shaped, "face", "faces")));
+                out.push(format!("the faces' shapes ({} split into triangles)", count(shaped, "face", "faces")));
             }
         }
-        _ if holed > 0 => out.push(format!("holes ({} written as triangles)", count(holed, "face with holes", "faces with holes"))),
+        _ if holed > 0 => out.push(format!("holes ({} split into triangles)", count(holed, "face with holes", "faces with holes"))),
         _ => {}
     }
     let dynamic = scene.defs.iter().filter(|d| !d.attributes.is_empty()).count();
     if dynamic > 0 {
-        out.push(format!("Dynamic Component attributes ({} written as drawn now)", count(dynamic, "component", "components")));
+        out.push(format!("Dynamic Component attributes ({} saved as they look now)", count(dynamic, "component", "components")));
     }
     let parts = scene.defs.iter().filter(|d| d.part.is_some()).count();
     if parts > 0 {
-        out.push(format!("{} (as their faces)", count(parts, "sheet-metal part", "sheet-metal parts")));
+        out.push(format!("{} (saved as plain faces)", count(parts, "sheet-metal part", "sheet-metal parts")));
     }
     // COLLADA and 3MF say their unit; the others hold bare numbers, which Daedalus writes in metres
     if !matches!(format, Format::Dae | Format::Gltf | Format::ThreeMf) && !flat.faces.is_empty() {
-        out.push("the length unit (the file holds plain numbers, in metres)".into());
+        out.push("the length unit (the file has plain numbers, in meters)".into());
     }
     out
 }
@@ -262,7 +263,7 @@ mod tests {
     #[test]
     fn a_scan_is_saved_beside_itself_as_step() {
         assert_eq!(save_target(Some(Path::new("/m/vase.ply")), true, false), ask(Some("/m"), "vase.step", Format::Step));
-        assert_eq!(Format::of(Path::new("vase.PLY")), None, "Daedalus does not write PLY");
+        assert_eq!(Format::of(Path::new("vase.PLY")), None, "Daedalus doesn't write PLY");
     }
 
     #[test]
@@ -370,7 +371,7 @@ mod tests {
         assert!(left_out(Format::Dae, &plain).is_empty());
         assert!(left_out(Format::Native, &plain).is_empty());
         assert!(left_out(Format::Step, &plain).is_empty());
-        assert_eq!(left_out(Format::Stl, &plain), vec!["the length unit (the file holds plain numbers, in metres)".to_string()]);
+        assert_eq!(left_out(Format::Stl, &plain), vec!["the length unit (the file has plain numbers, in meters)".to_string()]);
         // a painted square with a loose line and a guide, placed as a group
         let mut m = square();
         m.set_color(0, Some([200, 0, 0].into()));
@@ -393,23 +394,23 @@ mod tests {
         assert_eq!(
             stl,
             vec![
-                "groups and components (all written as one mesh)",
+                "groups and components (everything becomes one mesh)",
                 "1 guide",
-                "colours",
+                "colors",
                 "1 loose line",
-                "the faces' shapes (1 face written as triangles)",
-                "the length unit (the file holds plain numbers, in metres)"
+                "the faces' shapes (1 face split into triangles)",
+                "the length unit (the file has plain numbers, in meters)"
             ]
         );
         assert!(left_out(Format::Dxf, &s).iter().all(|l| !l.contains("loose line")), "DXF writes loose lines as LINEs");
         // glTF keeps colours, loose lines and the unit (it is always metres), and writes triangles
         assert_eq!(
             left_out(Format::Gltf, &s),
-            vec!["groups and components (all written as one mesh)", "1 guide", "the faces' shapes (1 face written as triangles)"]
+            vec!["groups and components (everything becomes one mesh)", "1 guide", "the faces' shapes (1 face split into triangles)"]
         );
         assert!(left_out(Format::Obj, &s).iter().all(|l| !l.contains("triangles")), "OBJ keeps a square a square");
         // 3MF keeps the group as an object, the colours and the unit, and writes triangles
-        assert_eq!(left_out(Format::ThreeMf, &s), vec!["1 guide", "1 loose line", "the faces' shapes (1 face written as triangles)"]);
+        assert_eq!(left_out(Format::ThreeMf, &s), vec!["1 guide", "1 loose line", "the faces' shapes (1 face split into triangles)"]);
         assert_eq!(left_out(Format::Step, &s), vec!["1 guide".to_string()], "STEP keeps the rest");
         // screen text is a note of a .ddls: no other format holds it
         s.notes.screen_texts.push(daedalus_core::scene::ScreenText { x: 0.5, y: 0.5, text: "T".into() });
@@ -435,22 +436,22 @@ mod tests {
         s.notes.sections.clear();
         // a line's colour (DAE-90) is kept by .ddls and DXF only; OBJ, STL and DAE leave the line out, named once
         s.defs[0].ctx.mesh.set_edge_color(1, v, Some([0, 0, 255]));
-        let colours = |f: Format, s: &Scene| left_out(f, s).into_iter().filter(|l| l.contains("colours of")).collect::<Vec<_>>();
+        let colours = |f: Format, s: &Scene| left_out(f, s).into_iter().filter(|l| l.contains("colors of")).collect::<Vec<_>>();
         for f in [Format::Obj, Format::Stl, Format::Dae, Format::Native, Format::Dxf] {
             assert!(colours(f, &s).is_empty(), "{f:?}");
         }
         for f in [Format::Gltf, Format::Step] {
-            assert_eq!(colours(f, &s), ["the colours of 1 line or edge"], "{f:?}");
+            assert_eq!(colours(f, &s), ["the colors of 1 line or edge"], "{f:?}");
         }
         // and a face edge's colour by .ddls alone
         s.defs[0].ctx.mesh.set_edge_color(0, 1, Some([0, 255, 0]));
         for f in [Format::Obj, Format::Stl, Format::Dae] {
-            assert_eq!(colours(f, &s), ["the colours of 1 face edge"], "{f:?}");
+            assert_eq!(colours(f, &s), ["the colors of 1 face edge"], "{f:?}");
         }
         for f in [Format::Gltf, Format::Step] {
-            assert_eq!(colours(f, &s), ["the colours of 2 lines and edges"], "{f:?}");
+            assert_eq!(colours(f, &s), ["the colors of 2 lines and edges"], "{f:?}");
         }
-        assert_eq!(colours(Format::Dxf, &s), ["the colours of 1 face edge (only a loose line is written with its colour)"]);
+        assert_eq!(colours(Format::Dxf, &s), ["the colors of 1 face edge (only loose lines keep their color)"]);
         assert!(left_out(Format::Native, &s).is_empty());
     }
 
@@ -469,14 +470,14 @@ mod tests {
         let mut s = Scene::default();
         s.defs.push(def("Inner", square(), Vec::new()));
         s.root.instances.push(Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 });
-        assert_eq!(left_out(Format::ThreeMf, &s), vec!["the faces' shapes (1 face written as triangles)"]);
+        assert_eq!(left_out(Format::ThreeMf, &s), vec!["the faces' shapes (1 face split into triangles)"]);
         s.defs.push(def("Outer", Mesh::new(), vec![Instance { def: 0, xf: Xform::IDENTITY, hidden: false, layer: 0, paint: None, id: 0 }]));
         s.root.instances[0].def = 1;
         assert_eq!(
             left_out(Format::ThreeMf, &s),
             vec![
-                "groups and components inside others (each written into the one at the top that holds it)",
-                "the faces' shapes (1 face written as triangles)"
+                "groups and components inside others (each is merged into the one at the top)",
+                "the faces' shapes (1 face split into triangles)"
             ]
         );
     }
@@ -502,12 +503,12 @@ mod tests {
         // STEP, STL and 3MF say what they cannot hold
         assert_eq!(save(&dir.join("m.step")).unwrap(), vec!["1 guide".to_string()]);
         assert!(save(&dir.join("m.stl")).unwrap().contains(&"1 guide".to_string()));
-        assert_eq!(save(&dir.join("m.3mf")).unwrap(), vec!["1 guide", "the faces' shapes (1 face written as triangles)"]);
+        assert_eq!(save(&dir.join("m.3mf")).unwrap(), vec!["1 guide", "the faces' shapes (1 face split into triangles)"]);
         assert_eq!(&std::fs::read(dir.join("m.3mf")).unwrap()[..4], b"PK\x03\x04", "a 3MF file is a ZIP package");
         // a SketchUp file is refused and left as it was
         let skp = dir.join("m.skp");
         std::fs::write(&skp, b"SketchUp model").unwrap();
-        assert!(save(&skp).unwrap_err().to_string().contains("does not write .skp"));
+        assert!(save(&skp).unwrap_err().to_string().contains("saving as .skp isn't supported"));
         assert_eq!(std::fs::read(&skp).unwrap(), b"SketchUp model");
         std::fs::remove_dir_all(&dir).unwrap();
     }
